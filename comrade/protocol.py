@@ -56,6 +56,7 @@ class Op(IntEnum):
     CONSOLE_GET = 0x0A
     IO_IN = 0x0B
     IO_OUT = 0x0C
+    KEYS_RAW = 0x0D
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -70,6 +71,7 @@ class Op(IntEnum):
     CONSOLE_DATA = 0x8A
     IO_DATA = 0x8B
     IO_OK = 0x8C
+    KEYS_RAW_OK = 0x8D
     ERROR = 0x8F
 
 
@@ -294,6 +296,15 @@ def pack_keys(pairs) -> bytes:
         out.append(scan & 0xFF)
         out.append(ascii_ & 0xFF)
     return bytes(out)
+
+
+def pack_keys_raw(scancodes: bytes) -> bytes:
+    """Raw make/break scancode stream for hardware (8042) injection."""
+    return struct.pack("<H", len(scancodes)) + bytes(scancodes)
+
+
+def unpack_keys_raw_ok(p: bytes) -> int:
+    return struct.unpack_from("<H", p, 0)[0]
 
 
 def pack_file_read(path: str, offset: int, max_len: int) -> bytes:

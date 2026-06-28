@@ -201,6 +201,13 @@ class ConnectionManager:
         _op, payload = await self.request(Op.KEYS_SEND, protocol.pack_keys(pairs), timeout)
         return protocol.unpack_keys_ack(payload)
 
+    async def send_keys_raw(self, scancodes: bytes, timeout: float | None = None) -> int:
+        """Inject raw make/break scancodes via the 8042 controller (hardware-level
+        keystrokes that reach INT 9-hookers). Returns the byte count injected."""
+        _op, payload = await self.request(
+            Op.KEYS_RAW, protocol.pack_keys_raw(scancodes), timeout)
+        return protocol.unpack_keys_raw_ok(payload)
+
     async def read_console(self, since_seq: int, max_len: int | None = None,
                            timeout: float | None = None) -> dict:
         if max_len is None:

@@ -216,6 +216,24 @@ async def run(args):
         check("io_in PIC mask shows COM1 IRQ4 unmasked (agent's own setup)",
               (imr & 0x10) == 0, f"IMR=0x{imr:02X}, bit4(IRQ4)={'clear' if not imr & 0x10 else 'SET'}")
 
+        # Hardware keystroke injection: raw make/break scancodes via the 8042
+        # controller (cmd 0xD2 -> a real INT 9), driving COMMAND.COM.
+        hhead = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
+        await cm.send_keys_raw(keymap.to_scancodes("ver\r"))
+        await asyncio.sleep(1.5)
+        hv = bytearray()
+        seq = hhead
+        for _ in range(20):
+            c = await cm.read_console(seq, 1024)
+            if c["data"]:
+                hv += c["data"]
+                seq = c["next_seq"]
+            else:
+                break
+        hvt = hv.decode("cp437", "replace")
+        check("hardware keystroke injection (8042 0xD2) drives COMMAND.COM",
+              ("Version" in hvt or "MS-DOS" in hvt), repr(hvt[-70:]))
+
         return results
     finally:
         try:

@@ -40,6 +40,7 @@
 #define OP_CONSOLE_GET  0x0A
 #define OP_IO_IN        0x0B
 #define OP_IO_OUT       0x0C
+#define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81
@@ -54,6 +55,7 @@
 #define OP_CONSOLE_DATA 0x8A
 #define OP_IO_DATA      0x8B
 #define OP_IO_OK        0x8C
+#define OP_KEYS_RAW_OK  0x8D
 #define OP_ERROR        0x8F
 
 /* status codes */

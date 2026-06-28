@@ -21,6 +21,7 @@
 */
 
 #include <dos.h>           /* _disable / _enable */
+#include <conio.h>         /* inp / outp */
 #include "keys.h"
 #include "dossafe.h"
 
@@ -29,6 +30,9 @@
 #define KB_TAIL   0x1C
 #define KB_START  0x1E
 #define KB_END    0x3E     /* one past the last word slot */
+
+#define KBC_DATA  0x60     /* 8042 data port      */
+#define KBC_CMD   0x64     /* 8042 command/status */
 
 #define DEFER_CAP 128      /* deferred key words */
 static uint16_t deferBuf[ DEFER_CAP ];
@@ -85,4 +89,30 @@ unsigned keys_inject( const uint8_t *pairs, unsigned npairs ) {
 
 unsigned keys_pending( void ) {
   return defer_count( );
+}
+
+/* Wait until the 8042 input AND output buffers are both empty (status bits 1,0),
+   so we can write a command and the previous injected scancode has been consumed
+   by INT 9.  Bounded so a wedged/absent controller can't hang us. */
+static void kbc_ready( void ) {
+  unsigned t = 0xFFFFu;
+  while ( ( inp( KBC_CMD ) & 0x03 ) && --t ) ;
+}
+
+/* Hardware-level keystrokes: feed raw make/break scancodes to the keyboard
+   controller (command 0xD2 = "write to the kbd output buffer"), so each byte
+   raises a real IRQ1/INT 9 and looks identical to a physical keypress -- it
+   reaches programs that hook INT 9 and read port 0x60 directly (games, full-
+   screen editors), which the BIOS type-ahead buffer cannot.  The host composes
+   the scancode stream (make codes, 0xE0 prefixes for the grey keys, break =
+   make|0x80, shift wrapping for capitals/symbols). */
+unsigned keys_raw_inject( const uint8_t *codes, unsigned n ) {
+  unsigned i;
+  for ( i = 0; i < n; i++ ) {
+    kbc_ready( );
+    outp( KBC_CMD, 0xD2 );        /* next data byte -> appears as a keystroke */
+    kbc_ready( );
+    outp( KBC_DATA, codes[i] );
+  }
+  return n;
 }

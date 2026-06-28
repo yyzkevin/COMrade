@@ -248,3 +248,29 @@ async def test_mem_dump(linked):
         assert "DEBUG-style." in first               # ASCII column (NUL -> '.')
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_hardware_key_injection(linked):
+    cm, dos = linked
+    from comrade import keymap
+    # raw stream reaches the agent intact
+    n = await cm.send_keys_raw(bytes([0x39, 0xB9]))      # space down, space up
+    assert n == 2 and bytes(dos.raw_injected) == bytes([0x39, 0xB9])
+
+    server._state["cm"] = cm
+    try:
+        dos.raw_injected.clear()
+        r = await server.keys_send("Hi", method="hardware")
+        assert r["method"] == "hardware"
+        assert bytes(dos.raw_injected) == keymap.to_scancodes("Hi")
+        # hold + release a key (games)
+        dos.raw_injected.clear()
+        await server.key_down("up")
+        await server.key_up("up")
+        assert bytes(dos.raw_injected) == bytes([0xE0, 0x48, 0xE0, 0xC8])
+        # bios method still works (default)
+        bios = await server.keys_send("x")
+        assert bios["method"] == "bios"
+    finally:
+        server._state["cm"] = None

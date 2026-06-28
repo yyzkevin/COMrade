@@ -130,12 +130,41 @@ async def console_read(since: int = 0, max_bytes: int = 0) -> dict:
           description="Inject keystrokes into the foreground DOS program. "
                       "Plain text is typed literally; use brace tokens for "
                       "special keys, e.g. {Enter} {Esc} {Tab} {Up} {F1} "
-                      "{Ctrl+C}. Newlines map to Enter.")
-async def keys_send(keys: str) -> dict:
+                      "{Ctrl+C}. Newlines map to Enter. method='bios' (default) "
+                      "stuffs the BIOS type-ahead buffer (works for DOS/INT 16h "
+                      "input); method='hardware' feeds raw make/break scancodes "
+                      "to the keyboard controller (a real INT 9) so it also "
+                      "reaches games and full-screen apps that bypass the BIOS.")
+async def keys_send(keys: str, method: str = "bios") -> dict:
     cm = _cm()
+    if method == "hardware":
+        codes = keymap.to_scancodes(keys)
+        injected = await cm.send_keys_raw(codes)
+        return {"ok": True, "method": "hardware", "scancodes_sent": injected}
     pairs = keymap.parse(keys)
     injected = await cm.send_keys(pairs)
-    return {"ok": True, "pairs_parsed": len(pairs), "pairs_injected": injected}
+    return {"ok": True, "method": "bios",
+            "pairs_parsed": len(pairs), "pairs_injected": injected}
+
+
+@mcp.tool(name="key_down",
+          description="Press and HOLD a key down (hardware injection, no release) "
+                      "-- for games / held keys. key is a name like 'Up', 'Left', "
+                      "'Space', 'Ctrl', or a single character. Release it with "
+                      "key_up. (8042 controller; needs the box to accept cmd 0xD2.)")
+async def key_down(key: str) -> dict:
+    cm = _cm()
+    n = await cm.send_keys_raw(keymap.key_make(key))
+    return {"ok": True, "key": key, "event": "down", "scancodes_sent": n}
+
+
+@mcp.tool(name="key_up",
+          description="Release a key previously held with key_down (hardware "
+                      "injection). key as in key_down.")
+async def key_up(key: str) -> dict:
+    cm = _cm()
+    n = await cm.send_keys_raw(keymap.key_break(key))
+    return {"ok": True, "key": key, "event": "up", "scancodes_sent": n}
 
 
 @mcp.tool(name="file_read",

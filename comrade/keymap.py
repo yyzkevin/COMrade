@@ -92,6 +92,80 @@ def _token(name: str):
     raise KeyParseError(f"unknown key token: {{{name}}}")
 
 
+# ----------------------------------------------------------------------------
+# Hardware (8042) injection: raw Set-1 make/break scancodes. Unlike the BIOS
+# scancodes above, the grey navigation keys carry an 0xE0 prefix, F11/F12 differ,
+# and a break code = make | 0x80 (0xE0 stays in front). The host emits this raw
+# stream and the agent feeds it to the keyboard controller (a real INT 9 each),
+# so it reaches programs that bypass the BIOS buffer (games, full-screen apps).
+_HW_NAMED = {
+    "enter": (0x1C,), "return": (0x1C,), "cr": (0x1C,),
+    "esc": (0x01,), "escape": (0x01,), "tab": (0x0F,),
+    "backspace": (0x0E,), "bksp": (0x0E,), "bs": (0x0E,), "space": (0x39,),
+    "shift": (0x2A,), "lshift": (0x2A,), "rshift": (0x36,),
+    "ctrl": (0x1D,), "lctrl": (0x1D,), "alt": (0x38,), "lalt": (0x38,),
+    "caps": (0x3A,), "capslock": (0x3A,),
+    "f1": (0x3B,), "f2": (0x3C,), "f3": (0x3D,), "f4": (0x3E,), "f5": (0x3F,),
+    "f6": (0x40,), "f7": (0x41,), "f8": (0x42,), "f9": (0x43,), "f10": (0x44,),
+    "f11": (0x57,), "f12": (0x58,),
+    "up": (0xE0, 0x48), "down": (0xE0, 0x50), "left": (0xE0, 0x4B), "right": (0xE0, 0x4D),
+    "home": (0xE0, 0x47), "end": (0xE0, 0x4F), "pgup": (0xE0, 0x49), "pgdn": (0xE0, 0x51),
+    "ins": (0xE0, 0x52), "insert": (0xE0, 0x52), "del": (0xE0, 0x53), "delete": (0xE0, 0x53),
+    "rctrl": (0xE0, 0x1D), "ralt": (0xE0, 0x38),
+}
+_LSHIFT_MAKE, _LSHIFT_BREAK = 0x2A, 0xAA
+
+
+def _hw_make(key: str):
+    """Make-code tuple for a key name or a single character."""
+    if len(key) == 1:
+        ch = key
+        if ch in _SCAN_FOR_CHAR:
+            return (_SCAN_FOR_CHAR[ch],)
+        if ch.lower() in _SCAN_FOR_CHAR:          # letter -> base key (shift added by caller)
+            return (_SCAN_FOR_CHAR[ch.lower()],)
+        if ch in _SHIFT_SCAN:
+            return (_SHIFT_SCAN[ch],)
+        raise KeyParseError(f"no scancode for character {ch!r}")
+    k = key.strip().lower()
+    if k in _HW_NAMED:
+        return _HW_NAMED[k]
+    raise KeyParseError(f"unknown key: {key!r}")
+
+
+def _break(make):
+    return make[:-1] + (make[-1] | 0x80,)
+
+
+def key_make(key: str) -> bytes:
+    """Raw scancodes for pressing (and holding) a key DOWN."""
+    return bytes(_hw_make(key))
+
+
+def key_break(key: str) -> bytes:
+    """Raw scancodes for releasing a key (UP)."""
+    return bytes(_break(_hw_make(key)))
+
+
+def to_scancodes(s: str) -> bytes:
+    """Raw make/break stream that *types* string `s` on the hardware keyboard,
+    wrapping capitals and shifted symbols with Left-Shift."""
+    out = bytearray()
+    for ch in s:
+        if ch in ("\n", "\r"):
+            out += bytes((0x1C, 0x9C)); continue
+        if ch == "\t":
+            out += bytes((0x0F, 0x8F)); continue
+        make = _hw_make(ch)
+        shifted = ch.isupper() or ch in _SHIFT_SCAN
+        if shifted:
+            out.append(_LSHIFT_MAKE)
+        out += bytes(make) + bytes(_break(make))
+        if shifted:
+            out.append(_LSHIFT_BREAK)
+    return bytes(out)
+
+
 def parse(s: str):
     """Return a list of (scancode, ascii) byte pairs."""
     pairs = []

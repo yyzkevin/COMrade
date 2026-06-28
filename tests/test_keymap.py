@@ -45,3 +45,18 @@ def test_unknown_token_raises():
         keymap.parse("{Wat}")
     with pytest.raises(keymap.KeyParseError):
         keymap.parse("{unterminated")
+
+
+def test_hardware_scancodes():
+    from comrade import keymap as K
+    # single keys: make / break (break = make | 0x80; 0xE0 stays in front)
+    assert K.key_make("a") == bytes([0x1E]) and K.key_break("a") == bytes([0x9E])
+    assert K.key_make("space") == bytes([0x39]) and K.key_break("space") == bytes([0xB9])
+    assert K.key_make("up") == bytes([0xE0, 0x48]) and K.key_break("up") == bytes([0xE0, 0xC8])
+    assert K.key_make("left") == bytes([0xE0, 0x4B])
+    # typing: lowercase -> make+break; capital/symbol -> wrapped in Left-Shift
+    assert K.to_scancodes("a") == bytes([0x1E, 0x9E])
+    assert K.to_scancodes("A") == bytes([0x2A, 0x1E, 0x9E, 0xAA])
+    assert K.to_scancodes("!") == bytes([0x2A, 0x02, 0x82, 0xAA])   # shift+1
+    assert K.to_scancodes("hi") == bytes([0x23, 0xA3, 0x17, 0x97])
+    assert K.to_scancodes("\n") == bytes([0x1C, 0x9C])

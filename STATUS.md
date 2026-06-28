@@ -213,8 +213,12 @@ claude mcp add comrade -- /root/dos2/.venv/bin/python -m comrade --serial /dev/t
 
 Registered tool ids (underscored): `dos_status`, `screen_read`, `console_read`,
 `keys_send`, `file_read`, `file_write`, `dir_list`, `file_stat`, `file_setattr`,
-`mem_read`, `mem_write`, `mem_dump`, `io_in`, `io_out`,
-`run_command` (= `keys_send` a command + poll `console_read` until idle). The
+`mem_read`, `mem_write`, `mem_dump`, `io_in`, `io_out`, `key_down`, `key_up`,
+`run_command` (= `keys_send` a command + poll `console_read` until idle).
+`keys_send` takes `method='bios'` (default; BIOS type-ahead buffer, INT 16h
+input) or `method='hardware'` (raw make/break scancodes via the 8042 controller,
+a real INT 9 — reaches games/full-screen apps); `key_down`/`key_up` hold/release
+a key (hardware). The
 out-of-band filesystem surface (no console/keystrokes) is read / write / list /
 stat / setattr; `mem_*`/`io_*` are direct memory/port access; `screen_read` +
 `console_read` observe; `keys_send` + `run_command` drive. Payloads per tool:

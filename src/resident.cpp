@@ -300,6 +300,14 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
       send_frame( OP_KEYS_ACK, reqId, ack, 2 );
       break;
     }
+    case OP_KEYS_RAW: {                              /* [count:2][raw scancodes] */
+      unsigned count = rd16( p );
+      unsigned inj   = keys_raw_inject( p + 2, count );
+      uint8_t  ack[2];
+      wr16( ack, inj );
+      send_frame( OP_KEYS_RAW_OK, reqId, ack, 2 );
+      break;
+    }
     case OP_CONSOLE_GET: emit_console( reqId, p );   break;
     case OP_FILE_READ:
       if ( file_safe_now( ) ) emit_file_read( reqId, p );

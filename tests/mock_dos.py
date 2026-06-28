@@ -33,6 +33,7 @@ class MockDos:
         self.ports: dict[int, int] = {}   # sparse I/O space (port -> value)
         self.cap = bytearray()       # console capture stream (all bytes ever)
         self.injected: list[tuple[int, int]] = []
+        self.raw_injected = bytearray()   # hardware (8042) make/break scancodes
         self._line = bytearray()
         self.commands: dict[str, str] = {}   # cmd (lower) -> canned output
         self.default_output = "[ran {cmd}]\r\nA.TXT\r\nB.TXT\r\n\r\nC:\\>"
@@ -133,6 +134,10 @@ class MockDos:
             for _scan, ascii_ in pairs:
                 self._feed(ascii_)
             await self._send(Op.KEYS_ACK, rid, protocol.pack_keys_ack(len(pairs)))
+        elif op == Op.KEYS_RAW:
+            n = p[0] | (p[1] << 8)
+            self.raw_injected.extend(p[2:2 + n])     # captured make/break scancodes
+            await self._send(Op.KEYS_RAW_OK, rid, protocol.pack_keys_ack(n))
         elif op == Op.FILE_READ:
             path, off, maxlen = protocol.unpack_file_read(p)
             data = self.fs.get(path.upper())

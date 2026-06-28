@@ -61,6 +61,7 @@ frame and one brief DOS-safe window.
 | 0x0A | CONSOLE_GET | host→DOS | CONSOLE_DATA |
 | 0x0B | IO_IN       | host→DOS | IO_DATA |
 | 0x0C | IO_OUT      | host→DOS | IO_OK |
+| 0x0D | KEYS_RAW    | host→DOS | KEYS_RAW_OK |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
 | 0x82 | SCREEN_DATA | DOS→host | |
@@ -74,6 +75,7 @@ frame and one brief DOS-safe window.
 | 0x8A | CONSOLE_DATA| DOS→host | |
 | 0x8B | IO_DATA     | DOS→host | |
 | 0x8C | IO_OK       | DOS→host | |
+| 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
@@ -98,8 +100,14 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
 - **SCREEN_GET** → *(empty)*.
 - **SCREEN_DATA** `mode:1 | cols:1 | rows:1 | curCol:1 | curRow:1 | curVis:1 |
   cells[cols*rows × (char:1, attr:1)]` — a B800 snapshot of the live screen.
-- **KEYS_SEND** `count:2 | count × (scancode:1, ascii:1)`.
+- **KEYS_SEND** `count:2 | count × (scancode:1, ascii:1)` — cooked keys into the
+  BIOS type-ahead buffer (read by INT 16h / DOS input).
 - **KEYS_ACK** `injected:2` — pairs accepted into the BIOS type-ahead path.
+- **KEYS_RAW** `count:2 | count × scancode:1` — raw Set-1 make/break scancodes
+  (0xE0 prefix for grey keys; break = make|0x80) fed to the 8042 controller via
+  command 0xD2, so each raises a real INT 9 — reaches INT 9-hookers (games,
+  full-screen apps) the BIOS buffer can't.
+- **KEYS_RAW_OK** `injected:2` — scancode bytes written.
 - **FILE_READ** `path:str | offset:4 | maxlen:2`.
 - **FILE_DATA** `status:1 | total:4 | offset:4 | dlen:2 | data[dlen]` — `total`
   is the file size; `eof` when `offset+dlen >= total`.
