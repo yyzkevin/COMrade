@@ -17,7 +17,7 @@
 #define WIN       4096u           /* max match distance (12-bit offset)      */
 #define MINM      3u              /* min match length                        */
 #define MAXM      18u             /* max match length (4-bit field + MINM)   */
-#define HSIZE     4096u           /* hash buckets (12-bit)                   */
+#define HSIZE     1024u           /* hash buckets (10-bit); smaller table, ~same ratio */
 #define MAXCHAIN  16              /* candidates examined per position        */
 #define MAXIN     4300u           /* largest payload we compress (one frame) */
 

@@ -39,7 +39,7 @@ done
 wlink system dos \
   option map="$BUILD/comrade.map" \
   option eliminate \
-  option stack=8192 \
+  option stack=4096 \
   name "$DIST/COMRADE.EXE" \
   file "$FILES"
 

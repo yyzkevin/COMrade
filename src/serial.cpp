@@ -55,7 +55,7 @@ extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waitin
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
 static INTVEC oldInt28 = 0;
-static unsigned char idle_stack[ 4096 ];         /* private stack for the INT 28h stub */
+static unsigned char idle_stack[ 3072 ];         /* private stack for the INT 28h stub */
 static volatile uint8_t idle_busy = 0;
 
 /* From isr.asm: the INT 28h stub switches to a private stack before any work
@@ -97,7 +97,7 @@ extern "C" void idle_isr_c( void )
    snapshots, etc. -- far more stack than the random foreground code we may have
    interrupted can spare.  So we run it on a private stack, guarded so a nested
    serial interrupt only buffers bytes (it never re-enters the heavy path). */
-static unsigned char priv_stack[ 8192 ];
+static unsigned char priv_stack[ 4096 ];
 static void ( __far *g_fn )( void ) = 0;
 static unsigned g_new_sp = 0, g_sv_ss = 0, g_sv_sp = 0;
 static volatile uint8_t g_busy = 0;

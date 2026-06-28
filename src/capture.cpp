@@ -19,7 +19,7 @@
 #include <dos.h>
 #include "capture.h"
 
-#define RING_SZ    32768u
+#define RING_SZ    8192u           /* scrollback ring; pull often (overflow is signalled) */
 #define RING_MASK  (RING_SZ - 1u)
 
 typedef void ( __interrupt __far *INTVEC )( );
