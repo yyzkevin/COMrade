@@ -6,10 +6,10 @@ COMrade lets a modern AI coding agent drive an actual DOS PC the way a person wo
 
 It is two small pieces:
 
-- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~54 KB) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~30 KB on disk, ~92 KB resident) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
-Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **18/18**, Python unit suite **47/47**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
+Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **19/19**, Python unit suite **50/50**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
 
 ---
 
@@ -21,11 +21,12 @@ The hard part is doing it **reliably while another program owns the machine**. C
 
 ## What it can do
 
-- **Lossless console capture.** Hooks INT 29h (DOS "fast console output") into a 32 KB ring, so fast scrolling and large dumps (`DIR /S`, compiler output, `TYPE` of a big file) are captured in full — not just whatever's on screen at snapshot time.
-- **Live screen snapshots.** B800 text-mode reads for TUIs/editors, with cursor.
-- **Run programs.** Inject keystrokes (with `{Enter}`/`{Esc}`/`{F1}`/`{Ctrl+C}` tokens), or `run_command` to type-run-and-collect-output in one call.
+- **Lossless console capture.** Hooks INT 29h (DOS "fast console output") into a ring, so fast scrolling and large dumps (`DIR /S`, compiler output, `TYPE` of a big file) are captured in full — not just whatever's on screen at snapshot time.
+- **Live screen snapshots.** B800 text-mode reads — chars, per-cell attributes, and cursor — for TUIs/editors and driving text menus.
+- **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
+- **Updates itself over the wire.** `update_agent` pushes a new `COMRADE.EXE`, backs up the old one, verifies the write, and reboots into the new version — the bridge auto-reconnects.
 - **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
 - **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
 
@@ -44,9 +45,10 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | Tool | Does |
 |---|---|---|
 | **Observe** | `dos_status` | connection + machine info, round-trip ping |
-| | `screen_read` | current 80×25 screen + cursor (B800 snapshot) |
+| | `screen_read` | current 80×25 screen + cursor + attributes (B800 snapshot) |
 | | `console_read` | lossless output stream, pulled incrementally by sequence number |
-| **Drive** | `keys_send` | inject keystrokes (`{Enter}`, `{Esc}`, `{F1}`, `{Ctrl+C}`, …) |
+| **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) |
+| | `key_down` / `key_up` | hold / release a key (hardware) — for games |
 | | `run_command` | type a command, run it, return its output once idle |
 | **Files** | `file_read` / `file_write` | read/write file contents (text or base64) |
 | | `dir_list` | directory listing — names, sizes, attributes, timestamps |
@@ -54,6 +56,8 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | `file_setattr` | set/clear hidden, system, read-only, archive |
 | **Hardware** | `mem_read` / `mem_write` / `mem_dump` | real-mode memory (IVT, BIOS, video, ROM, RAM) |
 | | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) |
+| **Maintain** | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
+| | `reboot` | warm-boot the box |
 
 > `mem_write` and `io_out` are deliberately unguarded — like `DEBUG`'s `E`/`O`. They can reprogram hardware or crash the box. That's the point of a bring-up tool, but there's no seatbelt.
 
@@ -67,9 +71,9 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
                   ┌───────────── DOS box ─────────────┐
                   │ COMRADE.EXE (resident TSR):        │
                   │  • 16550 UART IRQ on COM1          │
-                  │  • INT 29h hook → 32 KB capture ring│
+                  │  • INT 29h hook → capture ring     │
                   │  • B800 screen snapshots           │
-                  │  • BIOS keyboard-buffer injection  │
+                  │  • BIOS + 8042 keystroke injection │
                   │  • file I/O in the INT 28h window  │
                   │  • far-pointer mem + IN/OUT access │
                   └────────────────────────────────────┘
@@ -91,8 +95,8 @@ python3 -m venv .venv
 . ./env.sh && ./build.sh                # -> dist/COMRADE.EXE
 
 # run the suites:
-.venv/bin/pytest tests/                 # 47 passing
-DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 18 checks
+.venv/bin/pytest tests/                 # 50 passing
+DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 19 checks
 ```
 
 ## Connecting to real hardware

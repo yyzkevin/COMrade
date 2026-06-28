@@ -10,8 +10,8 @@ bridge (`comrade`) over a **serial line**.
 
 ## Working end to end ✅
 
-QEMU e2e (`tests/qemu/run-bridge-test.sh`): **18/18** on **real MS-DOS 6.22**
-*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **46/46**.
+QEMU e2e (`tests/qemu/run-bridge-test.sh`): **19/19** on **real MS-DOS 6.22**
+*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **50/50**.
 
 Run against MS-DOS 6.22 (default) or FreeDOS:
 ```
@@ -29,7 +29,7 @@ Proven primitives, driven from the modern host while DOS runs normally:
   ~6 screens (90 entries) AND a 15 KB single block write (INT 21h AH=40h, the
   path `type`/compilers use) is captured in full (300/300 lines, no overflow),
   pulled live during the output. The INT 29h hook is a minimal asm stub that
-  appends each char to a 32 KB ring and tail-chains to the original handler for
+  appends each char to an 8 KB ring and tail-chains to the original handler for
   native-speed display, so it stays fast enough not to starve the serial channel
   even under sustained heavy output. An external read-file-and-cat program
   (compiler-style: read source → write output) is also captured losslessly.
@@ -199,8 +199,8 @@ See [README.md](README.md) for prerequisites and the one-time Python venv setup
 
 ```
 . ./env.sh && ./build.sh                 # -> dist/COMRADE.EXE
-.venv/bin/pytest tests/                  # 41/41
-DOS=msdos ./tests/qemu/run-bridge-test.sh   # QEMU e2e, 15/15
+.venv/bin/pytest tests/                  # 50/50
+DOS=msdos ./tests/qemu/run-bridge-test.sh   # QEMU e2e, 19/19
 
 # MCP server (real hardware): DOS box COM1 <-> null-modem/USB-serial
 claude mcp add comrade -- /root/dos2/.venv/bin/python -m comrade --serial /dev/ttyUSB0 --baud 115200

@@ -158,7 +158,7 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 
 ## Console capture cursor model
 
-The agent keeps a 32 KB ring of every console byte ever emitted (INT 29h hook).
+The agent keeps an 8 KB ring of every console byte ever emitted (INT 29h hook).
 `seq` is a **monotonic count of total bytes ever captured** (the ring head), not
 a ring offset. To pull losslessly:
 
@@ -167,7 +167,7 @@ a ring offset. To pull losslessly:
 2. The reply's `baseSeq` is the first seq actually returned; **`nextSeq` is what
    you pass as the next `sinceSeq`.**
 3. `overflow=1` means data between your `sinceSeq` and `baseSeq` fell off the
-   ring before you read it (you fell >32 KB behind) — a gap, not silent loss.
+   ring before you read it (you fell >8 KB behind) — a gap, not silent loss.
 
 ## Compression (COMP_FLAG = 0x40)
 
