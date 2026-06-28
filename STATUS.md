@@ -214,10 +214,14 @@ claude mcp add comrade -- /root/dos2/.venv/bin/python -m comrade --serial /dev/t
 Registered tool ids (underscored): `dos_status`, `screen_read`, `console_read`,
 `keys_send`, `file_read`, `file_write`, `dir_list`, `file_stat`, `file_setattr`,
 `mem_read`, `mem_write`, `mem_dump`, `io_in`, `io_out`, `key_down`, `key_up`,
-`reboot`, `update_agent`, `run_command` (= `keys_send` a command + poll
-`console_read` until idle). `update_agent` pushes a new `COMRADE.EXE` (backup →
-write → verify → reboot → reconnect → report old/new version); `reboot`
-warm-boots the box (8042 `0xFE`) and the bridge auto-reconnects.
+`check_update`, `reboot`, `update_agent`, `run_command` (= `keys_send` a command
++ poll `console_read` until idle). Each build stamps a version
+(`COMRADE/<git-hash>[-dirty].<UTC>`) into the binary, reported in HELLO;
+`check_update` compares the running agent against the host's `COMRADE.EXE`
+(extracted from the binary) and reports `update_available`. `update_agent` pushes
+a new `COMRADE.EXE` (backup → write → verify → reboot → reconnect → report
+old/new version); `reboot` warm-boots the box (8042 `0xFE`) and the bridge
+auto-reconnects.
 `keys_send` takes `method='bios'` (default; BIOS type-ahead buffer, INT 16h
 input) or `method='hardware'` (raw make/break scancodes via the 8042 controller,
 a real INT 9 — reaches games/full-screen apps); `key_down`/`key_up` hold/release

@@ -234,6 +234,16 @@ async def run(args):
         check("hardware keystroke injection (8042 0xD2) drives COMMAND.COM",
               ("Version" in hvt or "MS-DOS" in hvt), repr(hvt[-70:]))
 
+        # Versioning: the running agent (booted from dist/COMRADE.EXE) reports the
+        # same build version embedded in that binary -> check_update sees a match.
+        from comrade.server import _exe_version
+        running_ver = (cm.hello or {}).get("machine")
+        dist_ver = _exe_version("dist/COMRADE.EXE")
+        check("version: running agent matches its dist binary (check_update basis)",
+              bool(running_ver) and running_ver == dist_ver
+              and running_ver.startswith("COMRADE/"),
+              f"running={running_ver} dist={dist_ver}")
+
         return results
     finally:
         try:

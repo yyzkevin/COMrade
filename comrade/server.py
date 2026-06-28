@@ -416,6 +416,38 @@ async def update_agent(host_path: str = "dist/COMRADE.EXE",
             "dos_path": dos_path}
 
 
+def _exe_version(path: str):
+    """Extract the 'COMRADE/<git-hash>' build tag embedded in a COMRADE.EXE."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    i = data.find(b"COMRADE/")
+    if i < 0:
+        return None
+    end = i
+    while end < len(data) and 32 <= data[end] < 127:
+        end += 1
+    return data[i:end].decode("ascii", "replace")
+
+
+@mcp.tool(name="check_update",
+          description="Is the agent running on the DOS box up to date? Compares "
+                      "the version it reports in HELLO against the build version "
+                      "embedded in the binary on the bridge host (default "
+                      "dist/COMRADE.EXE). Returns {running, available, "
+                      "update_available}. Apply with update_agent.")
+async def check_update(host_path: str = "dist/COMRADE.EXE") -> dict:
+    cm = _cm()
+    running = (cm.hello or {}).get("machine")
+    available = _exe_version(host_path)
+    return {"running": running, "available": available,
+            "update_available": (available is not None and running is not None
+                                 and running != available),
+            "host_path": host_path}
+
+
 @mcp.tool(name="run_command",
           description="Type a command at the DOS prompt, run it, and return "
                       "its console output. Polls the output stream until it "

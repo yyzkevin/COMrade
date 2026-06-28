@@ -293,3 +293,28 @@ async def test_update_agent_and_reboot(linked, tmp_path):
         assert "reboot#" in (r["new_version"] or "")           # came back, new version
     finally:
         server._state["cm"] = None
+
+
+def test_exe_version_extraction(tmp_path):
+    from comrade.server import _exe_version
+    f = tmp_path / "x.exe"
+    f.write_bytes(b"\x00\x01junk COMRADE/a1b2c3d4-dirty-101010\x00more")
+    assert _exe_version(str(f)) == "COMRADE/a1b2c3d4-dirty-101010"
+    assert _exe_version(str(tmp_path / "nope")) is None
+
+
+@pytest.mark.asyncio
+async def test_check_update(linked, tmp_path):
+    cm, dos = linked
+    dos.machine = "COMRADE/run111"
+    await cm.probe()                               # refresh HELLO -> running version
+    server._state["cm"] = cm
+    try:
+        same = tmp_path / "same.exe"; same.write_bytes(b"x COMRADE/run111\x00")
+        diff = tmp_path / "diff.exe"; diff.write_bytes(b"x COMRADE/avail222\x00")
+        r1 = await server.check_update(host_path=str(same))
+        assert r1["running"] == "COMRADE/run111" and not r1["update_available"]
+        r2 = await server.check_update(host_path=str(diff))
+        assert r2["available"] == "COMRADE/avail222" and r2["update_available"]
+    finally:
+        server._state["cm"] = None

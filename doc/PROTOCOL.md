@@ -97,7 +97,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
 
 - **PING** → *(empty)*. Agent answers with **HELLO**.
 - **HELLO** `ver:1 | cols:1 | rows:1 | chunk_max:2 | machine:str`. Sent
-  unsolicited (reqId 0) on every connect, and as the reply to PING.
+  unsolicited (reqId 0) on every connect, and as the reply to PING. `machine` is
+  the build tag `COMRADE/<git-hash>[-dirty].<UTC>` (stamped by `build.sh`); the
+  host's `check_update` extracts the same string from a `COMRADE.EXE` on disk to
+  decide whether the running agent is up to date.
 - **SCREEN_GET** → *(empty)*.
 - **SCREEN_DATA** `mode:1 | cols:1 | rows:1 | curCol:1 | curRow:1 | curVis:1 |
   cells[cols*rows × (char:1, attr:1)]` — a B800 snapshot of the live screen.

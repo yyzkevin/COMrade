@@ -26,7 +26,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
-- **Updates itself over the wire.** `update_agent` pushes a new `COMRADE.EXE`, backs up the old one, verifies the write, and reboots into the new version — the bridge auto-reconnects.
+- **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
 - **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
 - **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
 
@@ -56,7 +56,8 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | `file_setattr` | set/clear hidden, system, read-only, archive |
 | **Hardware** | `mem_read` / `mem_write` / `mem_dump` | real-mode memory (IVT, BIOS, video, ROM, RAM) |
 | | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) |
-| **Maintain** | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
+| **Maintain** | `check_update` | is the box's agent up to date vs the host's `COMRADE.EXE`? |
+| | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
 | | `reboot` | warm-boot the box |
 
 > `mem_write` and `io_out` are deliberately unguarded — like `DEBUG`'s `E`/`O`. They can reprogram hardware or crash the box. That's the point of a bring-up tool, but there's no seatbelt.
