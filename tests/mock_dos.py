@@ -34,6 +34,7 @@ class MockDos:
         self.cap = bytearray()       # console capture stream (all bytes ever)
         self.injected: list[tuple[int, int]] = []
         self.raw_injected = bytearray()   # hardware (8042) make/break scancodes
+        self.reboots = 0
         self._line = bytearray()
         self.commands: dict[str, str] = {}   # cmd (lower) -> canned output
         self.default_output = "[ran {cmd}]\r\nA.TXT\r\nB.TXT\r\n\r\nC:\\>"
@@ -138,6 +139,16 @@ class MockDos:
             n = p[0] | (p[1] << 8)
             self.raw_injected.extend(p[2:2 + n])     # captured make/break scancodes
             await self._send(Op.KEYS_RAW_OK, rid, protocol.pack_keys_ack(n))
+        elif op == Op.REBOOT:
+            # simulate a warm-boot: come back as a "new" version, drop the link so
+            # the bridge auto-reconnects (no reply -- the real box just resets).
+            self.reboots += 1
+            self.machine = f"MOCK COMRADE reboot#{self.reboots}"
+            try:
+                self._writer.close()
+            except Exception:
+                pass
+            return
         elif op == Op.FILE_READ:
             path, off, maxlen = protocol.unpack_file_read(p)
             data = self.fs.get(path.upper())

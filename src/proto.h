@@ -41,6 +41,7 @@
 #define OP_IO_IN        0x0B
 #define OP_IO_OUT       0x0C
 #define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
+#define OP_REBOOT       0x0E     /* warm-boot the box (no reply; used for self-update) */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81

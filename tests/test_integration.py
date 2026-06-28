@@ -274,3 +274,22 @@ async def test_hardware_key_injection(linked):
         assert bios["method"] == "bios"
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_update_agent_and_reboot(linked, tmp_path):
+    cm, dos = linked
+    await cm.write_file("C:\\COMRADE.EXE", b"OLD-AGENT-BYTES")   # current on-disk agent
+    new = b"NEW-AGENT-v2-" * 80
+    exe = tmp_path / "COMRADE.EXE"
+    exe.write_bytes(new)
+    server._state["cm"] = cm
+    try:
+        r = await server.update_agent(host_path=str(exe), dos_path="C:\\COMRADE.EXE", timeout=15)
+        assert r["ok"] and r["rebooted"]
+        assert bytes(dos.fs["C:\\COMRADE.EXE"]) == new          # new binary written
+        assert bytes(dos.fs["C:\\COMRADE.BAK"]) == b"OLD-AGENT-BYTES"   # backup kept
+        assert r["bytes_written"] == len(new)
+        assert "reboot#" in (r["new_version"] or "")           # came back, new version
+    finally:
+        server._state["cm"] = None

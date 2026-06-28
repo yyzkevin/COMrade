@@ -23,6 +23,7 @@
 #include "screen.h"
 #include "keys.h"
 #include "capture.h"
+#include <conio.h>          /* outp (keyboard-controller reset) */
 #include "fileops.h"
 #include "dirlist.h"
 #include "hwaccess.h"
@@ -108,7 +109,7 @@ static void send_error( unsigned reqId, uint8_t code )
 static void send_hello( unsigned reqId )
 {
   uint8_t *p = outbuf + 6;
-  const char *m = "COMRADE-serial 0.2";
+  const char *m = "COMRADE-serial 0.3";   /* bump per build so update_agent can verify */
   unsigned cols = PEEKW( 0x40, 0x4A );
   unsigned rows = (unsigned)PEEKB( 0x40, 0x84 ) + 1;
   unsigned ml = (unsigned)strlen( m );
@@ -257,6 +258,20 @@ static void emit_io_in( unsigned reqId, const uint8_t *p )
   send_payload( OP_IO_DATA, reqId, 6 );
 }
 
+/* Warm-boot the machine.  Set the BDA reset flag (skip the memory test), pulse
+   the 8042 reset line (a real CPU reset -- the most reliable method), and fall
+   back to a far jump to the BIOS reset vector.  Used by the self-update flow:
+   after a new COMRADE.EXE is written to disk, the box reboots and AUTOEXEC loads
+   it. */
+static void do_reboot( void )
+{
+  void ( __far *reset )( void );
+  POKEW( 0x40, 0x72, 0x1234 );                    /* 0x1234 = warm boot */
+  outp( 0x64, 0xFE );                             /* pulse the keyboard-controller reset line */
+  reset = (void ( __far * )( void ))MK_FP( 0xFFFF, 0x0000 );
+  reset( );                                        /* fallback; does not return */
+}
+
 static void emit_io_out( unsigned reqId, const uint8_t *p )
 {
   unsigned port  = rd16( p );
@@ -329,6 +344,7 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
     case OP_MEM_WRITE: emit_mem_write( reqId, p ); break;
     case OP_IO_IN:     emit_io_in( reqId, p );     break;
     case OP_IO_OUT:    emit_io_out( reqId, p );    break;
+    case OP_REBOOT:    do_reboot( );               break;   /* never returns */
     default:
       send_error( reqId, ST_BAD_ARGS );
       break;

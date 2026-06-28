@@ -159,6 +159,18 @@ class ConnectionManager:
                 return rid
         raise RuntimeError("no free request ids")
 
+    async def send_oneway(self, op: int, payload: bytes = b""):
+        """Send a frame and do NOT await a reply (e.g. REBOOT, where the box
+        resets before it could answer)."""
+        if self._writer is None:
+            raise ConnectionError("serial stream not open")
+        self._writer.write(protocol.encode_serial(op, self._alloc_req(), payload))
+        await self._writer.drain()
+
+    async def reboot(self):
+        """Warm-boot the DOS box (it will reload COMRADE.EXE from AUTOEXEC)."""
+        await self.send_oneway(Op.REBOOT)
+
     async def request(self, op: int, payload: bytes = b"", timeout: float | None = None):
         timeout = self.op_timeout if timeout is None else timeout
         if self._writer is None:

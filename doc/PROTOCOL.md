@@ -62,6 +62,7 @@ frame and one brief DOS-safe window.
 | 0x0B | IO_IN       | host→DOS | IO_DATA |
 | 0x0C | IO_OUT      | host→DOS | IO_OK |
 | 0x0D | KEYS_RAW    | host→DOS | KEYS_RAW_OK |
+| 0x0E | REBOOT      | host→DOS | *(none — the box warm-boots; no reply)* |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
 | 0x82 | SCREEN_DATA | DOS→host | |
@@ -108,6 +109,8 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   command 0xD2, so each raises a real INT 9 — reaches INT 9-hookers (games,
   full-screen apps) the BIOS buffer can't.
 - **KEYS_RAW_OK** `injected:2` — scancode bytes written.
+- **REBOOT** *(empty)* — warm-boots the box (BDA reset flag + 8042 `0xFE`). No
+  reply (the machine resets); the bridge auto-reconnects when the agent reloads.
 - **FILE_READ** `path:str | offset:4 | maxlen:2`.
 - **FILE_DATA** `status:1 | total:4 | offset:4 | dlen:2 | data[dlen]` — `total`
   is the file size; `eof` when `offset+dlen >= total`.

@@ -345,6 +345,77 @@ async def io_out(port: int, value: int, width: int = 1) -> dict:
     return {"port": port, "value": value, "width": width, "ok": True}
 
 
+@mcp.tool(name="reboot",
+          description="Warm-boot the DOS box; it reloads COMRADE.EXE from "
+                      "AUTOEXEC and the bridge auto-reconnects. Running programs "
+                      "are lost.")
+async def reboot() -> dict:
+    cm = _cm()
+    await cm.reboot()
+    return {"ok": True, "rebooting": True,
+            "note": "box is restarting; the bridge will auto-reconnect"}
+
+
+async def _wait_for_reboot(cm, timeout: float):
+    """After a reboot, wait for the agent to go silent then come back. Returns
+    (went_down, new_machine | None)."""
+    loop = asyncio.get_event_loop()
+    went_down = False
+    t0 = loop.time()
+    while loop.time() - t0 < 12:                  # phase 1: agent stops answering
+        try:
+            await cm.probe(timeout=2)
+            await asyncio.sleep(0.5)
+        except Exception:                         # ConnectionError (drop) or timeout (silent)
+            went_down = True
+            break
+    t1 = loop.time()
+    while loop.time() - t1 < timeout:             # phase 2: agent comes back
+        try:
+            h = await cm.probe(timeout=3)
+            if h.get("machine"):
+                return went_down, h["machine"]
+        except Exception:
+            pass
+        await asyncio.sleep(1)
+    return went_down, None
+
+
+@mcp.tool(name="update_agent",
+          description="Push a new COMRADE.EXE to the DOS box and reboot into it. "
+                      "Reads host_path (default dist/COMRADE.EXE on the bridge "
+                      "host), backs up the on-disk copy to a .BAK, writes + "
+                      "verifies the new binary, reboots, and waits for the new "
+                      "agent to come back -- reporting old vs new version. DANGER: "
+                      "a broken build leaves the box needing physical recovery "
+                      "(the .BAK helps); test the build under QEMU first.")
+async def update_agent(host_path: str = "dist/COMRADE.EXE",
+                       dos_path: str = "C:\\COMRADE.EXE", backup: bool = True,
+                       timeout: float = 90.0) -> dict:
+    cm = _cm()
+    with open(host_path, "rb") as f:
+        new_bytes = f.read()
+    old_version = (cm.hello or {}).get("machine")
+    bak = None
+    if backup:
+        try:
+            cur, _t, _e = await cm.read_file(dos_path)
+            bak = dos_path.rsplit(".", 1)[0] + ".BAK"
+            await cm.write_file(bak, cur)
+        except Exception as exc:                  # noqa: BLE001
+            bak = f"(skipped: {exc})"
+    await cm.write_file(dos_path, new_bytes)
+    back, _t, _e = await cm.read_file(dos_path)
+    if back != new_bytes:
+        raise RuntimeError("write verification failed; did NOT reboot")
+    await cm.reboot()
+    went_down, new_version = await _wait_for_reboot(cm, timeout)
+    return {"ok": new_version is not None, "old_version": old_version,
+            "new_version": new_version, "rebooted": went_down,
+            "bytes_written": len(new_bytes), "backup": bak,
+            "dos_path": dos_path}
+
+
 @mcp.tool(name="run_command",
           description="Type a command at the DOS prompt, run it, and return "
                       "its console output. Polls the output stream until it "

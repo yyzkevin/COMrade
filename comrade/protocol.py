@@ -57,6 +57,7 @@ class Op(IntEnum):
     IO_IN = 0x0B
     IO_OUT = 0x0C
     KEYS_RAW = 0x0D
+    REBOOT = 0x0E
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
