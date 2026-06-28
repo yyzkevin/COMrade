@@ -1,13 +1,13 @@
 # COMrade
 
-**Agentic control of a real, vintage MS-DOS machine — from Claude Code, over a serial cable.**
+**Agentic control of a real, vintage MS-DOS machine — from Codex, Claude Code, or any MCP-capable agent, over a serial cable.**
 
 COMrade lets a modern AI coding agent drive an actual DOS PC the way a person would, but programmatically and losslessly: watch its screen and console output, type commands and run programs, read and write files, list directories, and even poke raw memory and I/O ports — all over a single RS-232 serial line, with no network stack on the DOS side and no screen-scraping guesswork.
 
 It is two small pieces:
 
 - **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~54 KB) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
-- **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Claude Code as a clean set of tools.
+- **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
 Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **18/18**, Python unit suite **47/47**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
 
@@ -15,7 +15,7 @@ Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **18
 
 ## Why
 
-Bringing up and debugging vintage hardware (here, an IBM PC110-class 486 palmtop) means a lot of "type this, watch that, read this file, peek that register." COMrade turns all of that into tool calls an agent can make — so you can ask Claude Code to *"run the build and show me the errors,"* *"dump the BIOS data area,"* or *"check the PIC mask,"* and it just happens, on the real metal, over a serial cable.
+Bringing up and debugging vintage hardware (here, an IBM PC110-class 486 palmtop) means a lot of "type this, watch that, read this file, peek that register." COMrade turns all of that into tool calls an agent can make — so you can ask Codex or Claude Code to *"run the build and show me the errors,"* *"dump the BIOS data area,"* or *"check the PIC mask,"* and it just happens, on the real metal, over a serial cable.
 
 The hard part is doing it **reliably while another program owns the machine**. COMrade captures the character stream at the DOS output interrupt (so nothing scrolls past unseen), injects keystrokes through the BIOS buffer, and does file I/O only in DOS-safe windows — all from a tiny interrupt-driven resident that never blocks the foreground.
 
@@ -60,7 +60,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 ## How it works
 
 ```
-  Claude Code ──stdio MCP──► comrade (Python bridge)
+  Codex / Claude Code ──stdio MCP──► comrade (Python bridge)
                                   │  serial byte stream, SYNC+checksum framed,
                                   │  LZSS-compressed  (115200 baud)
                                   ▼
@@ -101,10 +101,14 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
 
 - **Linux / macOS control host (simplest):** plug a USB-serial adapter in, null-modem it to the DOS box's COM1, and run the bridge directly:
   ```
+  codex mcp add comrade -- /path/.venv/bin/python -m comrade --serial /dev/ttyUSB0 --baud 115200
+  # or, for Claude Code:
   claude mcp add comrade -- /path/.venv/bin/python -m comrade --serial /dev/ttyUSB0 --baud 115200
   ```
 - **Control host can't do native serial (e.g. Windows), or it's remote:** put a small box next to the DOS machine as a **serial↔TCP relay** — `ser2net` in raw mode, or the dependency-light `tools/pi-relay.py` (great on an old Raspberry Pi) — and connect over TCP:
   ```
+  codex mcp add comrade -- /path/.venv/bin/python -m comrade --tcp <relay-ip>:2001
+  # or, for Claude Code:
   claude mcp add comrade -- /path/.venv/bin/python -m comrade --tcp <relay-ip>:2001
   ```
 - **No hardware yet (development):** QEMU bridges the guest COM1 to a host socket:
@@ -112,6 +116,8 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
   qemu-system-i386 ... -serial tcp:127.0.0.1:7777,server,nowait
   .venv/bin/python -m comrade --tcp 127.0.0.1:7777
   ```
+
+Codex stores MCP server configuration in `~/.codex/config.toml` and shares it across the Codex CLI, app, and IDE extension. After adding COMrade, use `/mcp` in Codex to confirm the server is enabled and its tools are visible.
 
 > ⚠️ **Use a USB-serial adapter, never the Raspberry Pi GPIO UART pins directly.** A PC COM port is ±12 V RS-232; the Pi's GPIO is 3.3 V TTL — wiring them together **destroys the Pi**. (A MAX3232 level shifter in between is the only safe way to use GPIO.)
 
