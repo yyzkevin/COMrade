@@ -1,0 +1,80 @@
+#!/bin/sh
+# run-bridge-test.sh - QEMU end-to-end test of the SERIAL COMRADE.
+#
+# Boots DOS, installs COMRADE on COM1, drops to the command prompt.  QEMU
+# bridges the guest COM1 to a host TCP socket; the Python bridge connects to it
+# and drives the box (screen / keys / files / lossless scroll).  COM2 = boot log.
+#
+#   DOS=msdos   ./run-bridge-test.sh    (default: real MS-DOS 6.22)
+#   DOS=freedos ./run-bridge-test.sh    (FreeDOS)
+set -e
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+CACHE="$HERE/cache"
+EXE="$ROOT/dist/COMRADE.EXE"
+PORT="${BRIDGE_PORT:-7799}"
+DOS="${DOS:-msdos}"
+PY="$ROOT/.venv/bin/python"
+export MTOOLS_SKIP_CHECK=1
+
+[ -f "$EXE" ] || { echo "Build first: (cd $ROOT && . ./env.sh && ./build.sh)"; exit 1; }
+[ -x "$PY" ] || PY="python3"
+mkdir -p "$CACHE"
+
+# --- pick a bootable base floppy --------------------------------------------
+if [ "$DOS" = "msdos" ]; then
+  BASE="$CACHE/md622/MSDOS_6.22/Disk1.img"
+  if [ ! -f "$BASE" ]; then
+    echo "Fetching MS-DOS 6.22 install disks..."
+    curl -fsSL -o "$CACHE/msdos622.zip" \
+      "https://archive.org/download/msdos-6.22/MSDOS_6.22.zip"
+    "$PY" -c "import zipfile; zipfile.ZipFile('$CACHE/msdos622.zip').extractall('$CACHE/md622')"
+  fi
+else
+  BASE="$CACHE/freedos144.img"
+  SIB="/root/dos/test/qemu/cache"
+  [ -f "$BASE" ] || { [ -f "$SIB/freedos144.img" ] && cp "$SIB/freedos144.img" "$BASE"; }
+  [ -f "$BASE" ] || curl -fsSL -o "$BASE" \
+    "https://raw.githubusercontent.com/codercowboy/freedosbootdisks/master/bootdisks/freedos.boot.disk.1.4MB.img"
+fi
+
+# --- build the test floppy (keep the base's boot files; swap AUTOEXEC) ------
+IMG="$HERE/test.img"
+cp "$BASE" "$IMG"
+sed 's/$/\r/' "$HERE/autoexec.bat" > "$HERE/autoexec.crlf"   # DOS needs CRLF
+mcopy -o -i "$IMG" "$HERE/autoexec.crlf" ::AUTOEXEC.BAT
+mcopy -o -i "$IMG" "$EXE"                ::COMRADE.EXE
+
+# Seed a small tree of files so the `dir /s` scroll test spans several pages.
+printf x > "$HERE/.seed"
+for d in SUB1 SUB2 SUB3 SUB4 SUB5; do
+  mmd -i "$IMG" "::$d" 2>/dev/null || true
+  for n in $(seq 1 18); do mcopy -o -i "$IMG" "$HERE/.seed" "::$d/FILE$n.TXT" 2>/dev/null || true; done
+done
+rm -f "$HERE/.seed" "$HERE/autoexec.crlf"
+
+# A tiny program that block-writes ~15 KB to stdout via INT 21h AH=40h, for the
+# lossless large-output capture test (this is the path `type`/compilers use).
+"$PY" - "$HERE/big40.com" <<'PYEOF'
+import sys
+msg = b"".join(b"BIG40 line %03d block-write-marker ............\r\n" % i for i in range(300))
+dx = 0x0111
+code = bytes([0xB4,0x40,0xBB,0x01,0x00,0xB9,len(msg)&0xFF,(len(msg)>>8)&0xFF,
+              0xBA,dx&0xFF,dx>>8,0xCD,0x21,0xB4,0x4C,0xCD,0x21])
+open(sys.argv[1],"wb").write(code+msg)
+PYEOF
+mcopy -o -i "$IMG" "$HERE/big40.com" ::BIG40.COM
+rm -f "$HERE/big40.com"
+
+rm -f "$HERE/serial.txt"
+echo "Running serial bridge e2e (QEMU, DOS=$DOS) on COM1<->tcp:$PORT ..."
+cd "$ROOT"
+PYTHONPATH="$ROOT" "$PY" "$HERE/e2e_qemu.py" --img "$IMG" --port "$PORT" --serial "$HERE/serial.txt"
+rc=$?
+
+echo
+echo "================= DOS boot log (COM2) ================="
+tr -d '\r' < "$HERE/serial.txt" 2>/dev/null || true
+echo "======================================================"
+exit $rc

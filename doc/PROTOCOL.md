@@ -1,0 +1,175 @@
+# COMrade wire protocol
+
+The single human-readable spec for the binary protocol spoken over the serial
+line between the DOS resident agent (`COMRADE.EXE`) and the Python bridge
+(`comrade`). The two codecs that must match this doc:
+
+- **DOS side:** `src/proto.h` (opcodes/constants) + the emit/parse code in
+  `src/resident.cpp`, `src/fileops.cpp`, `src/dirlist.cpp`, `src/capture.cpp`,
+  `src/lzss.cpp`.
+- **Host side:** `comrade/protocol.py` (the full codec; also used by the test
+  double `tests/mock_dos.py`).
+
+All multi-byte integers are **little-endian** (x86-native, no byteswap).
+Strings are a `u16` length prefix followed by raw **CP437** bytes (DOS text is
+CP437, not UTF-8).
+
+## Transport & framing
+
+The link is a **serial byte stream** (COM1 / 16550 UART on hardware; a TCP
+socket standing in for the COM port under QEMU). It is **not** TCP/IP — there is
+no network stack on the DOS side. The bridge is the client; it opens the stream.
+
+Each frame on the wire:
+
+```
+  +------+--------+----------+--------+-----------+--------+
+  | 0xAA | type:1 | reqId:2  | len:2  | payload   | cksum  |
+  | SYNC |        | (LE)     | (LE)   | (len B)   | :1     |
+  +------+--------+----------+--------+-----------+--------+
+```
+
+- `SYNC` = `0xAA` marks a frame start; the de-framer hunts for it and resyncs
+  past line noise.
+- `cksum` = 8-bit additive sum of the **inner** bytes `type, reqId, len,
+  payload` (i.e. everything between SYNC and cksum), mod 256. A bad checksum is
+  dropped and the de-framer resyncs.
+- `reqId` correlates a reply to its request. `reqId == 0` marks an **unsolicited
+  DOS→host event** (only `HELLO` today).
+- **Reply opcode = request opcode `| 0x80`.**
+- A reply may also set bit **`0x40` (COMP_FLAG)** to mark a compressed payload
+  (see *Compression*). The host clears `0x40` before dispatching.
+
+The agent never emits a payload larger than its output buffer (~4300 bytes); the
+host de-framer (`MAX_PAYLOAD`) accepts up to 65535. File/console transfers are
+chunked to `chunk_max` (HELLO-negotiated, default 1024) so each op fits one
+frame and one brief DOS-safe window.
+
+## Opcodes
+
+| Code | Name | Dir | Reply |
+|------|------|-----|-------|
+| 0x01 | PING        | host→DOS | HELLO |
+| 0x02 | SCREEN_GET  | host→DOS | SCREEN_DATA |
+| 0x03 | KEYS_SEND   | host→DOS | KEYS_ACK |
+| 0x04 | FILE_READ   | host→DOS | FILE_DATA |
+| 0x05 | FILE_WRITE  | host→DOS | FILE_WROK |
+| 0x06 | DIR_LIST    | host→DOS | DIR_DATA |
+| 0x07 | FILE_ATTR   | host→DOS | FILE_ATTR_OK |
+| 0x08 | MEM_READ    | host→DOS | MEM_DATA |
+| 0x09 | MEM_WRITE   | host→DOS | MEM_WROK |
+| 0x0A | CONSOLE_GET | host→DOS | CONSOLE_DATA |
+| 0x0B | IO_IN       | host→DOS | IO_DATA |
+| 0x0C | IO_OUT      | host→DOS | IO_OK |
+| 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
+| 0x81 | PONG        | DOS→host | (reserved) |
+| 0x82 | SCREEN_DATA | DOS→host | |
+| 0x83 | KEYS_ACK    | DOS→host | |
+| 0x84 | FILE_DATA   | DOS→host | |
+| 0x85 | FILE_WROK   | DOS→host | |
+| 0x86 | DIR_DATA    | DOS→host | |
+| 0x87 | FILE_ATTR_OK| DOS→host | |
+| 0x88 | MEM_DATA    | DOS→host | |
+| 0x89 | MEM_WROK    | DOS→host | |
+| 0x8A | CONSOLE_DATA| DOS→host | |
+| 0x8B | IO_DATA     | DOS→host | |
+| 0x8C | IO_OK       | DOS→host | |
+| 0x8F | ERROR       | DOS→host | (any request can fail with this) |
+
+## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
+
+| Code | Name | Meaning |
+|------|------|---------|
+| 0 | OK | success |
+| 1 | NOT_FOUND | file/path not found (DOS err 2/3) |
+| 2 | ACCESS | access denied (DOS err 5) |
+| 3 | EOF | at/after end of file |
+| 4 | BAD_ARGS | malformed request / unknown opcode |
+| 5 | BUSY | DOS not in a safe window for this op — **retry** (see *DOS-safe window*) |
+| 0xFF | OTHER | other DOS error |
+
+## Payload layouts
+
+Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
+
+- **PING** → *(empty)*. Agent answers with **HELLO**.
+- **HELLO** `ver:1 | cols:1 | rows:1 | chunk_max:2 | machine:str`. Sent
+  unsolicited (reqId 0) on every connect, and as the reply to PING.
+- **SCREEN_GET** → *(empty)*.
+- **SCREEN_DATA** `mode:1 | cols:1 | rows:1 | curCol:1 | curRow:1 | curVis:1 |
+  cells[cols*rows × (char:1, attr:1)]` — a B800 snapshot of the live screen.
+- **KEYS_SEND** `count:2 | count × (scancode:1, ascii:1)`.
+- **KEYS_ACK** `injected:2` — pairs accepted into the BIOS type-ahead path.
+- **FILE_READ** `path:str | offset:4 | maxlen:2`.
+- **FILE_DATA** `status:1 | total:4 | offset:4 | dlen:2 | data[dlen]` — `total`
+  is the file size; `eof` when `offset+dlen >= total`.
+- **FILE_WRITE** `path:str | flags:1 | offset:4 | dlen:2 | data[dlen]`. Flags:
+  `WF_TRUNC 0x01` (create/truncate — set on the first chunk), `WF_APPEND 0x02`
+  (append at EOF, offset ignored). Both clear ⇒ seek to `offset`.
+- **FILE_WROK** `status:1 | written:4`.
+- **DIR_LIST** `path:str | start:2` — wildcard path (e.g. `A:\*.*`); `start` is
+  the continuation index (see below). An exact name is a stat.
+- **DIR_DATA** `count:2 | more:1 | count × entry`, where
+  `entry = attr:1 | wr_time:2 | wr_date:2 | size:4 | namelen:1 | name[namelen]`.
+  `more=1` means the buffer filled — re-request with `start += count` until
+  `more=0`. `wr_time`/`wr_date` are packed DOS fields (see below).
+- **FILE_ATTR** `path:str | set:1 | attr:1` — `set=1` writes `attr` (masked to
+  the settable bits), `set=0` just reads. Always replies with the resulting attr.
+- **FILE_ATTR_OK** `status:1 | attr:1`.
+- **MEM_READ** `addr:4 | len:2` — `addr` is a 20-bit linear address (0..0xFFFFF).
+- **MEM_DATA** `status:1 | addr:4 | len:2 | data[len]`.
+- **MEM_WRITE** `addr:4 | len:2 | data[len]`.
+- **MEM_WROK** `status:1 | written:2`.
+- **IO_IN** `port:2 | width:1` — `width` 1 (byte) or 2 (word); else `BAD_ARGS`.
+- **IO_DATA** `status:1 | width:1 | value:4` (value uses the low `width` bytes).
+- **IO_OUT** `port:2 | width:1 | value:4`.
+- **IO_OK** `status:1`.
+- **CONSOLE_GET** `sinceSeq:4 | maxLen:2` — `maxLen=0` is a cheap "where's the
+  head?" query (returns 0 bytes).
+- **CONSOLE_DATA** `baseSeq:4 | nextSeq:4 | overflow:1 | dlen:2 | data[dlen]`.
+- **ERROR** `code:1 | msg:str`.
+
+MEM_* and IO_* are pure CPU operations (real-mode far-pointer load/store, IN/OUT)
+— no DOS calls, so the agent serves them immediately (no `BUSY`/safe-window).
+Memory covers the real-mode space only (extended memory >1 MB is unreachable from
+real mode). 32-bit port I/O is not supported (no use on a 16-bit ISA bus).
+
+### DOS attribute byte
+
+`RDONLY 0x01 · HIDDEN 0x02 · SYSTEM 0x04 · VOLID 0x08 · SUBDIR 0x10 · ARCH 0x20`.
+`FILE_ATTR` set masks to the settable bits `RDONLY|HIDDEN|SYSTEM|ARCH` (0x27);
+DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
+
+### DOS packed date/time (`wr_date` / `wr_time`)
+
+`date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
+`time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
+
+## Console capture cursor model
+
+The agent keeps a 32 KB ring of every console byte ever emitted (INT 29h hook).
+`seq` is a **monotonic count of total bytes ever captured** (the ring head), not
+a ring offset. To pull losslessly:
+
+1. Send `CONSOLE_GET sinceSeq=<last next_seq>` (start at 0, or use `maxLen=0` to
+   read the current head).
+2. The reply's `baseSeq` is the first seq actually returned; **`nextSeq` is what
+   you pass as the next `sinceSeq`.**
+3. `overflow=1` means data between your `sinceSeq` and `baseSeq` fell off the
+   ring before you read it (you fell >32 KB behind) — a gap, not silent loss.
+
+## Compression (COMP_FLAG = 0x40)
+
+The 115200-baud link (~11.2 KB/s) is the bottleneck. When a reply payload
+compresses smaller, the agent LZSS-compresses it and sets bit `0x40` in the type
+byte; the payload then becomes `origLen:2 | lzss[...]`. Requests are never
+compressed; if compression wouldn't help, the payload is sent raw (flag clear) —
+so old/raw frames stay fully compatible. The host de-framer transparently
+decompresses and clears the flag before dispatch.
+
+**LZSS stream format** (stateless per frame): groups of `flagByte:1` + up to 8
+tokens. Flag bit (LSB first): `1` = literal (next 1 byte), `0` = match (next 2
+bytes `b0,b1`): `distance = (b0 | ((b1>>4)<<8)) + 1`, `length = (b1 & 0x0F) + 3`.
+Window 4096, min match 3, max match 18. Copy `length` bytes from `distance` back
+in the output. Encoder: `src/lzss.cpp`; decoder: `lzss_decompress` in
+`comrade/protocol.py`.

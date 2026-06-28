@@ -1,0 +1,137 @@
+# COMrade
+
+**Agentic control of a real, vintage MS-DOS machine — from Claude Code, over a serial cable.**
+
+COMrade lets a modern AI coding agent drive an actual DOS PC the way a person would, but programmatically and losslessly: watch its screen and console output, type commands and run programs, read and write files, list directories, and even poke raw memory and I/O ports — all over a single RS-232 serial line, with no network stack on the DOS side and no screen-scraping guesswork.
+
+It is two small pieces:
+
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~54 KB) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Claude Code as a clean set of tools.
+
+Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **18/18**, Python unit suite **47/47**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
+
+---
+
+## Why
+
+Bringing up and debugging vintage hardware (here, an IBM PC110-class 486 palmtop) means a lot of "type this, watch that, read this file, peek that register." COMrade turns all of that into tool calls an agent can make — so you can ask Claude Code to *"run the build and show me the errors,"* *"dump the BIOS data area,"* or *"check the PIC mask,"* and it just happens, on the real metal, over a serial cable.
+
+The hard part is doing it **reliably while another program owns the machine**. COMrade captures the character stream at the DOS output interrupt (so nothing scrolls past unseen), injects keystrokes through the BIOS buffer, and does file I/O only in DOS-safe windows — all from a tiny interrupt-driven resident that never blocks the foreground.
+
+## What it can do
+
+- **Lossless console capture.** Hooks INT 29h (DOS "fast console output") into a 32 KB ring, so fast scrolling and large dumps (`DIR /S`, compiler output, `TYPE` of a big file) are captured in full — not just whatever's on screen at snapshot time.
+- **Live screen snapshots.** B800 text-mode reads for TUIs/editors, with cursor.
+- **Run programs.** Inject keystrokes (with `{Enter}`/`{Esc}`/`{F1}`/`{Ctrl+C}` tokens), or `run_command` to type-run-and-collect-output in one call.
+- **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved.
+- **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
+- **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
+- **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
+
+### Example session
+
+```
+run_command("ver")            → "MS-DOS Version 6.22"
+dir_list("C:\\*.EXE")         → [{name: "FOO.EXE", size: 18342, mtime: ...}, ...]
+file_read("C:\\CONFIG.SYS")   → "DEVICE=C:\\DOS\\HIMEM.SYS ..."
+mem_dump("0040:0000", 32)     → 00400  XX XX XX XX-...  (BIOS data area)
+io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
+```
+
+## The tools
+
+| | Tool | Does |
+|---|---|---|
+| **Observe** | `dos_status` | connection + machine info, round-trip ping |
+| | `screen_read` | current 80×25 screen + cursor (B800 snapshot) |
+| | `console_read` | lossless output stream, pulled incrementally by sequence number |
+| **Drive** | `keys_send` | inject keystrokes (`{Enter}`, `{Esc}`, `{F1}`, `{Ctrl+C}`, …) |
+| | `run_command` | type a command, run it, return its output once idle |
+| **Files** | `file_read` / `file_write` | read/write file contents (text or base64) |
+| | `dir_list` | directory listing — names, sizes, attributes, timestamps |
+| | `file_stat` | stat a single file/dir |
+| | `file_setattr` | set/clear hidden, system, read-only, archive |
+| **Hardware** | `mem_read` / `mem_write` / `mem_dump` | real-mode memory (IVT, BIOS, video, ROM, RAM) |
+| | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) |
+
+> `mem_write` and `io_out` are deliberately unguarded — like `DEBUG`'s `E`/`O`. They can reprogram hardware or crash the box. That's the point of a bring-up tool, but there's no seatbelt.
+
+## How it works
+
+```
+  Claude Code ──stdio MCP──► comrade (Python bridge)
+                                  │  serial byte stream, SYNC+checksum framed,
+                                  │  LZSS-compressed  (115200 baud)
+                                  ▼
+                  ┌───────────── DOS box ─────────────┐
+                  │ COMRADE.EXE (resident TSR):        │
+                  │  • 16550 UART IRQ on COM1          │
+                  │  • INT 29h hook → 32 KB capture ring│
+                  │  • B800 screen snapshots           │
+                  │  • BIOS keyboard-buffer injection  │
+                  │  • file I/O in the INT 28h window  │
+                  │  • far-pointer mem + IN/OUT access │
+                  └────────────────────────────────────┘
+```
+
+**Why serial, not a network stack?** A DOS TCP/IP stack (mTCP, etc.) is cooperative — it must be *driven* constantly, and doing that from interrupt context while DOS runs an arbitrary program either crashes the box or never gets serviced. A UART is hardware interrupt-driven and byte-oriented: the ISR is tiny and safe to fire any time, including mid-command. That single change dissolved the whole problem.
+
+The wire protocol (frame format, opcodes, payloads, compression) is documented in **[doc/PROTOCOL.md](doc/PROTOCOL.md)**. The architecture, the hard-won real-mode/ISR lessons, and the hardware bring-up checklist are in **[STATUS.md](STATUS.md)**.
+
+## Quickstart
+
+**Requirements:** Python 3.10+. To *rebuild* the agent (optional — a prebuilt EXE ships): Open Watcom (16-bit DOS cross-compiler; `env.sh` expects it at `/root/watcom` — edit for your path). To run the QEMU tests: `qemu-system-i386`, `mtools`, `curl`.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e .[test]        # installs mcp + pyserial-asyncio (+ test extras)
+
+# (optional) rebuild the DOS agent:
+. ./env.sh && ./build.sh                # -> dist/COMRADE.EXE
+
+# run the suites:
+.venv/bin/pytest tests/                 # 47 passing
+DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 18 checks
+```
+
+## Connecting to real hardware
+
+On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 115200`. Then connect the bridge from your control machine. Three common topologies:
+
+- **Linux / macOS control host (simplest):** plug a USB-serial adapter in, null-modem it to the DOS box's COM1, and run the bridge directly:
+  ```
+  claude mcp add comrade -- /path/.venv/bin/python -m comrade --serial /dev/ttyUSB0 --baud 115200
+  ```
+- **Control host can't do native serial (e.g. Windows), or it's remote:** put a small box next to the DOS machine as a **serial↔TCP relay** — `ser2net` in raw mode, or the dependency-light `tools/pi-relay.py` (great on an old Raspberry Pi) — and connect over TCP:
+  ```
+  claude mcp add comrade -- /path/.venv/bin/python -m comrade --tcp <relay-ip>:2001
+  ```
+- **No hardware yet (development):** QEMU bridges the guest COM1 to a host socket:
+  ```
+  qemu-system-i386 ... -serial tcp:127.0.0.1:7777,server,nowait
+  .venv/bin/python -m comrade --tcp 127.0.0.1:7777
+  ```
+
+> ⚠️ **Use a USB-serial adapter, never the Raspberry Pi GPIO UART pins directly.** A PC COM port is ±12 V RS-232; the Pi's GPIO is 3.3 V TTL — wiring them together **destroys the Pi**. (A MAX3232 level shifter in between is the only safe way to use GPIO.)
+
+For first-boot guidance (start at 38400 baud, minimal DOS config, then step up to 115200), see **[STATUS.md](STATUS.md) → Hardware bring-up**.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `src/` | the DOS agent (C++/asm, Open Watcom) |
+| `comrade/` | the Python MCP bridge |
+| `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
+| `dist/COMRADE.EXE` | prebuilt agent binary |
+| `doc/PROTOCOL.md` | wire protocol spec |
+| `STATUS.md` | architecture, design rationale, hardware bring-up |
+| `tests/` | Python unit suite + the QEMU end-to-end harness |
+
+## Status
+
+Works end to end on real MS-DOS 6.22 and FreeDOS under QEMU. Not yet exercised on
+physical hardware — the only change there is pointing the bridge at a real serial
+port. Known caveats and the resilience to-do list are tracked in
+[STATUS.md](STATUS.md).

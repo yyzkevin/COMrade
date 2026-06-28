@@ -1,0 +1,250 @@
+"""
+End-to-end test of the bridge against the in-process DOS double (no QEMU):
+MockDos runs a loopback serial socket (like QEMU's COM1<->socket bridge), the
+ConnectionManager connects to it, and we drive every high-level operation plus
+the MCP tools.
+"""
+
+import asyncio
+
+import pytest
+import pytest_asyncio
+
+from comrade import keymap, screen, server
+from comrade.connection import ConnectionManager
+from mock_dos import MockDos
+
+
+@pytest_asyncio.fixture
+async def linked():
+    dos = MockDos(chunk_max=512)
+    await dos.start_server()
+    cm = ConnectionManager(op_timeout=5, chunk_max=512)
+    await cm.start(dos.open_stream)
+    await asyncio.wait_for(cm.connected.wait(), 5)
+    try:
+        yield cm, dos
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_hello_and_ping(linked):
+    cm, dos = linked
+    assert cm.hello["machine"].startswith("MOCK DOS")
+    assert cm.hello["cols"] == 80 and cm.hello["rows"] == 25
+    rtt = await cm.ping()
+    assert rtt >= 0
+
+
+@pytest.mark.asyncio
+async def test_screen_read(linked):
+    cm, dos = linked
+    dos.set_screen(["HELLO DOS", "second line"])
+    view = screen.render(await cm.get_screen())
+    assert view.text.split("\n")[0] == "HELLO DOS"
+    assert view.text.split("\n")[1] == "second line"
+
+
+@pytest.mark.asyncio
+async def test_keys_send(linked):
+    cm, dos = linked
+    injected = await cm.send_keys(keymap.parse("dir{Enter}"))
+    assert injected == 4
+    assert dos.injected[-1] == (0x1C, 0x0D)
+
+
+@pytest.mark.asyncio
+async def test_file_write_read_roundtrip(linked):
+    cm, dos = linked
+    blob = bytes(range(256)) * 8         # 2048 bytes -> spans multiple 512B chunks
+    blob = bytes(b if b not in (0,) else 1 for b in blob)  # avoid NUL ambiguity in fs
+    written = await cm.write_file("C:\\BIG.DAT", blob, mode="overwrite")
+    assert written == len(blob)
+    data, total, eof = await cm.read_file("C:\\BIG.DAT")
+    assert data == blob and total == len(blob) and eof
+
+
+@pytest.mark.asyncio
+async def test_file_append(linked):
+    cm, dos = linked
+    await cm.write_file("C:\\LOG.TXT", b"one\r\n", mode="overwrite")
+    await cm.write_file("C:\\LOG.TXT", b"two\r\n", mode="append")
+    data, _total, _eof = await cm.read_file("C:\\LOG.TXT")
+    assert data == b"one\r\ntwo\r\n"
+
+
+@pytest.mark.asyncio
+async def test_file_not_found(linked):
+    cm, dos = linked
+    from comrade.protocol import DosError
+    with pytest.raises(DosError):
+        await cm.read_file("C:\\NOPE.TXT")
+
+
+@pytest.mark.asyncio
+async def test_console_fast_scroll_lossless(linked):
+    cm, dos = linked
+    # Simulate a fast, long scroll: 60 KB pushed at once.
+    big = "".join(f"line {i:05d} of fast scrolling output\r\n" for i in range(1500))
+    dos.push_console(big)
+    seq = 0
+    collected = []
+    while True:
+        chunk = await cm.read_console(seq, 512)
+        if not chunk["data"]:
+            seq = chunk["next_seq"]
+            break
+        collected.append(chunk["data"])
+        seq = chunk["next_seq"]
+    joined = b"".join(collected).decode("cp437")
+    assert joined == big                 # nothing lost across chunk boundaries
+    assert "line 00000" in joined and "line 01499" in joined
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_via_server(linked):
+    cm, dos = linked
+    server._state["cm"] = cm
+    try:
+        st = await server.dos_status()
+        assert st["connected"] and st["dos"]["machine"].startswith("MOCK DOS")
+
+        await server.file_write(path="C:\\T.TXT", data="hello world")
+        rd = await server.file_read(path="C:\\T.TXT")
+        assert rd["data"] == "hello world" and rd["eof"]
+
+        dos.set_screen(["EDITOR VIEW"])
+        sr = await server.screen_read()
+        assert sr["text"].split("\n")[0] == "EDITOR VIEW"
+
+        res = await server.run_command("dir", timeout=5, idle_ms=300)
+        assert "[ran dir]" in res["text"]
+        assert "A.TXT" in res["text"]
+        assert res["idle"] is True
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_dir_list_and_file_stat(linked):
+    cm, dos = linked
+    await cm.write_file("C:\\AAA.TXT", b"hello", mode="overwrite")
+    await cm.write_file("C:\\BBB.DAT", b"x" * 100, mode="overwrite")
+    entries = await cm.list_dir("C:\\*.*")
+    names = {e["name"]: e for e in entries}
+    assert "AAA.TXT" in names and "BBB.DAT" in names
+    assert names["AAA.TXT"]["size"] == 5 and names["BBB.DAT"]["size"] == 100
+
+    server._state["cm"] = cm
+    try:
+        dl = await server.dir_list("C:\\")          # 'C:\' -> wildcard
+        assert dl["count"] >= 2
+        st = await server.file_stat("C:\\AAA.TXT")
+        assert st["exists"] and st["entry"]["size"] == 5
+        miss = await server.file_stat("C:\\NOPE.XXX")
+        assert miss["exists"] is False and miss["entry"] is None
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_file_setattr(linked):
+    cm, dos = linked
+    await cm.write_file("C:\\SECRET.TXT", b"shh", mode="overwrite")
+    # default attribute is archive only
+    assert await cm.file_attr("C:\\SECRET.TXT") == 0x20
+
+    server._state["cm"] = cm
+    try:
+        r = await server.file_setattr("C:\\SECRET.TXT", hidden=True, readonly=True)
+        assert r["is_hidden"] and r["is_readonly"] and r["attr"] == 0x23
+        # visible+flagged through dir_list too
+        ents = {e["name"]: e for e in await cm.list_dir("C:\\*.*")}
+        assert ents["SECRET.TXT"]["is_hidden"] and ents["SECRET.TXT"]["is_readonly"]
+        # clearing one flag preserves the others
+        r2 = await server.file_setattr("C:\\SECRET.TXT", readonly=False)
+        assert r2["is_hidden"] and not r2["is_readonly"] and r2["attr"] == 0x22
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_start_tolerates_unreachable_box_then_reconnects():
+    # The MCP server must come up even if the DOS box / relay is unreachable at
+    # startup (the "Failed to connect" bug), and reconnect once it appears.
+    dos = MockDos(chunk_max=512)
+    await dos.start_server()
+    cm = ConnectionManager(op_timeout=2, chunk_max=512)
+    calls = {"n": 0}
+
+    async def flaky_open():
+        calls["n"] += 1
+        if calls["n"] <= 1:                      # first attempt: nothing there yet
+            raise ConnectionRefusedError("relay down")
+        return await dos.open_stream()
+
+    await cm.start(flaky_open)                    # must NOT raise
+    assert not cm.connected.is_set()             # server up, link still down
+
+    server._state["cm"] = cm
+    try:
+        st = await server.dos_status()           # status works while disconnected
+        assert st["connected"] is False
+        await asyncio.wait_for(cm.connected.wait(), 6)   # auto-reconnects
+        assert cm.hello["machine"].startswith("MOCK DOS")
+        assert (await server.dos_status())["connected"] is True
+    finally:
+        server._state["cm"] = None
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_mem_and_io_access(linked):
+    cm, dos = linked
+    # memory write/read round-trip
+    await cm.mem_write(0x4F0, bytes(range(32)))
+    assert await cm.mem_read(0x4F0, 32) == bytes(range(32))
+    # large (chunked) memory round-trip
+    blob = bytes((i * 7) & 0xFF for i in range(2000))
+    await cm.mem_write(0x10000, blob)
+    assert await cm.mem_read(0x10000, len(blob)) == blob
+    # I/O port round-trip (byte + word)
+    await cm.io_out(0x80, 0x5A, width=1)
+    assert await cm.io_in(0x80, width=1) == 0x5A
+    await cm.io_out(0x60, 0xBEEF, width=2)
+    assert await cm.io_in(0x60, width=2) == 0xBEEF
+    # unsupported width -> error
+    from comrade.protocol import DosError
+    with pytest.raises(DosError):
+        await cm.io_in(0x60, width=4)
+
+    server._state["cm"] = cm
+    try:
+        r = await server.mem_read("B800:0010", 4)           # SEG:OFF addressing
+        assert r["address"] == 0xB8010 and r["encoding"] == "hex"
+        await server.mem_write(0xB8000, "4869", encoding="hex")   # hex 'Hi'
+        assert (await server.mem_read(0xB8000, 2))["data"] == "4869"
+        v = await server.io_in(port=0x80, width=1)
+        assert v["value"] == 0x5A and v["hex"] == "0x5a"
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_mem_dump(linked):
+    cm, dos = linked
+    for i, b in enumerate(b"DEBUG-style\x00\xFF dump!"):
+        dos.mem[0xB8000 + i] = b
+    server._state["cm"] = cm
+    try:
+        d = await server.mem_dump("B800:0000", 32)
+        assert d["address"] == 0xB8000 and d["length"] == 32
+        first = d["text"].splitlines()[0]
+        assert first.startswith("B8000  ")          # linear address label
+        assert "44 45 42 55 47 2D 73 74-79 6C 65" in first  # 'DEBUG-style' hex, dash mid-row
+        assert "DEBUG-style." in first               # ASCII column (NUL -> '.')
+    finally:
+        server._state["cm"] = None

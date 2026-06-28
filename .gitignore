@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# DOS build intermediates (the prebuilt dist/COMRADE.EXE is kept in the repo)
+build/
+
+# QEMU test runtime: downloaded OS images, generated floppies, serial/boot logs
+tests/qemu/cache/
+tests/qemu/*.img
+tests/qemu/*.com
+tests/qemu/*.log
+tests/qemu/serial.txt
+tests/qemu/stt.txt
+
+# Superseded mTCP-era code, kept on disk but untracked (pre serial pivot).
+# Remove these lines or `git add -f` if you want them in history.
+vendor/
+attic/

@@ -1,0 +1,364 @@
+"""
+server.py - the FastMCP stdio server exposing the DOS box as MCP tools.
+
+Claude Code launches this over stdio; it opens (as a client) the serial stream
+to the DOS resident agent -- a real serial port on hardware, or a TCP socket
+standing in for the COM port under QEMU.  Tools map onto the control protocol:
+
+  screen_read   -> SCREEN_GET     (current painted 80x25 screen + cursor)
+  console_read  -> CONSOLE_GET    (lossless output stream, pull by seq)
+  keys_send     -> KEYS_SEND      (inject keystrokes)
+  file_read     -> FILE_READ      (out-of-band file read, chunked)
+  file_write    -> FILE_WRITE     (out-of-band file write, chunked)
+  dir_list      -> DIR_LIST       (out-of-band directory listing, continuation)
+  file_stat     -> DIR_LIST       (find-first of an exact name)
+  file_setattr  -> FILE_ATTR      (out-of-band get-modify-set of DOS attributes)
+  run_command   -> KEYS_SEND + CONSOLE_GET poll loop
+  dos_status    -> connection + HELLO info / ping
+
+All logging is forced to stderr (stdout is the MCP JSON-RPC channel).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+from contextlib import asynccontextmanager
+
+from mcp.server.fastmcp import FastMCP
+
+from . import console as console_mod
+from . import keymap, protocol, screen
+from .connection import ConnectionManager
+
+log = logging.getLogger("comrade.server")
+
+# Set by __main__ before mcp.run().
+CONFIG = {"transport": "tcp", "host": "127.0.0.1", "port": 7777,
+          "device": "/dev/ttyUSB0", "baud": 115200,
+          "op_timeout": 8.0, "chunk_max": 1024}
+
+# Single shared connection manager (one DOS box per bridge).
+_state: dict = {"cm": None}
+
+
+def _cm() -> ConnectionManager:
+    cm = _state["cm"]
+    if cm is None:
+        raise RuntimeError("bridge not started")
+    return cm
+
+
+async def _open_stream():
+    if CONFIG["transport"] == "tcp":
+        return await asyncio.open_connection(CONFIG["host"], CONFIG["port"])
+    try:
+        import serial_asyncio  # pyserial-asyncio, only needed for real hardware
+    except ImportError as exc:
+        raise RuntimeError(
+            "the --serial transport needs pyserial-asyncio: "
+            "`pip install pyserial-asyncio` (or `pip install -e .`)") from exc
+    dev = CONFIG["device"]
+    try:
+        return await serial_asyncio.open_serial_connection(
+            url=dev, baudrate=CONFIG["baud"])
+    except Exception as exc:  # noqa: BLE001 — surface a usable message, not a raw traceback
+        raise RuntimeError(
+            f"cannot open serial device {dev!r} at {CONFIG['baud']} baud: {exc}. "
+            f"Check the node exists (`dmesg | grep tty`) and you are in the "
+            f"`dialout` group.") from exc
+
+
+@asynccontextmanager
+async def _lifespan(_server: FastMCP):
+    cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+    await cm.start(_open_stream)
+    _state["cm"] = cm
+    try:
+        yield {"cm": cm}
+    finally:
+        await cm.stop()
+        _state["cm"] = None
+
+
+mcp = FastMCP("comrade", lifespan=_lifespan)
+
+
+@mcp.tool(name="dos_status",
+          description="Connection status to the DOS box plus its HELLO info "
+                      "(screen size, protocol version, machine). Includes a "
+                      "round-trip ping when connected.")
+async def dos_status() -> dict:
+    cm = _cm()
+    st = cm.status()
+    if st["connected"]:
+        try:
+            st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
+        except Exception as exc:  # noqa: BLE001
+            st["rtt_ms"] = None
+            st["ping_error"] = str(exc)
+    return st
+
+
+@mcp.tool(name="screen_read",
+          description="Read the current DOS text screen (the painted 80x25 "
+                      "window) and cursor. Use this for full-screen / TUI "
+                      "programs (editors). For scrolling command output use "
+                      "console_read instead.")
+async def screen_read(annotate_cursor: bool = False, include_cells: bool = False) -> dict:
+    cm = _cm()
+    payload = await cm.get_screen()
+    view = screen.render(payload)
+    return view.to_dict(include_cells=include_cells, annotate_cursor=annotate_cursor)
+
+
+@mcp.tool(name="console_read",
+          description="Read newly captured console output as a lossless text "
+                      "stream. Pass since=next_seq from the previous call to "
+                      "get only new output (start with since=0). This captures "
+                      "fast-scrolling output (compilers, DIR, build logs) that "
+                      "a screen snapshot would miss.")
+async def console_read(since: int = 0, max_bytes: int = 0) -> dict:
+    cm = _cm()
+    max_len = max_bytes if max_bytes > 0 else (cm.chunk_max or 1024)
+    chunk = await cm.read_console(since, max_len)
+    return console_mod.format_chunk(chunk)
+
+
+@mcp.tool(name="keys_send",
+          description="Inject keystrokes into the foreground DOS program. "
+                      "Plain text is typed literally; use brace tokens for "
+                      "special keys, e.g. {Enter} {Esc} {Tab} {Up} {F1} "
+                      "{Ctrl+C}. Newlines map to Enter.")
+async def keys_send(keys: str) -> dict:
+    cm = _cm()
+    pairs = keymap.parse(keys)
+    injected = await cm.send_keys(pairs)
+    return {"ok": True, "pairs_parsed": len(pairs), "pairs_injected": injected}
+
+
+@mcp.tool(name="file_read",
+          description="Read a file from the DOS filesystem out-of-band (fast, "
+                      "no screen capture). Returns CP437 text by default, or "
+                      "base64 for binary. path is a DOS path e.g. C:\\\\SRC\\\\X.C")
+async def file_read(path: str, offset: int = 0, length: int = -1,
+                    encoding: str = "text") -> dict:
+    cm = _cm()
+    data, total, eof = await cm.read_file(path, offset, length)
+    if encoding == "base64":
+        payload = base64.b64encode(data).decode("ascii")
+    else:
+        payload = data.decode("cp437")
+    return {"path": path, "total_size": total, "offset": offset,
+            "bytes_returned": len(data), "eof": eof,
+            "encoding": encoding, "data": payload}
+
+
+@mcp.tool(name="file_write",
+          description="Write a file on the DOS filesystem out-of-band. "
+                      "mode='overwrite' (default) or 'append'. data is CP437 "
+                      "text, or base64 when encoding='base64'.")
+async def file_write(path: str, data: str, mode: str = "overwrite",
+                     encoding: str = "text") -> dict:
+    cm = _cm()
+    raw = base64.b64decode(data) if encoding == "base64" else data.encode("cp437")
+    written = await cm.write_file(path, raw, mode)
+    return {"path": path, "bytes_written": written, "ok": True, "mode": mode}
+
+
+@mcp.tool(name="dir_list",
+          description="List a directory on the DOS filesystem out-of-band (no "
+                      "console/keystrokes). path is a DOS wildcard, e.g. "
+                      "'A:\\\\*.*', 'C:\\\\DOS\\\\*.EXE', or a drive root 'C:\\\\'. "
+                      "Returns entries with name, size, attributes and mtime. "
+                      "Hidden, system and subdirectory entries are included.")
+async def dir_list(path: str) -> dict:
+    cm = _cm()
+    if path.endswith("\\") or path.endswith(":"):
+        path = path + "*.*"                          # 'C:\' -> 'C:\*.*'
+    entries = await cm.list_dir(path)
+    return {"path": path, "count": len(entries), "entries": entries}
+
+
+@mcp.tool(name="file_stat",
+          description="Stat a single file or directory on the DOS filesystem "
+                      "out-of-band. Give an exact path (e.g. 'C:\\\\FOO.TXT'). "
+                      "Returns {exists, entry:{name,size,attr,mtime,is_dir,...}}.")
+async def file_stat(path: str) -> dict:
+    cm = _cm()
+    entries = await cm.list_dir(path)
+    match = entries[0] if entries else None
+    return {"path": path, "exists": match is not None, "entry": match}
+
+
+@mcp.tool(name="file_setattr",
+          description="Change a file's DOS attributes out-of-band (like ATTRIB). "
+                      "Pass hidden/system/readonly/archive as true to set, false "
+                      "to clear, or omit to leave unchanged. Returns the resulting "
+                      "attributes.")
+async def file_setattr(path: str, hidden: bool | None = None,
+                       system: bool | None = None, readonly: bool | None = None,
+                       archive: bool | None = None) -> dict:
+    cm = _cm()
+    attr = await cm.file_attr(path, do_set=False)        # current, to preserve unset flags
+
+    def apply(bit, val):
+        nonlocal attr
+        if val is True:
+            attr |= bit
+        elif val is False:
+            attr &= ~bit
+
+    apply(protocol.A_HIDDEN, hidden)
+    apply(protocol.A_SYSTEM, system)
+    apply(protocol.A_RDONLY, readonly)
+    apply(protocol.A_ARCH, archive)
+    new = await cm.file_attr(path, do_set=True, attr=attr)
+    return {"path": path, "attr": new,
+            "is_hidden": bool(new & protocol.A_HIDDEN),
+            "is_system": bool(new & protocol.A_SYSTEM),
+            "is_readonly": bool(new & protocol.A_RDONLY),
+            "is_archive": bool(new & protocol.A_ARCH)}
+
+
+def _parse_addr(a) -> int:
+    """Linear 20-bit address from an int, a 'SEG:OFF' hex string, or a hex
+    string ('0xB8000' / 'B8000'). String forms are HEX; pass an int for decimal."""
+    if isinstance(a, int):
+        addr = a
+    else:
+        s = str(a).strip()
+        if ":" in s:
+            seg, off = s.split(":", 1)
+            addr = (int(seg, 16) << 4) + int(off, 16)
+        else:
+            addr = int(s, 16)
+    if not (0 <= addr <= 0xFFFFF):
+        raise ValueError(f"address {addr:#x} out of real-mode range (0..0xFFFFF)")
+    return addr
+
+
+def _hexdump(data: bytes, base: int) -> str:
+    """DEBUG-style hex+ASCII dump: 16 bytes/row, dash after the 8th, linear addr."""
+    lines = []
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        cells = [f"{row[i]:02X}" if i < len(row) else "  " for i in range(16)]
+        hexpart = " ".join(cells[:8]) + "-" + " ".join(cells[8:])
+        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        lines.append(f"{base + off:05X}  {hexpart}  {ascii_part}")
+    return "\n".join(lines)
+
+
+@mcp.tool(name="mem_read",
+          description="Read raw bytes from the DOS box's memory (real-mode space "
+                      "0..0xFFFFF). address is a linear int (0xB8000), a SEG:OFF "
+                      "hex string ('B800:0000'), or a hex string. Returns the bytes "
+                      "as hex (or base64 if encoding='base64'). E.g. read the BIOS "
+                      "data area, video RAM, or ROMs.")
+async def mem_read(address, length: int, encoding: str = "hex") -> dict:
+    cm = _cm()
+    addr = _parse_addr(address)
+    if not (0 < length <= 0x10000) or addr + length > 0x100000:
+        raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
+    data = await cm.mem_read(addr, length)
+    payload = data.hex() if encoding == "hex" else base64.b64encode(data).decode("ascii")
+    return {"address": addr, "length": len(data), "encoding": encoding, "data": payload}
+
+
+@mcp.tool(name="mem_write",
+          description="Write raw bytes into the DOS box's memory. DANGER: this can "
+                      "corrupt DOS/the agent or crash the box -- it is an unguarded "
+                      "hardware/debug poke. address as in mem_read; data is hex "
+                      "(or base64 if encoding='base64').")
+async def mem_write(address, data: str, encoding: str = "hex") -> dict:
+    cm = _cm()
+    addr = _parse_addr(address)
+    raw = bytes.fromhex(data) if encoding == "hex" else base64.b64decode(data)
+    if addr + len(raw) > 0x100000:
+        raise ValueError("write would run past 0xFFFFF")
+    written = await cm.mem_write(addr, raw)
+    return {"address": addr, "bytes_written": written, "ok": True}
+
+
+@mcp.tool(name="mem_dump",
+          description="Hex + ASCII dump of DOS memory, DEBUG 'D'-style (16 bytes "
+                      "per row). address as in mem_read; length defaults to 128. "
+                      "Returns {text} ready to read, plus the raw hex.")
+async def mem_dump(address, length: int = 128) -> dict:
+    cm = _cm()
+    addr = _parse_addr(address)
+    if not (0 < length <= 0x10000) or addr + length > 0x100000:
+        raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
+    data = await cm.mem_read(addr, length)
+    return {"address": addr, "length": len(data),
+            "text": _hexdump(data, addr), "hex": data.hex()}
+
+
+@mcp.tool(name="io_in",
+          description="Read an I/O port (IN instruction). width 1 (byte) or 2 "
+                      "(word). Returns the value. Reading some ports has side "
+                      "effects -- know the hardware.")
+async def io_in(port: int, width: int = 1) -> dict:
+    cm = _cm()
+    val = await cm.io_in(port, width)
+    return {"port": port, "width": width, "value": val, "hex": f"0x{val:0{width * 2}x}"}
+
+
+@mcp.tool(name="io_out",
+          description="Write an I/O port (OUT instruction). width 1 (byte) or 2 "
+                      "(word). DANGER: writing ports reprograms hardware (PIC, "
+                      "PIT, disk, video, ...) and can hang/damage the box.")
+async def io_out(port: int, value: int, width: int = 1) -> dict:
+    cm = _cm()
+    await cm.io_out(port, value, width)
+    return {"port": port, "value": value, "width": width, "ok": True}
+
+
+@mcp.tool(name="run_command",
+          description="Type a command at the DOS prompt, run it, and return "
+                      "its console output. Polls the output stream until it "
+                      "goes idle or the timeout elapses. Requires a shell "
+                      "prompt (COMMAND.COM) to be the foreground program.")
+async def run_command(command: str, timeout: float = 30.0,
+                      idle_ms: int = 700) -> dict:
+    cm = _cm()
+    loop = asyncio.get_event_loop()
+    # Learn the current head of the capture stream (max_bytes=0 -> probe only).
+    head = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
+    await cm.send_keys(keymap.parse(command + "{Enter}"))
+
+    seq = head
+    collected: list[str] = []
+    overflow = False
+    deadline = loop.time() + timeout
+    last_change = loop.time()
+    idle = False
+    while loop.time() < deadline:
+        await asyncio.sleep(0.2)
+        # Drain everything available this round.
+        got_any = False
+        while True:
+            chunk = await cm.read_console(seq, cm.chunk_max or 1024)
+            overflow = overflow or chunk["overflow"]
+            if not chunk["data"]:
+                seq = chunk["next_seq"]
+                break
+            collected.append(console_mod.to_text(chunk["data"]))
+            seq = chunk["next_seq"]
+            got_any = True
+        if got_any:
+            last_change = loop.time()
+        elif (loop.time() - last_change) * 1000 >= idle_ms:
+            idle = True
+            break
+
+    return {
+        "command": command,
+        "idle": idle,
+        "timed_out": not idle,
+        "elapsed_ms": round((loop.time() - (deadline - timeout)) * 1000),
+        "overflow": overflow,
+        "text": "".join(collected),
+    }

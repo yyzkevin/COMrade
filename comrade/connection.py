@@ -1,0 +1,348 @@
+"""
+connection.py - serial transport to the DOS resident agent.
+
+The DOS agent is a serial TSR; we open a byte stream to it (a TCP socket when
+the guest runs under QEMU with its COM port bridged to a host socket, or a real
+serial port via pyserial on hardware) and speak the framed protocol.  Requests
+are correlated to replies by reqId.  Unsolicited frames (reqId 0: HELLO) go to
+an event cache.  A PING elicits a HELLO from the agent, which we use to probe.
+
+All logging goes to stderr -- stdout is the MCP JSON-RPC channel.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from . import protocol
+from .protocol import Op, Status, DosError
+
+log = logging.getLogger("comrade.connection")
+
+
+class ConnectionManager:
+    def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX):
+        self.op_timeout = op_timeout
+        self.chunk_max = chunk_max
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._reader_task: asyncio.Task | None = None
+        self._framer = protocol.SerialFramer()
+        self._pending: dict[int, asyncio.Future] = {}
+        self._next_req = 1
+        self.connected = asyncio.Event()
+        self.hello: dict | None = None
+        self._open_stream = None
+        self._closing = False
+        self._reconnect_task: asyncio.Task | None = None
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def start(self, open_stream):
+        """Bring the link up. open_stream() -> (StreamReader, StreamWriter).
+
+        TOLERANT: if the box/relay isn't reachable yet, this does NOT raise -- it
+        logs and keeps retrying in the background, so the MCP server still starts
+        and `dos_status` reports the (dis)connected state.  The link also
+        auto-reconnects if it later drops.
+        """
+        self._open_stream = open_stream
+        self._closing = False
+        if not await self._connect_attempt():
+            self._schedule_reconnect()
+
+    async def _connect_attempt(self) -> bool:
+        """Ensure the stream is open, then (re)probe. Returns True iff a HELLO
+        came back (fully connected). Opens a fresh stream only when none is live,
+        so it re-probes harmlessly when the socket is up but the box is silent
+        (e.g. ser2net accepts the TCP connection before the 486 is powered)."""
+        if self._reader_task is None or self._reader_task.done():
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    self._open_stream(), timeout=10.0)
+            except Exception as exc:  # noqa: BLE001 — unreachable box must not kill us
+                log.warning("DOS link not up yet (%s)", exc)
+                return False
+            self._framer = protocol.SerialFramer()   # fresh framer for the new stream
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            log.info("serial stream open; probing the DOS agent")
+        try:
+            await self.probe(timeout=max(self.op_timeout, 6.0))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("probe failed (%s); will keep trying", exc)
+        return self.connected.is_set()
+
+    def _schedule_reconnect(self):
+        if self._closing or self._open_stream is None:
+            return
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self):
+        delay = 1.0
+        while not self._closing and not self.connected.is_set():
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 15.0)
+            if self._closing or self.connected.is_set():
+                return
+            if await self._connect_attempt():
+                return
+
+    async def stop(self):
+        self._closing = True
+        for task in (self._reconnect_task, self._reader_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # cleanup: swallow either
+                    pass
+        if self._writer:
+            try:
+                self._writer.close()
+            except Exception:
+                pass
+
+    async def _reader_loop(self):
+        try:
+            while True:
+                data = await self._reader.read(4096)
+                if not data:
+                    break
+                self._framer.feed(data)
+                try:
+                    frames = self._framer.frames()
+                except Exception:  # noqa: BLE001 — a parse bug must not kill the reader
+                    log.exception("frame parse error; dropping buffered input")
+                    self._framer.buf.clear()
+                    frames = []
+                for op, req_id, payload in frames:
+                    log.debug("rx frame op=%#x reqId=%d len=%d", op, req_id, len(payload))
+                    if req_id == 0:
+                        self._handle_event(op, payload)
+                        continue
+                    fut = self._pending.pop(req_id, None)
+                    if fut is None or fut.done():
+                        continue
+                    if op == Op.ERROR:
+                        code, msg = protocol.unpack_error(payload)
+                        fut.set_exception(DosError(code, msg))
+                    else:
+                        fut.set_result((op, payload))
+        except (asyncio.CancelledError, ConnectionError, OSError):
+            pass
+        finally:
+            self.connected.clear()
+            self.hello = None
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("serial stream closed"))
+            self._pending.clear()
+            self._schedule_reconnect()        # the link dropped -> try to bring it back
+
+    def _handle_event(self, op: int, payload: bytes):
+        if op == Op.HELLO:
+            self.hello = protocol.unpack_hello(payload)
+            if self.hello.get("chunk_max"):
+                self.chunk_max = self.hello["chunk_max"]
+            self.connected.set()
+            log.info("HELLO: %s", self.hello)
+
+    # ------------------------------------------------------------- request core
+
+    def _alloc_req(self) -> int:
+        for _ in range(0x10000):
+            rid = self._next_req
+            self._next_req = 1 if self._next_req >= 0xFFFF else self._next_req + 1
+            if rid not in self._pending:
+                return rid
+        raise RuntimeError("no free request ids")
+
+    async def request(self, op: int, payload: bytes = b"", timeout: float | None = None):
+        timeout = self.op_timeout if timeout is None else timeout
+        if self._writer is None:
+            raise ConnectionError("serial stream not open")
+        rid = self._alloc_req()
+        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        self._pending[rid] = fut
+        try:
+            self._writer.write(protocol.encode_serial(op, rid, payload))
+            await self._writer.drain()
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(rid, None)
+            raise TimeoutError(f"DOS request op={op:#x} timed out after {timeout}s")
+        finally:
+            self._pending.pop(rid, None)
+
+    async def probe(self, timeout: float | None = None) -> dict:
+        op, payload = await self.request(Op.PING, b"", timeout)   # agent replies HELLO
+        if op == Op.HELLO:
+            self.hello = protocol.unpack_hello(payload)
+            if self.hello.get("chunk_max"):
+                self.chunk_max = self.hello["chunk_max"]
+            self.connected.set()
+        return self.hello or {}
+
+    # ------------------------------------------------------------- high-level ops
+
+    async def ping(self, timeout: float | None = None) -> float:
+        loop = asyncio.get_event_loop()
+        t0 = loop.time()
+        await self.probe(timeout)
+        return (loop.time() - t0) * 1000.0
+
+    async def get_screen(self, timeout: float | None = None) -> bytes:
+        _op, payload = await self.request(Op.SCREEN_GET, b"", timeout)
+        return payload
+
+    async def send_keys(self, pairs, timeout: float | None = None) -> int:
+        _op, payload = await self.request(Op.KEYS_SEND, protocol.pack_keys(pairs), timeout)
+        return protocol.unpack_keys_ack(payload)
+
+    async def read_console(self, since_seq: int, max_len: int | None = None,
+                           timeout: float | None = None) -> dict:
+        if max_len is None:
+            max_len = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        _op, payload = await self.request(
+            Op.CONSOLE_GET, protocol.pack_console_get(since_seq, max_len), timeout)
+        return protocol.unpack_console_data(payload)
+
+    async def _request_retry_busy(self, op, payload, timeout, tries=20):
+        """Retry while the agent reports BUSY (DOS not safe for file I/O yet)."""
+        for _ in range(tries):
+            try:
+                return await self.request(op, payload, timeout)
+            except DosError as exc:
+                if exc.code != Status.BUSY:
+                    raise
+                await asyncio.sleep(0.1)
+        raise TimeoutError("DOS stayed busy (no safe window for file I/O)")
+
+    async def read_file(self, path: str, offset: int = 0, length: int | None = None,
+                        timeout: float | None = None):
+        """Read a file (length<0 = to EOF), reassembling chunk_max-sized FILE_READ
+        replies. Retries on BUSY (DOS not in a safe window). Returns
+        (data, total_size, eof)."""
+        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        buf = bytearray()
+        off = offset
+        remaining = -1 if (length is None or length < 0) else length
+        total = 0
+        while remaining != 0:
+            want = chunk if remaining < 0 else min(chunk, remaining)
+            _op, payload = await self._request_retry_busy(
+                Op.FILE_READ, protocol.pack_file_read(path, off, want), timeout)
+            info = protocol.unpack_file_data(payload)
+            if info["status"] not in (Status.OK, Status.EOF):
+                raise DosError(info["status"], "file read failed")
+            total = info["total"]
+            data = info["data"]
+            if not data:
+                break
+            buf += data
+            off += len(data)
+            if remaining > 0:
+                remaining -= len(data)
+            if off >= total:
+                break
+        return bytes(buf), total, off >= total
+
+    async def write_file(self, path: str, data: bytes, mode: str = "overwrite",
+                         timeout: float | None = None) -> int:
+        """Write data in chunk_max-sized FILE_WRITE chunks. mode='overwrite' sets
+        WF_TRUNC on the FIRST chunk only (truncate, then plain seeked writes for
+        the rest); mode='append' sets WF_APPEND on every chunk. Retries on BUSY."""
+        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        append = (mode == "append")
+        written = 0
+        off = 0
+        first = True
+        while first or off < len(data):
+            first = False
+            piece = data[off:off + chunk]
+            flags = protocol.WF_APPEND if append else (protocol.WF_TRUNC if off == 0 else 0)
+            _op, payload = await self._request_retry_busy(
+                Op.FILE_WRITE, protocol.pack_file_write(path, flags, off, piece), timeout)
+            info = protocol.unpack_file_wrok(payload)
+            if info["status"] != Status.OK:
+                raise DosError(info["status"], "file write failed")
+            written += info["written"]
+            off += len(piece)
+            if not piece:
+                break
+        return written
+
+    async def list_dir(self, path: str, timeout: float | None = None) -> list:
+        """Enumerate a directory on the DOS box (wildcard path), following the
+        agent's continuation if the listing spans multiple frames."""
+        entries = []
+        start = 0
+        for _ in range(4096):                       # safety bound
+            _op, payload = await self._request_retry_busy(
+                Op.DIR_LIST, protocol.pack_dir_list(path, start), timeout)
+            info = protocol.unpack_dir_data(payload)
+            entries.extend(info["entries"])
+            if not info["more"] or info["count"] == 0:
+                break
+            start += info["count"]
+        return entries
+
+    async def file_attr(self, path: str, do_set: bool = False, attr: int = 0,
+                        timeout: float | None = None) -> int:
+        """Get (do_set=False) or set a file's DOS attribute byte; returns the
+        resulting attribute."""
+        _op, payload = await self._request_retry_busy(
+            Op.FILE_ATTR, protocol.pack_file_attr(path, do_set, attr), timeout)
+        info = protocol.unpack_file_attr_ok(payload)
+        if info["status"] != Status.OK:
+            raise DosError(info["status"], "file attr failed")
+        return info["attr"]
+
+    async def mem_read(self, addr: int, length: int, timeout: float | None = None) -> bytes:
+        """Read `length` bytes from linear address `addr`, reassembling chunks."""
+        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        buf = bytearray()
+        while len(buf) < length:
+            want = min(chunk, length - len(buf))
+            _op, payload = await self.request(
+                Op.MEM_READ, protocol.pack_mem_read(addr + len(buf), want), timeout)
+            info = protocol.unpack_mem_data(payload)
+            if info["status"] != Status.OK:
+                raise DosError(info["status"], "mem read failed")
+            if not info["data"]:
+                break
+            buf += info["data"]
+        return bytes(buf)
+
+    async def mem_write(self, addr: int, data: bytes, timeout: float | None = None) -> int:
+        """Write `data` to linear address `addr`, chunked."""
+        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        off = 0
+        while off < len(data):
+            piece = data[off:off + chunk]
+            _op, payload = await self.request(
+                Op.MEM_WRITE, protocol.pack_mem_write(addr + off, piece), timeout)
+            if protocol.unpack_mem_wrok(payload)["status"] != Status.OK:
+                raise DosError(Status.OTHER, "mem write failed")
+            off += len(piece)
+        return off
+
+    async def io_in(self, port: int, width: int = 1, timeout: float | None = None) -> int:
+        _op, payload = await self.request(Op.IO_IN, protocol.pack_io_in(port, width), timeout)
+        info = protocol.unpack_io_data(payload)
+        if info["status"] != Status.OK:
+            raise DosError(info["status"], f"io_in width {width} unsupported")
+        return info["value"]
+
+    async def io_out(self, port: int, value: int, width: int = 1,
+                     timeout: float | None = None) -> None:
+        _op, payload = await self.request(
+            Op.IO_OUT, protocol.pack_io_out(port, width, value), timeout)
+        if protocol.unpack_io_ok(payload)["status"] != Status.OK:
+            raise DosError(Status.BAD_ARGS, f"io_out width {width} unsupported")
+
+    def status(self) -> dict:
+        return {"connected": self.connected.is_set(), "dos": self.hello,
+                "chunk_max": self.chunk_max}
