@@ -7,7 +7,8 @@ __pycache__/
 
 # DOS build intermediates (the prebuilt dist/COMRADE.EXE is kept in the repo)
 build/
-src/version.h        # generated per build (git stamp)
+# generated per build (git version stamp) -- must not be committed
+src/version.h
 
 # QEMU test runtime: downloaded OS images, generated floppies, serial/boot logs
 tests/qemu/cache/
