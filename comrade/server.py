@@ -127,6 +127,15 @@ async def console_read(since: int = 0, max_bytes: int = 0) -> dict:
     return console_mod.format_chunk(chunk)
 
 
+# Keystrokes are injected in small, buffer-respecting batches at roughly a human
+# typing rate, so we never dump more than the ~15-slot BIOS type-ahead buffer can
+# hold (which silently drops keys, especially in hardware mode where INT 9 fills
+# the buffer) and never outrun programs that process input per keypress. Tune via
+# COMRADE_KEY_DELAY_MS (per-key ms) / COMRADE_KEY_BATCH (keys per frame).
+_KEY_DELAY_MS = float(os.environ.get("COMRADE_KEY_DELAY_MS", "40"))
+_KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
+
+
 @mcp.tool(name="keys_send",
           description="Inject keystrokes into the foreground DOS program. "
                       "Plain text is typed literally; use brace tokens for "
@@ -135,17 +144,22 @@ async def console_read(since: int = 0, max_bytes: int = 0) -> dict:
                       "stuffs the BIOS type-ahead buffer (works for DOS/INT 16h "
                       "input); method='hardware' feeds raw make/break scancodes "
                       "to the keyboard controller (a real INT 9) so it also "
-                      "reaches games and full-screen apps that bypass the BIOS.")
-async def keys_send(keys: str, method: str = "bios") -> dict:
+                      "reaches games and full-screen apps that bypass the BIOS. "
+                      "Keys are paced at ~human speed in buffer-safe batches; pass "
+                      "delay_ms to change the per-key rate (0 = send all at once).")
+async def keys_send(keys: str, method: str = "bios",
+                    delay_ms: float | None = None) -> dict:
     cm = _cm()
+    d = _KEY_DELAY_MS if delay_ms is None else float(delay_ms)
     if method == "hardware":
-        codes = keymap.to_scancodes(keys)
-        injected = await cm.send_keys_raw(codes)
-        return {"ok": True, "method": "hardware", "scancodes_sent": injected}
+        key_seqs = keymap.to_scancode_keys(keys)
+        sent = await cm.type_scancode_keys(key_seqs, d, _KEY_BATCH)
+        return {"ok": True, "method": "hardware", "keys": len(key_seqs),
+                "scancodes_sent": sent, "delay_ms": d}
     pairs = keymap.parse(keys)
-    injected = await cm.send_keys(pairs)
-    return {"ok": True, "method": "bios",
-            "pairs_parsed": len(pairs), "pairs_injected": injected}
+    sent = await cm.type_pairs(pairs, d, _KEY_BATCH)
+    return {"ok": True, "method": "bios", "pairs_parsed": len(pairs),
+            "pairs_injected": sent, "delay_ms": d}
 
 
 @mcp.tool(name="key_down",
@@ -520,7 +534,7 @@ async def run_command(command: str, timeout: float = 30.0,
     loop = asyncio.get_event_loop()
     # Learn the current head of the capture stream (max_bytes=0 -> probe only).
     head = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
-    await cm.send_keys(keymap.parse(command + "{Enter}"))
+    await cm.type_pairs(keymap.parse(command + "{Enter}"), _KEY_DELAY_MS, _KEY_BATCH)
 
     seq = head
     collected: list[str] = []

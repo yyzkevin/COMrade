@@ -412,3 +412,60 @@ async def test_file_hash_tool(linked, tmp_path, monkeypatch):
         assert (await server.file_hash("C:\\SYNC.BIN", host_path=str(diff)))["match"] is False
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_type_pairs_batches_under_buffer(linked):
+    cm, dos = linked
+    sizes = []
+    orig = cm.send_keys
+    async def spy(pairs, timeout=None):
+        sizes.append(len(pairs))
+        return await orig(pairs, timeout)
+    cm.send_keys = spy
+    n = await cm.type_pairs([(0x1E, 0x61)] * 10, delay_ms=1, batch=4)
+    assert n == 10 and sizes == [4, 4, 2]          # 10 keys -> batches of 4,4,2 (each <15)
+
+
+@pytest.mark.asyncio
+async def test_keys_send_paced_preserves_order_bios(linked):
+    cm, dos = linked
+    server._state["cm"] = cm
+    try:
+        text = "abcdefghijklmnopqrstuvwxyz0123456789"   # 36 chars >> buffer
+        r = await server.keys_send(text, delay_ms=1)
+        assert r["pairs_injected"] == len(text)
+        got = "".join(chr(a) for _s, a in dos.injected)
+        assert got == text                              # nothing lost or reordered
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_keys_send_paced_hardware(linked):
+    cm, dos = linked
+    from comrade import keymap
+    server._state["cm"] = cm
+    try:
+        text = "Hello, World! 12345"
+        await server.keys_send(text, method="hardware", delay_ms=1)
+        assert bytes(dos.raw_injected) == keymap.to_scancodes(text)   # identical stream, just paced
+    finally:
+        server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_keys_send_delay_zero_single_frame(linked):
+    cm, dos = linked
+    calls = []
+    orig = cm.send_keys
+    async def spy(pairs, timeout=None):
+        calls.append(len(pairs))
+        return await orig(pairs, timeout)
+    cm.send_keys = spy
+    server._state["cm"] = cm
+    try:
+        await server.keys_send("abcdefghij", delay_ms=0)   # opt out of pacing
+        assert calls == [10]                                # one frame, no batching
+    finally:
+        server._state["cm"] = None

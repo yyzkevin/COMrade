@@ -234,6 +234,38 @@ class ConnectionManager:
             Op.KEYS_RAW, protocol.pack_keys_raw(scancodes), timeout)
         return protocol.unpack_keys_raw_ok(payload)
 
+    async def type_pairs(self, pairs, delay_ms: float, batch: int = 4,
+                         timeout: float | None = None) -> int:
+        """Inject (scancode,ascii) pairs in small batches with a per-key delay, so
+        we never dump more than the ~15-slot BIOS buffer can hold at once and never
+        type faster than a human. delay_ms<=0 or a short input sends in one frame."""
+        pairs = list(pairs)
+        if delay_ms <= 0 or len(pairs) <= batch:
+            return await self.send_keys(pairs, timeout)
+        total = 0
+        for i in range(0, len(pairs), batch):
+            grp = pairs[i:i + batch]
+            total += await self.send_keys(grp, timeout)
+            if i + batch < len(pairs):
+                await asyncio.sleep(delay_ms * len(grp) / 1000.0)
+        return total
+
+    async def type_scancode_keys(self, key_seqs, delay_ms: float, batch: int = 4,
+                                 timeout: float | None = None) -> int:
+        """Hardware-inject a list of per-key make/break byte sequences, batched +
+        paced like type_pairs so the BIOS buffer (filled via INT 9) is drained
+        between batches instead of overflowing."""
+        key_seqs = list(key_seqs)
+        if delay_ms <= 0 or len(key_seqs) <= batch:
+            return await self.send_keys_raw(b"".join(key_seqs), timeout)
+        total = 0
+        for i in range(0, len(key_seqs), batch):
+            grp = key_seqs[i:i + batch]
+            total += await self.send_keys_raw(b"".join(grp), timeout)
+            if i + batch < len(key_seqs):
+                await asyncio.sleep(delay_ms * len(grp) / 1000.0)
+        return total
+
     async def read_console(self, since_seq: int, max_len: int | None = None,
                            timeout: float | None = None) -> dict:
         if max_len is None:

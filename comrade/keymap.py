@@ -166,6 +166,13 @@ def to_scancodes(s: str) -> bytes:
     return bytes(out)
 
 
+def to_scancode_keys(s: str) -> list:
+    """Like to_scancodes(), but as a LIST of per-character raw make/break byte
+    sequences (each = one keypress, shift-wrapped as needed). Lets the host pace
+    and batch hardware injection so it never overruns the ~15-slot BIOS buffer."""
+    return [to_scancodes(ch) for ch in s]
+
+
 def parse(s: str):
     """Return a list of (scancode, ascii) byte pairs."""
     pairs = []

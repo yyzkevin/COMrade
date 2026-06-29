@@ -225,7 +225,11 @@ auto-reconnects.
 `keys_send` takes `method='bios'` (default; BIOS type-ahead buffer, INT 16h
 input) or `method='hardware'` (raw make/break scancodes via the 8042 controller,
 a real INT 9 — reaches games/full-screen apps); `key_down`/`key_up` hold/release
-a key (hardware). The
+a key (hardware). Keystrokes are injected in small buffer-safe batches (≪ the
+15-slot type-ahead buffer) at ~human speed (`COMRADE_KEY_DELAY_MS`, default 40 ms/
+key; `COMRADE_KEY_BATCH`, default 4; `keys_send delay_ms=0` to send all at once),
+so we never overrun the buffer (silent key loss, especially in hardware mode where
+INT 9 fills it) or outrun a program that processes input per keypress. The
 `file_read`/`file_write` also take a host `dest_path`/`src_path` to stream a file
 **disk-to-disk** between the box and the bridge host without entering the model
 context — verified end-to-end against the agent's whole-file CRC-32 (`OP_FILE_HASH`,
