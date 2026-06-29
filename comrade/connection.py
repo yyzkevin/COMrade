@@ -29,6 +29,7 @@ class ConnectionManager:
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
         self._framer = protocol.SerialFramer()
+        self._tx_crc = None        # box's wire format: None=unknown, True=CRC-16, False=additive
         self._pending: dict[int, asyncio.Future] = {}
         self._next_req = 1
         self.connected = asyncio.Event()
@@ -65,6 +66,7 @@ class ConnectionManager:
                 log.warning("DOS link not up yet (%s)", exc)
                 return False
             self._framer = protocol.SerialFramer()   # fresh framer for the new stream
+            self._tx_crc = None                      # re-detect the box's format on this link
             self._reader_task = asyncio.create_task(self._reader_loop())
             log.info("serial stream open; probing the DOS agent")
         try:
@@ -117,6 +119,8 @@ class ConnectionManager:
                     log.exception("frame parse error; dropping buffered input")
                     self._framer.buf.clear()
                     frames = []
+                if self._framer.peer_crc is not None:    # mirror the box's wire format
+                    self._tx_crc = self._framer.peer_crc
                 for op, req_id, payload in frames:
                     log.debug("rx frame op=%#x reqId=%d len=%d", op, req_id, len(payload))
                     if req_id == 0:
@@ -159,12 +163,22 @@ class ConnectionManager:
                 return rid
         raise RuntimeError("no free request ids")
 
+    def _wire(self, op: int, rid: int, payload: bytes) -> bytes:
+        """Encode a frame in the box's wire format. Until we've decoded a reply
+        and learned which checksum the box uses, send BOTH encodings: the box
+        validates the one it understands and drops the other (different SYNC +
+        trailer), so a single round-trip auto-detects the format."""
+        if self._tx_crc is None:
+            return (protocol.encode_serial(op, rid, payload, crc=False) +
+                    protocol.encode_serial(op, rid, payload, crc=True))
+        return protocol.encode_serial(op, rid, payload, crc=self._tx_crc)
+
     async def send_oneway(self, op: int, payload: bytes = b""):
         """Send a frame and do NOT await a reply (e.g. REBOOT, where the box
         resets before it could answer)."""
         if self._writer is None:
             raise ConnectionError("serial stream not open")
-        self._writer.write(protocol.encode_serial(op, self._alloc_req(), payload))
+        self._writer.write(self._wire(op, self._alloc_req(), payload))
         await self._writer.drain()
 
     async def reboot(self):
@@ -179,7 +193,7 @@ class ConnectionManager:
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[rid] = fut
         try:
-            self._writer.write(protocol.encode_serial(op, rid, payload))
+            self._writer.write(self._wire(op, rid, payload))
             await self._writer.drain()
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
@@ -239,6 +253,24 @@ class ConnectionManager:
                 await asyncio.sleep(0.1)
         raise TimeoutError("DOS stayed busy (no safe window for file I/O)")
 
+    async def _read_chunk(self, path, off, want, timeout, tries=3):
+        """Fetch one FILE_READ chunk, retrying a corrupt/dropped reply. A frame
+        damaged on a real serial link is rejected by the framer (-> request
+        timeout) or by unpack (-> ProtocolError); FILE_READ is idempotent, so we
+        simply re-request the same offset rather than ever returning a chunk that
+        is silently short its last byte(s)."""
+        last = None
+        for attempt in range(tries):
+            try:
+                _op, payload = await self._request_retry_busy(
+                    Op.FILE_READ, protocol.pack_file_read(path, off, want), timeout)
+                return protocol.unpack_file_data(payload)
+            except (TimeoutError, protocol.ProtocolError) as exc:
+                last = exc
+                log.warning("file_read chunk @%d failed (attempt %d/%d): %s",
+                            off, attempt + 1, tries, exc)
+        raise last
+
     async def read_file(self, path: str, offset: int = 0, length: int | None = None,
                         timeout: float | None = None):
         """Read a file (length<0 = to EOF), reassembling chunk_max-sized FILE_READ
@@ -251,9 +283,7 @@ class ConnectionManager:
         total = 0
         while remaining != 0:
             want = chunk if remaining < 0 else min(chunk, remaining)
-            _op, payload = await self._request_retry_busy(
-                Op.FILE_READ, protocol.pack_file_read(path, off, want), timeout)
-            info = protocol.unpack_file_data(payload)
+            info = await self._read_chunk(path, off, want, timeout)
             if info["status"] not in (Status.OK, Status.EOF):
                 raise DosError(info["status"], "file read failed")
             total = info["total"]

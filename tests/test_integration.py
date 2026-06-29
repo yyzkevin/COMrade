@@ -318,3 +318,16 @@ async def test_check_update(linked, tmp_path):
         assert r2["available"] == "COMRADE/avail222" and r2["update_available"]
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_read_file_retries_dropped_chunk(linked):
+    """A lost/corrupt FILE_READ reply (real-link byte loss) must be re-requested
+    and yield the correct file, not a silently-truncated one."""
+    cm, dos = linked
+    content = b"the quick brown fox jumps over the lazy dog -- distinct tail!\xFE"
+    dos.fs["C:\\T.TXT"] = bytearray(content)
+    dos.drop_file_reads = 1                       # drop the first reply -> force a retry
+    data, total, eof = await cm.read_file("C:\\T.TXT", timeout=0.4)
+    assert data == content and total == len(content) and eof
+    assert dos.drop_file_reads == 0

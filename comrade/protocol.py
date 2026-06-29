@@ -91,7 +91,20 @@ WF_TRUNC = 0x01    # create / truncate before writing this (first) chunk
 WF_APPEND = 0x02   # open for append
 
 
-SYNC = 0xAA   # serial frame start byte
+SYNC = 0xAA       # legacy frame start byte: 8-bit additive checksum trailer (1 byte)
+SYNC_CRC = 0xAB   # CRC-16 era frame start byte: CRC-16-CCITT trailer (2 bytes LE)
+
+
+def crc16(data) -> int:
+    """CRC-16-CCITT (poly 0x1021, init 0xFFFF, MSB-first, no reflection / final
+    XOR). Must match src/resident.cpp crc16(). Replaces the old 8-bit additive
+    checksum, which missed transpositions and ~1/256 of random corruption."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= (byte << 8) & 0xFFFF
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+    return crc
 
 # Per-frame payload compression. The 115200-baud link is the bottleneck (~11.5
 # KB/s) while the DOS box can capture far faster, so the agent LZSS-compresses a
@@ -128,6 +141,11 @@ def lzss_decompress(data: bytes, orig_len: int) -> bytes:
                     raise ValueError("lzss: match distance past start of output")
                 for _ in range(length):
                     out.append(out[start]); start += 1
+    if len(out) != orig_len:
+        # A truncated/corrupt compressed stream decodes short (or long). Never
+        # return it silently -- that is exactly how a file_read loses its last
+        # byte(s). Raise so the framer drops the frame and the read retries.
+        raise ValueError(f"lzss: decoded {len(out)} bytes, expected {orig_len}")
     return bytes(out)
 
 
@@ -212,11 +230,15 @@ def encode_frame(op: int, req_id: int, payload: bytes = b"") -> bytes:
     return _HDR.pack(int(op), req_id & 0xFFFF, len(payload)) + payload
 
 
-def encode_serial(op: int, req_id: int, payload: bytes = b"") -> bytes:
-    """Wrap a frame for the serial wire: SYNC + frame + 8-bit checksum."""
+def encode_serial(op: int, req_id: int, payload: bytes = b"", crc: bool = False) -> bytes:
+    """Wrap a frame for the serial wire. crc=False: legacy 0xAA + 8-bit additive
+    checksum. crc=True: 0xAB + CRC-16-CCITT (2 bytes LE) -- the integrity-hardened
+    format. The host emits whichever the box speaks (auto-detected)."""
     inner = encode_frame(op, req_id, payload)        # type, reqId, len, payload
-    cksum = sum(inner) & 0xFF
-    return bytes([SYNC]) + inner + bytes([cksum])
+    if crc:
+        c = crc16(inner)
+        return bytes([SYNC_CRC]) + inner + bytes([c & 0xFF, (c >> 8) & 0xFF])
+    return bytes([SYNC]) + inner + bytes([sum(inner) & 0xFF])
 
 
 class SerialFramer:
@@ -228,6 +250,10 @@ class SerialFramer:
 
     def __init__(self):
         self.buf = bytearray()
+        # Last validated frame's format: True=CRC-16 (0xAB), False=additive (0xAA),
+        # None=undetermined. The connection mirrors its TX format from this, so the
+        # host auto-speaks whichever the box uses.
+        self.peer_crc = None
 
     def feed(self, data: bytes):
         self.buf += data
@@ -237,22 +263,33 @@ class SerialFramer:
         i = 0
         out = []
         while i < len(b):
-            if b[i] != SYNC:
+            sb = b[i]
+            if sb == SYNC:
+                trailer = 1                  # additive: 1-byte checksum
+            elif sb == SYNC_CRC:
+                trailer = 2                  # CRC-16: 2-byte trailer
+            else:
                 i += 1
                 continue
-            if len(b) - i < 7:               # need SYNC + 5-hdr + cksum minimum
+            if len(b) - i < 6 + trailer:     # SYNC + 5-hdr + trailer minimum
                 break
             plen = b[i + 4] | (b[i + 5] << 8)
-            if plen > MAX_FRAME_PAYLOAD:     # implausible length -> 0xAA was noise
+            if plen > MAX_FRAME_PAYLOAD:     # implausible length -> sync byte was noise
                 i += 1
                 continue
-            total = 7 + plen
+            total = 6 + plen + trailer       # SYNC(1) + hdr(5) + payload + trailer
             if len(b) - i < total:           # wait for the rest of the frame
                 break
-            ck = sum(b[i + 1:i + 6 + plen]) & 0xFF
-            if ck != b[i + 6 + plen]:
-                i += 1                       # bad checksum -> resync
-                continue
+            inner = b[i + 1:i + 6 + plen]    # op, reqId, len, payload
+            if trailer == 2:
+                got = b[i + 6 + plen] | (b[i + 7 + plen] << 8)
+                if crc16(inner) != got:
+                    i += 1                   # bad CRC -> resync
+                    continue
+            else:
+                if (sum(inner) & 0xFF) != b[i + 6 + plen]:
+                    i += 1                   # bad checksum -> resync
+                    continue
             op = b[i + 1]
             req_id = b[i + 2] | (b[i + 3] << 8)
             payload = bytes(b[i + 6:i + 6 + plen])
@@ -261,11 +298,15 @@ class SerialFramer:
                     orig = payload[0] | (payload[1] << 8)
                     payload = lzss_decompress(payload[2:], orig)
                 except (IndexError, ValueError):
-                    # A checksum-passing but corrupt compressed frame must not
-                    # kill the reader: drop it and resync past this SYNC.
-                    i += 1
+                    # A checksum/CRC-passing but corrupt/short compressed frame must
+                    # not kill the reader and must not be delivered truncated. Its
+                    # length is known (it passed the trailer), so skip the WHOLE
+                    # frame -> the request gets no reply -> it times out and retries,
+                    # rather than us silently emitting a short payload.
+                    i += total
                     continue
                 op &= ~COMPRESSED_FLAG
+            self.peer_crc = (trailer == 2)   # remember the box's wire format
             out.append((op, req_id, payload))
             i += total
         del self.buf[:i]
@@ -525,6 +566,9 @@ def unpack_keys_ack(p: bytes):
 
 def unpack_file_data(p: bytes):
     status, total, offset, dlen = struct.unpack_from("<BIIH", p, 0)
+    if len(p) < 11 + dlen:                # short payload -> corrupt frame, don't
+        raise ProtocolError(             # silently return a truncated tail
+            f"FILE_DATA short: have {len(p)} bytes, header claims {11 + dlen}")
     data = p[11:11 + dlen]
     return {"status": status, "total": total, "offset": offset, "data": data}
 

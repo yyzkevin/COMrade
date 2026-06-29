@@ -123,9 +123,11 @@ static void __interrupt __far uart_isr( void )
   for ( ;; ) {
     uint8_t lsr = (uint8_t)inp( R_LSR );
     if ( lsr & 0x01 ) {                          /* received data available */
-      uint8_t c = (uint8_t)inp( R_RBR );
-      unsigned n = ( rxHead + 1 ) & RX_MASK;
-      if ( n != rxTail ) { rxbuf[ rxHead ] = c; rxHead = n; }   /* else drop */
+      uint8_t c = (uint8_t)inp( R_RBR );         /* read RBR to clear DR + line errors */
+      if ( !( lsr & 0x1E ) ) {                   /* no Overrun/Parity/Framing/Break -> keep */
+        unsigned n = ( rxHead + 1 ) & RX_MASK;
+        if ( n != rxTail ) { rxbuf[ rxHead ] = c; rxHead = n; }   /* else drop (full) */
+      }                                          /* else: corrupt byte -> drop; CRC -> retry */
       continue;
     }
     if ( ( lsr & 0x20 ) && ( txTail != txHead ) ) {  /* THR empty + data queued */

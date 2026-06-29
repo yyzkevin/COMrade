@@ -8,8 +8,11 @@
    coexists with command execution.
 
    Wire frame (so we can resync after line noise):
-     [0xAA][type:1][reqId:2 LE][len:2 LE][payload:len][cksum:1]
-   cksum = 8-bit sum of the 5 header bytes + payload bytes.
+     [0xAB][type:1][reqId:2 LE][len:2 LE][payload:len][crc16:2 LE]
+   crc16 = CRC-16-CCITT (poly 0x1021, init 0xFFFF) over the 5 header bytes +
+   payload.  SYNC is 0xAB to mark the CRC era; the old 0xAA framing used a weak
+   8-bit additive sum that let real-link byte errors slip through as silently
+   corrupt data (the bridge auto-detects either format).
    The inner [type][reqId][len][payload] matches comrade/protocol.py.
 */
 
@@ -31,7 +34,7 @@
 #include "dossafe.h"
 #include "lzss.h"
 
-#define SYNC      0xAA
+#define SYNC      0xAB            /* CRC-16 framing (0xAA was the additive-checksum era) */
 #define CHUNK_MAX 1024u
 #define INBUF_SZ  2048u
 #define OUTBUF_SZ 4300u            /* one max frame (80x25 screen + overhead) */
@@ -69,10 +72,29 @@ static void wr32( uint8_t *p, uint32_t v ) {
 /* Payload must already be at outbuf+6; fill the frame around it and send.
    Large payloads are LZSS-compressed when it actually shrinks them; the opcode's
    COMP_FLAG then marks the payload as [origLen:2 LE][compressed bytes]. */
+/* CRC-16-CCITT (poly 0x1021, init 0xFFFF, MSB-first, no reflection / final XOR)
+   over the frame body (op..payload).  Replaces the old 8-bit additive sum, which
+   was blind to byte transpositions and ~1/256 of random corruption -- letting
+   real serial-link errors pass as silently-wrong data.  Bitwise (no table) keeps
+   the resident small; ~8*1042 shifts per max frame is nothing next to 115200 baud.
+   Must match comrade/protocol.py crc16(). */
+static uint16_t crc16( const uint8_t *p, unsigned n )
+{
+  uint16_t crc = 0xFFFF;
+  unsigned i, b;
+  for ( i = 0; i < n; i++ ) {
+    crc ^= (uint16_t)( (uint16_t)p[i] << 8 );
+    for ( b = 0; b < 8; b++ )
+      crc = ( crc & 0x8000 ) ? (uint16_t)( ( crc << 1 ) ^ 0x1021 )
+                             : (uint16_t)( crc << 1 );
+  }
+  return crc;
+}
+
 static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
 {
   unsigned i;
-  uint8_t  ck = 0;
+  uint16_t crc;
 
   if ( plen >= COMPRESS_MIN ) {
     unsigned clen = lzss_compress( outbuf + 6, plen, cbuf, plen );  /* cap=plen: bail if no win */
@@ -88,9 +110,10 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   outbuf[1] = op;
   wr16( outbuf + 2, reqId );
   wr16( outbuf + 4, plen );
-  for ( i = 1; i < 6 + plen; i++ ) ck = (uint8_t)( ck + outbuf[i] );
-  outbuf[ 6 + plen ] = ck;
-  serial_tx( outbuf, 7 + plen );
+  crc = crc16( outbuf + 1, 5 + plen );             /* op..payload */
+  outbuf[ 6 + plen ] = (uint8_t)( crc & 0xFF );    /* CRC-16 LE trailer */
+  outbuf[ 7 + plen ] = (uint8_t)( crc >> 8 );
+  serial_tx( outbuf, 8 + plen );
 }
 
 static void send_frame( uint8_t op, unsigned reqId, const uint8_t *pay, unsigned plen )
@@ -373,19 +396,20 @@ static void parse_frames( void )
   unsigned i = 0;
   while ( i < inLen ) {
     unsigned plen, framelen;
-    uint8_t  ck, op;
-    unsigned reqId, j;
+    uint8_t  op;
+    unsigned reqId;
+    uint16_t crc, got;
 
     if ( inbuf[i] != SYNC ) { i++; continue; }    /* hunt for sync */
-    if ( inLen - i < 7 ) break;                   /* need header + cksum */
+    if ( inLen - i < 8 ) break;                   /* need header + crc16 */
     plen = rd16( inbuf + i + 4 );
-    if ( plen > INBUF_SZ - 7 ) { i++; continue; } /* bogus length: skip sync */
-    framelen = 7 + plen;
+    if ( plen > INBUF_SZ - 8 ) { i++; continue; } /* bogus length: skip sync */
+    framelen = 8 + plen;
     if ( inLen - i < framelen ) break;            /* wait for the rest */
 
-    ck = 0;
-    for ( j = 1; j < 6 + plen; j++ ) ck = (uint8_t)( ck + inbuf[ i + j ] );
-    if ( ck != inbuf[ i + 6 + plen ] ) { i++; continue; }  /* bad cksum: resync */
+    crc = crc16( inbuf + i + 1, 5 + plen );       /* op..payload */
+    got = (uint16_t)inbuf[ i + 6 + plen ] | ( (uint16_t)inbuf[ i + 7 + plen ] << 8 );
+    if ( crc != got ) { i++; continue; }          /* bad CRC: resync */
 
     op    = inbuf[ i + 1 ];
     reqId = rd16( inbuf + i + 2 );

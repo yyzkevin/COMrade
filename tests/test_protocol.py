@@ -182,3 +182,79 @@ def test_mem_and_io_codecs():
     assert P.pack_io_in(0x21, 1) == bytes([0x21, 0x00, 0x01])
     assert P.unpack_io_data(bytes([0, 2, 0x34, 0x12, 0, 0])) == {"status": 0, "width": 2, "value": 0x1234}
     assert P.pack_io_out(0x43, 1, 0x36) == bytes([0x43, 0x00, 0x01, 0x36, 0, 0, 0])
+
+
+def test_lzss_decompress_rejects_truncated():
+    """A truncated compressed stream must RAISE, not silently return short bytes
+    (that silent-short path is how file_read lost its last character)."""
+    import pytest
+    from comrade import protocol
+    payload = b"\x20" * 200 + b"\xFE"            # repetitive body, distinct tail
+    comp = protocol.lzss_compress(payload)
+    # full stream decodes exactly
+    assert protocol.lzss_decompress(comp, len(payload)) == payload
+    # dropping the last compressed byte must now raise, not return payload[:-1]
+    with pytest.raises(ValueError):
+        protocol.lzss_decompress(comp[:-1], len(payload))
+
+
+def test_unpack_file_data_rejects_short():
+    import pytest, struct
+    from comrade import protocol
+    good = protocol.pack_file_data(0, 10, 0, b"0123456789")
+    assert protocol.unpack_file_data(good)["data"] == b"0123456789"
+    # header claims dlen=10 but only 3 data bytes present -> reject
+    short = struct.pack("<BIIH", 0, 10, 0, 10) + b"abc"
+    with pytest.raises(protocol.ProtocolError):
+        protocol.unpack_file_data(short)
+
+
+def test_framer_drops_truncated_compressed_frame():
+    """A checksum-valid compressed frame whose LZSS stream decodes short is
+    SKIPPED whole (not delivered truncated); a following good frame still parses."""
+    import struct
+    from comrade import protocol
+    from comrade.protocol import Op, COMPRESSED_FLAG, SerialFramer
+    data = b"\x20" * 200 + b"\xFE"
+    payload = protocol.pack_file_data(0, len(data), 0, data)
+    comp = struct.pack("<H", len(payload)) + protocol.lzss_compress(payload)
+    bad = protocol.encode_serial(Op.FILE_DATA | COMPRESSED_FLAG, 5, comp[:-1])  # truncated
+    good = protocol.encode_serial(Op.FILE_DATA, 6, payload)                     # raw, valid
+    fr = SerialFramer()
+    fr.feed(bad)
+    assert fr.frames() == []                     # corrupt-short frame dropped, nothing emitted
+    fr.feed(good)
+    out = fr.frames()
+    assert len(out) == 1 and out[0][1] == 6
+    assert protocol.unpack_file_data(out[0][2])["data"] == data
+
+
+def test_crc16_matches_standard():
+    """CRC-16/CCITT-FALSE check value -- locks the algorithm so the Python and C
+    (src/resident.cpp) implementations agree on the wire."""
+    from comrade import protocol
+    assert protocol.crc16(b"123456789") == 0x29B1
+
+
+def test_crc_frame_roundtrip_and_autodetect():
+    from comrade import protocol
+    from comrade.protocol import Op, SerialFramer
+    # CRC frame decodes, and the framer detects the box speaks CRC.
+    fr = SerialFramer()
+    fr.feed(protocol.encode_serial(Op.PONG, 7, b"hello", crc=True))
+    out = fr.frames()
+    assert out == [(int(Op.PONG), 7, b"hello")] and fr.peer_crc is True
+    # legacy additive frame decodes, and peer_crc flips back to additive.
+    fr.feed(protocol.encode_serial(Op.PONG, 8, b"hi", crc=False))
+    assert fr.frames() == [(int(Op.PONG), 8, b"hi")] and fr.peer_crc is False
+
+
+def test_crc_frame_rejects_corruption():
+    """A single-byte corruption in a CRC frame is reliably rejected (the additive
+    checksum's blind spots are what let the file_read corruption through)."""
+    from comrade import protocol
+    from comrade.protocol import Op, SerialFramer
+    frame = bytearray(protocol.encode_serial(Op.PONG, 1, b"ABCDEFGH", crc=True))
+    frame[8] ^= 0x01                       # flip a payload bit
+    fr = SerialFramer(); fr.feed(bytes(frame))
+    assert fr.frames() == []               # corrupt frame dropped, nothing delivered

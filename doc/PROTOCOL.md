@@ -23,17 +23,22 @@ no network stack on the DOS side. The bridge is the client; it opens the stream.
 Each frame on the wire:
 
 ```
-  +------+--------+----------+--------+-----------+--------+
-  | 0xAA | type:1 | reqId:2  | len:2  | payload   | cksum  |
-  | SYNC |        | (LE)     | (LE)   | (len B)   | :1     |
-  +------+--------+----------+--------+-----------+--------+
+  +------+--------+----------+--------+-----------+----------+
+  | 0xAB | type:1 | reqId:2  | len:2  | payload   | crc16:2  |
+  | SYNC |        | (LE)     | (LE)   | (len B)   | (LE)     |
+  +------+--------+----------+--------+-----------+----------+
 ```
 
-- `SYNC` = `0xAA` marks a frame start; the de-framer hunts for it and resyncs
-  past line noise.
-- `cksum` = 8-bit additive sum of the **inner** bytes `type, reqId, len,
-  payload` (i.e. everything between SYNC and cksum), mod 256. A bad checksum is
-  dropped and the de-framer resyncs.
+- `SYNC` = `0xAB` marks a CRC-16 frame; the de-framer hunts for it and resyncs
+  past line noise. (`0xAA` marks a legacy frame with a 1-byte additive-checksum
+  trailer; the host de-framer accepts **both** and auto-detects which the box
+  speaks, so a CRC-era agent and a legacy one are both supported on one bridge.)
+- `crc16` = CRC-16-CCITT (poly `0x1021`, init `0xFFFF`, no reflection / final
+  XOR) over the **inner** bytes `type, reqId, len, payload` (everything between
+  SYNC and the trailer), little-endian. A bad CRC is dropped and the de-framer
+  resyncs. CRC-16 replaced the old 8-bit additive sum, which was blind to byte
+  transpositions and ~1/256 of random corruption — letting real-link errors pass
+  as silently-wrong data (notably file_read losing its last byte).
 - `reqId` correlates a reply to its request. `reqId == 0` marks an **unsolicited
   DOS→host event** (only `HELLO` today).
 - **Reply opcode = request opcode `| 0x80`.**

@@ -35,6 +35,7 @@ class MockDos:
         self.injected: list[tuple[int, int]] = []
         self.raw_injected = bytearray()   # hardware (8042) make/break scancodes
         self.reboots = 0
+        self.drop_file_reads = 0          # test hook: drop the next N FILE_READ replies
         self._line = bytearray()
         self.commands: dict[str, str] = {}   # cmd (lower) -> canned output
         self.default_output = "[ran {cmd}]\r\nA.TXT\r\nB.TXT\r\n\r\nC:\\>"
@@ -155,6 +156,9 @@ class MockDos:
             if data is None:
                 await self._send(Op.ERROR, rid, protocol.pack_error(Status.NOT_FOUND, "no such file"))
                 return
+            if self.drop_file_reads > 0:          # test hook: simulate a lost/corrupt reply
+                self.drop_file_reads -= 1
+                return                            # send nothing -> request times out -> retry
             chunk = bytes(data[off:off + maxlen])
             await self._send(Op.FILE_DATA, rid,
                              protocol.pack_file_data(Status.OK, len(data), off, chunk))
