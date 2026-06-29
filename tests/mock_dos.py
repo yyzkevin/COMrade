@@ -175,6 +175,17 @@ class MockDos:
                     buf.extend(b"\x00" * (off - len(buf)))
                 buf[off:off + len(data)] = data
             await self._send(Op.FILE_WROK, rid, protocol.pack_file_wrok(Status.OK, len(data)))
+        elif op == Op.FILE_HASH:
+            import struct
+            import zlib
+            name, _ = protocol._unpack_str(p, 0)
+            data = self.fs.get(name.upper())
+            if data is None:
+                await self._send(Op.ERROR, rid, protocol.pack_error(Status.NOT_FOUND, "no such file"))
+            else:
+                crc = zlib.crc32(bytes(data)) & 0xFFFFFFFF
+                await self._send(Op.FILE_HASH_OK, rid,
+                                 struct.pack("<BII", Status.OK, len(data), crc))
         elif op == Op.CONSOLE_GET:
             since, maxlen = protocol.unpack_console_get(p)
             head = len(self.cap)

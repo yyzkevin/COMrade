@@ -226,6 +226,11 @@ auto-reconnects.
 input) or `method='hardware'` (raw make/break scancodes via the 8042 controller,
 a real INT 9 — reaches games/full-screen apps); `key_down`/`key_up` hold/release
 a key (hardware). The
+`file_read`/`file_write` also take a host `dest_path`/`src_path` to stream a file
+**disk-to-disk** between the box and the bridge host without entering the model
+context — verified end-to-end against the agent's whole-file CRC-32 (`OP_FILE_HASH`,
+zlib-compatible) with retry. Host paths are confined to `COMRADE_HOST_FS_ROOT`
+(default: the bridge's working dir). The
 out-of-band filesystem surface (no console/keystrokes) is read / write / list /
 stat / setattr; `mem_*`/`io_*` are direct memory/port access; `screen_read` +
 `console_read` observe; `keys_send` + `run_command` drive. Payloads per tool:

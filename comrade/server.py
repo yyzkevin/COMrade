@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from mcp.server.fastmcp import FastMCP
@@ -167,13 +168,41 @@ async def key_up(key: str) -> dict:
     return {"ok": True, "key": key, "event": "up", "scancodes_sent": n}
 
 
+# Direct disk<->disk transfers read/write the BRIDGE HOST's filesystem, so the
+# model-chosen path is confined to an allow-root (default: the bridge's working
+# dir; widen via COMRADE_HOST_FS_ROOT, set it to "/" to disable confinement).
+_HOST_FS_ROOT = os.path.realpath(os.environ.get("COMRADE_HOST_FS_ROOT", os.getcwd()))
+
+
+def _host_path(p: str, must_exist: bool = False) -> str:
+    rp = os.path.realpath(p)
+    try:
+        inside = os.path.commonpath([_HOST_FS_ROOT, rp]) == _HOST_FS_ROOT
+    except ValueError:                      # different drive / unrelated root
+        inside = False
+    if not inside:
+        raise ValueError(f"host path {p!r} is outside the allowed root "
+                         f"{_HOST_FS_ROOT!r} (set COMRADE_HOST_FS_ROOT to widen it)")
+    if must_exist and not os.path.isfile(rp):
+        raise ValueError(f"host file not found: {p!r}")
+    return rp
+
+
 @mcp.tool(name="file_read",
-          description="Read a file from the DOS filesystem out-of-band (fast, "
-                      "no screen capture). Returns CP437 text by default, or "
-                      "base64 for binary. path is a DOS path e.g. C:\\\\SRC\\\\X.C")
+          description="Read a file from the DOS filesystem out-of-band (fast, no "
+                      "screen capture). path is a DOS path e.g. C:\\\\SRC\\\\X.C. "
+                      "By default returns CP437 text (or base64 if encoding='base64'). "
+                      "Set dest_path to stream the file straight to a file on the "
+                      "BRIDGE HOST instead -- bytes bypass the model context and the "
+                      "transfer is verified end-to-end (CRC-32) with retry; the "
+                      "result is metadata only (size, crc32, sha256), no content.")
 async def file_read(path: str, offset: int = 0, length: int = -1,
-                    encoding: str = "text") -> dict:
+                    encoding: str = "text", dest_path: str | None = None) -> dict:
     cm = _cm()
+    if dest_path is not None:
+        meta = await cm.read_file_to(path, _host_path(dest_path),
+                                     offset, None if length < 0 else length)
+        return {"ok": True, "mode": "direct", "path": path, **meta}
     data, total, eof = await cm.read_file(path, offset, length)
     if encoding == "base64":
         payload = base64.b64encode(data).decode("ascii")
@@ -186,11 +215,17 @@ async def file_read(path: str, offset: int = 0, length: int = -1,
 
 @mcp.tool(name="file_write",
           description="Write a file on the DOS filesystem out-of-band. "
-                      "mode='overwrite' (default) or 'append'. data is CP437 "
-                      "text, or base64 when encoding='base64'.")
-async def file_write(path: str, data: str, mode: str = "overwrite",
-                     encoding: str = "text") -> dict:
+                      "mode='overwrite' (default) or 'append'. data is CP437 text, "
+                      "or base64 when encoding='base64'. Set src_path to stream a "
+                      "file from the BRIDGE HOST straight to the box instead "
+                      "(overwrites; bytes bypass the model context; verified "
+                      "end-to-end with CRC-32 + retry); data is then ignored.")
+async def file_write(path: str, data: str = "", mode: str = "overwrite",
+                     encoding: str = "text", src_path: str | None = None) -> dict:
     cm = _cm()
+    if src_path is not None:
+        meta = await cm.write_file_from(path, _host_path(src_path, must_exist=True))
+        return {"ok": True, "mode": "direct", "path": path, **meta}
     raw = base64.b64decode(data) if encoding == "base64" else data.encode("cp437")
     written = await cm.write_file(path, raw, mode)
     return {"path": path, "bytes_written": written, "ok": True, "mode": mode}

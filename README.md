@@ -24,7 +24,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Lossless console capture.** Hooks INT 29h (DOS "fast console output") into a ring, so fast scrolling and large dumps (`DIR /S`, compiler output, `TYPE` of a big file) are captured in full — not just whatever's on screen at snapshot time.
 - **Live screen snapshots.** B800 text-mode reads — chars, per-cell attributes, and cursor — for TUIs/editors and driving text menus.
 - **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
-- **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved.
+- **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved. Files can also stream **disk-to-disk** between the box and the bridge host (`file_read dest_path` / `file_write src_path`) without ever entering the model's context — verified end-to-end with a whole-file CRC-32 and retried on mismatch.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
 - **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
@@ -50,7 +50,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) |
 | | `key_down` / `key_up` | hold / release a key (hardware) — for games |
 | | `run_command` | type a command, run it, return its output once idle |
-| **Files** | `file_read` / `file_write` | read/write file contents (text or base64) |
+| **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) |
 | | `dir_list` | directory listing — names, sizes, attributes, timestamps |
 | | `file_stat` | stat a single file/dir |
 | | `file_setattr` | set/clear hidden, system, read-only, archive |

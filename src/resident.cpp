@@ -193,6 +193,20 @@ static void emit_file_read( unsigned reqId, const uint8_t *p )
   send_payload( OP_FILE_DATA, reqId, 11 + n );
 }
 
+/* FILE_HASH request: [pathlen:2][path].  Reply: [status:1][length:4][crc32:4]. */
+static void emit_file_hash( unsigned reqId, const uint8_t *p )
+{
+  char path[ 80 ];
+  unsigned pl = rd16( p );
+  uint8_t *pay = outbuf + 6;
+  uint32_t crc = 0, len = 0;
+  uint8_t  st;
+  copy_path( p + 2, pl, path, sizeof( path ) );
+  fileops_crc32( path, &crc, &len, &st );
+  pay[0] = st; wr32( pay + 1, len ); wr32( pay + 5, crc );
+  send_payload( OP_FILE_HASH_OK, reqId, 9 );
+}
+
 static void emit_file_write( unsigned reqId, const uint8_t *p )
 {
   char path[ 80 ];
@@ -364,6 +378,10 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
       if ( file_safe_now( ) ) emit_file_attr( reqId, p );
       else defer_file( op, reqId, p, plen );
       break;
+    case OP_FILE_HASH:
+      if ( file_safe_now( ) ) emit_file_hash( reqId, p );
+      else defer_file( op, reqId, p, plen );
+      break;
     case OP_MEM_READ:  emit_mem_read( reqId, p );  break;
     case OP_MEM_WRITE: emit_mem_write( reqId, p ); break;
     case OP_IO_IN:     emit_io_in( reqId, p );     break;
@@ -386,6 +404,7 @@ void resident_idle( void )
   else if ( op == OP_FILE_WRITE ) emit_file_write( g_pend_req, g_pend_buf );
   else if ( op == OP_DIR_LIST ) emit_dir_list( g_pend_req, g_pend_buf );
   else if ( op == OP_FILE_ATTR ) emit_file_attr( g_pend_req, g_pend_buf );
+  else if ( op == OP_FILE_HASH ) emit_file_hash( g_pend_req, g_pend_buf );
   g_pend_op = 0;
 }
 

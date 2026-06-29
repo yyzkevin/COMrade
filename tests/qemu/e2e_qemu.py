@@ -94,6 +94,29 @@ async def run(args):
         rb, rbt, _e = await cm.read_file("A:\\BIG.TXT", timeout=25)
         check("big file write+read integrity", rb == big, f"wrote {len(big)}, read {len(rb)}/{rbt}")
 
+        # Whole-file CRC-32 (OP_FILE_HASH): the agent's C crc32 must match zlib's.
+        import zlib
+        fh = await cm.file_hash("A:\\BIG.TXT", timeout=25)
+        check("file_hash CRC-32 matches zlib (agent C crc32 == Python)",
+              fh["status"] == 0 and fh["length"] == len(big)
+              and fh["crc32"] == (zlib.crc32(big) & 0xFFFFFFFF),
+              f"agent crc={fh.get('crc32'):#010x} len={fh.get('length')} "
+              f"zlib={zlib.crc32(big) & 0xFFFFFFFF:#010x}")
+
+        # Direct disk->disk transfer with end-to-end verification (no model context).
+        import tempfile, os as _os
+        _dst = _os.path.join(tempfile.gettempdir(), "comrade_e2e_xfer.bin")
+        xfer = await cm.read_file_to("A:\\BIG.TXT", _dst, timeout=25)
+        with open(_dst, "rb") as _f:
+            got = _f.read()
+        try:
+            _os.remove(_dst)
+        except OSError:
+            pass
+        check("direct read_file_to (verified disk->disk transfer)",
+              xfer.get("verified") is True and got == big,
+              f"verified={xfer.get('verified')} bytes={xfer.get('bytes')} match={got == big}")
+
         # THE point of INT 29h: capture a fast multi-page scroll losslessly.
         # DIR /S of the seeded tree scrolls ~6 screens past the 80x25 window;
         # console.read must return every line, pulled live during the scroll.

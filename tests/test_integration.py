@@ -331,3 +331,60 @@ async def test_read_file_retries_dropped_chunk(linked):
     data, total, eof = await cm.read_file("C:\\T.TXT", timeout=0.4)
     assert data == content and total == len(content) and eof
     assert dos.drop_file_reads == 0
+
+
+@pytest.mark.asyncio
+async def test_file_hash(linked):
+    cm, dos = linked
+    import zlib
+    content = b"hash me \xFE\x00\x01" * 50
+    dos.fs["C:\\H.BIN"] = bytearray(content)
+    h = await cm.file_hash("C:\\H.BIN")
+    assert h["status"] == 0 and h["length"] == len(content)
+    assert h["crc32"] == zlib.crc32(content) & 0xFFFFFFFF
+
+
+@pytest.mark.asyncio
+async def test_read_file_to_direct(linked, tmp_path):
+    cm, dos = linked
+    import zlib, hashlib
+    content = bytes(range(256)) * 5 + b"\xFE"      # > 1 chunk, distinct tail
+    dos.fs["C:\\BIG.BIN"] = bytearray(content)
+    dest = tmp_path / "out.bin"
+    meta = await cm.read_file_to("C:\\BIG.BIN", str(dest))
+    assert dest.read_bytes() == content
+    assert meta["verified"] is True and meta["bytes"] == len(content)
+    assert meta["crc32"] == zlib.crc32(content) & 0xFFFFFFFF
+    assert meta["sha256"] == hashlib.sha256(content).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_write_file_from_direct(linked, tmp_path):
+    cm, dos = linked
+    content = b"upload this to the box\xFE" * 60
+    src = tmp_path / "in.bin"; src.write_bytes(content)
+    meta = await cm.write_file_from("C:\\UP.BIN", str(src))
+    assert bytes(dos.fs["C:\\UP.BIN"]) == content
+    assert meta["verified"] is True and meta["bytes"] == len(content)
+
+
+@pytest.mark.asyncio
+async def test_direct_tools_and_host_path_security(linked, tmp_path, monkeypatch):
+    cm, dos = linked
+    import os
+    server._state["cm"] = cm
+    monkeypatch.setattr(server, "_HOST_FS_ROOT", os.path.realpath(str(tmp_path)))
+    try:
+        dos.fs["C:\\T.BIN"] = bytearray(b"roundtrip\xFE")
+        dest = tmp_path / "got.bin"
+        r = await server.file_read("C:\\T.BIN", dest_path=str(dest))
+        assert r["mode"] == "direct" and r["verified"] is True
+        assert dest.read_bytes() == b"roundtrip\xFE" and "data" not in r   # no content in result
+        src = tmp_path / "send.bin"; src.write_bytes(b"sent from host\x01")
+        w = await server.file_write("C:\\S.BIN", src_path=str(src))
+        assert w["mode"] == "direct" and w["verified"] is True
+        assert bytes(dos.fs["C:\\S.BIN"]) == b"sent from host\x01"
+        with pytest.raises(ValueError):                  # path outside the allow-root
+            await server.file_read("C:\\T.BIN", dest_path="/etc/passwd")
+    finally:
+        server._state["cm"] = None

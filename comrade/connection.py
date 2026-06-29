@@ -323,6 +323,85 @@ class ConnectionManager:
                 break
         return written
 
+    async def file_hash(self, path: str, timeout: float | None = None) -> dict:
+        """Ask the agent for the CRC-32 + length of a whole file on the box."""
+        _op, payload = await self._request_retry_busy(
+            Op.FILE_HASH, protocol.pack_file_hash(path), timeout)
+        return protocol.unpack_file_hash_ok(payload)
+
+    async def read_file_to(self, path: str, dest_path: str, offset: int = 0,
+                           length: int | None = None, timeout: float | None = None,
+                           attempts: int = 3) -> dict:
+        """Stream a DOS file straight to a host file (no model context). For a
+        full-file read (offset 0, to EOF) the bytes are verified end-to-end against
+        the agent's CRC-32 and the whole transfer is retried on mismatch."""
+        import hashlib
+        import zlib
+        full = (offset == 0 and (length is None or length < 0))
+        last = None
+        for attempt in range(1, attempts + 1):
+            crc = 0
+            sha = hashlib.sha256()
+            written = total = 0
+            chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+            off = offset
+            remaining = -1 if (length is None or length < 0) else length
+            with open(dest_path, "wb") as fh:
+                while remaining != 0:
+                    want = chunk if remaining < 0 else min(chunk, remaining)
+                    info = await self._read_chunk(path, off, want, timeout)
+                    if info["status"] not in (Status.OK, Status.EOF):
+                        raise DosError(info["status"], "file read failed")
+                    total = info["total"]
+                    data = info["data"]
+                    if not data:
+                        break
+                    fh.write(data)
+                    crc = zlib.crc32(data, crc)
+                    sha.update(data)
+                    written += len(data)
+                    off += len(data)
+                    if remaining > 0:
+                        remaining -= len(data)
+                    if off >= total:
+                        break
+            crc &= 0xFFFFFFFF
+            meta = {"dest_path": dest_path, "bytes": written, "total": total,
+                    "crc32": crc, "sha256": sha.hexdigest(), "attempts": attempt}
+            if not full:
+                meta["verified"] = None      # can't whole-file-verify a partial read
+                return meta
+            dh = await self.file_hash(path, timeout)
+            if dh["status"] == Status.OK and dh["length"] == written and dh["crc32"] == crc:
+                meta["verified"] = True
+                return meta
+            last = (f"integrity mismatch: host crc={crc:08x} len={written} vs "
+                    f"agent crc={dh.get('crc32'):08x} len={dh.get('length')}")
+            log.warning("read_file_to %s attempt %d/%d: %s", path, attempt, attempts, last)
+        raise IOError(f"read_file_to {path}: {last} (after {attempts} attempts)")
+
+    async def write_file_from(self, path: str, src_path: str,
+                              timeout: float | None = None, attempts: int = 3) -> dict:
+        """Stream a host file straight to the DOS box (no model context), verified
+        end-to-end against the agent's CRC-32 with retry. Always overwrites."""
+        import hashlib
+        import zlib
+        with open(src_path, "rb") as fh:
+            data = fh.read()
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        sha = hashlib.sha256(data).hexdigest()
+        last = None
+        for attempt in range(1, attempts + 1):
+            written = await self.write_file(path, data, mode="overwrite", timeout=timeout)
+            dh = await self.file_hash(path, timeout)
+            if dh["status"] == Status.OK and dh["length"] == len(data) and dh["crc32"] == crc:
+                return {"src_path": src_path, "bytes": written, "crc32": crc,
+                        "sha256": sha, "verified": True, "attempts": attempt}
+            last = (f"integrity mismatch: src crc={crc:08x} len={len(data)} vs "
+                    f"agent crc={dh.get('crc32'):08x} len={dh.get('length')}")
+            log.warning("write_file_from %s attempt %d/%d: %s", path, attempt, attempts, last)
+        raise IOError(f"write_file_from {path}: {last} (after {attempts} attempts)")
+
     async def list_dir(self, path: str, timeout: float | None = None) -> list:
         """Enumerate a directory on the DOS box (wildcard path), following the
         agent's continuation if the listing spans multiple frames."""

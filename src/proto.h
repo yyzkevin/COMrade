@@ -42,6 +42,7 @@
 #define OP_IO_OUT       0x0C
 #define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
 #define OP_REBOOT       0x0E     /* warm-boot the box (no reply; used for self-update) */
+#define OP_FILE_HASH    0x10     /* CRC-32 of a whole file (end-to-end transfer verify) */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81
@@ -58,6 +59,7 @@
 #define OP_IO_OK        0x8C
 #define OP_KEYS_RAW_OK  0x8D
 #define OP_ERROR        0x8F
+#define OP_FILE_HASH_OK 0x90     /* [status:1][length:4][crc32:4] */
 
 /* status codes */
 #define ST_OK            0

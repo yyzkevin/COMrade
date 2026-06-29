@@ -58,6 +58,7 @@ class Op(IntEnum):
     IO_OUT = 0x0C
     KEYS_RAW = 0x0D
     REBOOT = 0x0E
+    FILE_HASH = 0x10
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -74,6 +75,7 @@ class Op(IntEnum):
     IO_OK = 0x8C
     KEYS_RAW_OK = 0x8D
     ERROR = 0x8F
+    FILE_HASH_OK = 0x90
 
 
 class Status(IntEnum):
@@ -351,6 +353,15 @@ def unpack_keys_raw_ok(p: bytes) -> int:
 
 def pack_file_read(path: str, offset: int, max_len: int) -> bytes:
     return _pack_str(path) + struct.pack("<IH", offset, max_len)
+
+
+def pack_file_hash(path: str) -> bytes:
+    return _pack_str(path)
+
+
+def unpack_file_hash_ok(p: bytes) -> dict:
+    status, length, crc32 = struct.unpack_from("<BII", p, 0)
+    return {"status": status, "length": length, "crc32": crc32}
 
 
 def pack_file_write(path: str, flags: int, offset: int, data: bytes) -> bytes:

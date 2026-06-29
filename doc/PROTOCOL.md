@@ -68,6 +68,7 @@ frame and one brief DOS-safe window.
 | 0x0C | IO_OUT      | host→DOS | IO_OK |
 | 0x0D | KEYS_RAW    | host→DOS | KEYS_RAW_OK |
 | 0x0E | REBOOT      | host→DOS | *(none — the box warm-boots; no reply)* |
+| 0x10 | FILE_HASH   | host→DOS | FILE_HASH_OK |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
 | 0x82 | SCREEN_DATA | DOS→host | |
@@ -83,6 +84,7 @@ frame and one brief DOS-safe window.
 | 0x8C | IO_OK       | DOS→host | |
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
+| 0x90 | FILE_HASH_OK| DOS→host | |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
 
@@ -135,6 +137,12 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
 - **FILE_ATTR** `path:str | set:1 | attr:1` — `set=1` writes `attr` (masked to
   the settable bits), `set=0` just reads. Always replies with the resulting attr.
 - **FILE_ATTR_OK** `status:1 | attr:1`.
+- **FILE_HASH** `path:str` — compute a whole-file digest.
+- **FILE_HASH_OK** `status:1 | length:4 | crc32:4` — CRC-32 (IEEE/zlib:
+  reflected poly `0xEDB88320`, init/final `0xFFFFFFFF`) and byte length of the
+  whole file. Used to verify a direct disk↔disk transfer end-to-end with retry
+  (`file_read dest_path` / `file_write src_path`). The agent reads the file once
+  in a DOS-safe window; a large file holds that window for the duration of the read.
 - **MEM_READ** `addr:4 | len:2` — `addr` is a 20-bit linear address (0..0xFFFFF).
 - **MEM_DATA** `status:1 | addr:4 | len:2 | data[len]`.
 - **MEM_WRITE** `addr:4 | len:2 | data[len]`.

@@ -23,4 +23,9 @@ unsigned fileops_write( const char *path, uint8_t flags, uint32_t offset,
 void fileops_attr( const char *path, int doSet, uint8_t newAttr,
                    uint8_t *outAttr, uint8_t *status );
 
+/* CRC-32 (zlib-compatible) and byte length of an entire file, for end-to-end
+   transfer verification.  Returns 1 on success; sets *status to ST_*. */
+unsigned fileops_crc32( const char *path, uint32_t *out_crc, uint32_t *out_len,
+                        uint8_t *status );
+
 #endif

@@ -136,3 +136,60 @@ unsigned fileops_write( const char *path, uint8_t flags, uint32_t offset,
   if ( g_ourPsp ) setCurrentPSP( callerPsp );
   return done;
 }
+
+/* CRC-32 (IEEE/zlib: reflected poly 0xEDB88320, init 0xFFFFFFFF, final XOR
+   0xFFFFFFFF) via a 16-entry nibble table -- small + fast.  Matches Python
+   zlib.crc32().  Used to verify a whole-file transfer end-to-end. */
+static const uint32_t crc32_tab[16] = {
+  0x00000000UL, 0x1DB71064UL, 0x3B6E20C8UL, 0x26D930ACUL,
+  0x76DC4190UL, 0x6B6B51F4UL, 0x4DB26158UL, 0x5005713CUL,
+  0xEDB88320UL, 0xF00F9344UL, 0xD6D6A3E8UL, 0xCB61B38CUL,
+  0x9B64C2B0UL, 0x86D3D2D4UL, 0xA00AE278UL, 0xBDBDF21CUL
+};
+
+#define HASH_BUF 1024u
+static uint8_t hashbuf[ HASH_BUF ];
+
+/* CRC-32 + byte length of an ENTIRE file, read in chunks in the DOS-safe window
+   (PSP swapped like the other ops).  Returns 1 on success, 0 on error. */
+unsigned fileops_crc32( const char *path, uint32_t *out_crc, uint32_t *out_len,
+                        uint8_t *status )
+{
+  unsigned callerPsp = getCurrentPSP( );
+  int      handle;
+  unsigned rc, done, k;
+  uint32_t crc = 0xFFFFFFFFUL, total = 0;
+
+  *out_crc = 0;
+  *out_len = 0;
+  if ( g_ourPsp ) setCurrentPSP( g_ourPsp );
+
+  rc = _dos_open( path, 0 /* read */, &handle );
+  if ( rc != 0 ) {
+    *status = map_err( rc );
+    if ( g_ourPsp ) setCurrentPSP( callerPsp );
+    return 0;
+  }
+  do {
+    rc = _dos_read( handle, hashbuf, HASH_BUF, &done );
+    if ( rc != 0 ) {
+      *status = map_err( rc );
+      _dos_close( handle );
+      if ( g_ourPsp ) setCurrentPSP( callerPsp );
+      return 0;
+    }
+    for ( k = 0; k < done; k++ ) {
+      crc ^= hashbuf[k];
+      crc = ( crc >> 4 ) ^ crc32_tab[ crc & 0x0F ];
+      crc = ( crc >> 4 ) ^ crc32_tab[ crc & 0x0F ];
+    }
+    total += done;
+  } while ( done == HASH_BUF );          /* short read => EOF */
+
+  _dos_close( handle );
+  if ( g_ourPsp ) setCurrentPSP( callerPsp );
+  *out_crc = crc ^ 0xFFFFFFFFUL;
+  *out_len = total;
+  *status  = ST_OK;
+  return 1;
+}
