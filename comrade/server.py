@@ -231,6 +231,32 @@ async def file_write(path: str, data: str = "", mode: str = "overwrite",
     return {"path": path, "bytes_written": written, "ok": True, "mode": mode}
 
 
+@mcp.tool(name="file_hash",
+          description="Checksum a file ON THE DOS BOX (CRC-32 + length) without "
+                      "transferring it -- a fast way to verify integrity or that "
+                      "two copies are in sync. Returns {length, crc32, crc32_hex}. "
+                      "Optionally pass host_path (a file on the bridge host): it's "
+                      "hashed too and {match: bool} is returned, so you can confirm "
+                      "a DOS file and a host file are byte-identical. The agent "
+                      "reads the whole file in a DOS-safe window.")
+async def file_hash(path: str, host_path: str | None = None) -> dict:
+    cm = _cm()
+    h = await cm.file_hash(path)
+    if h["status"] != protocol.Status.OK:
+        raise protocol.DosError(h["status"], f"file_hash failed for {path}")
+    out = {"path": path, "length": h["length"], "crc32": h["crc32"],
+           "crc32_hex": f"{h['crc32']:08x}"}
+    if host_path is not None:
+        import zlib
+        with open(_host_path(host_path, must_exist=True), "rb") as fh:
+            data = fh.read()
+        hc = zlib.crc32(data) & 0xFFFFFFFF
+        out.update(host_path=host_path, host_length=len(data), host_crc32=hc,
+                   host_crc32_hex=f"{hc:08x}",
+                   match=(hc == h["crc32"] and len(data) == h["length"]))
+    return out
+
+
 @mcp.tool(name="dir_list",
           description="List a directory on the DOS filesystem out-of-band (no "
                       "console/keystrokes). path is a DOS wildcard, e.g. "

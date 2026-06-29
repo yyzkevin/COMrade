@@ -388,3 +388,27 @@ async def test_direct_tools_and_host_path_security(linked, tmp_path, monkeypatch
             await server.file_read("C:\\T.BIN", dest_path="/etc/passwd")
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_file_hash_tool(linked, tmp_path, monkeypatch):
+    cm, dos = linked
+    import os, zlib
+    server._state["cm"] = cm
+    monkeypatch.setattr(server, "_HOST_FS_ROOT", os.path.realpath(str(tmp_path)))
+    try:
+        content = b"in-sync check \xFE" * 30
+        dos.fs["C:\\SYNC.BIN"] = bytearray(content)
+        # bare hash of the box file
+        r = await server.file_hash("C:\\SYNC.BIN")
+        assert r["length"] == len(content)
+        assert r["crc32"] == zlib.crc32(content) & 0xFFFFFFFF
+        assert r["crc32_hex"] == f"{zlib.crc32(content) & 0xFFFFFFFF:08x}"
+        # compare against an identical host file -> match
+        same = tmp_path / "same.bin"; same.write_bytes(content)
+        assert (await server.file_hash("C:\\SYNC.BIN", host_path=str(same)))["match"] is True
+        # compare against a different host file -> no match
+        diff = tmp_path / "diff.bin"; diff.write_bytes(content + b"x")
+        assert (await server.file_hash("C:\\SYNC.BIN", host_path=str(diff)))["match"] is False
+    finally:
+        server._state["cm"] = None
