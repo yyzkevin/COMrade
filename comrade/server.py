@@ -360,6 +360,24 @@ async def screenshot() -> Image:
     return Image(data=png, format="png")
 
 
+@mcp.tool(name="screen_ocr",
+          description="OCR the KVM's live VGA screen to text (local Tesseract, no "
+                      "cloud). Token-cheap alternative to `screenshot` for text "
+                      "screens, and works with no agent / in graphics modes. "
+                      "Approximate (bitmap fonts) — for exact DOS text prefer the "
+                      "serial `screen_read` when available. Tune with psm (Tesseract "
+                      "page-seg mode; 6=uniform block) and scale (upscale factor). "
+                      "Needs the tesseract binary installed on the bridge host.")
+async def screen_ocr(psm: int = 6, scale: int = 2) -> dict:
+    png = await asyncio.to_thread(_kvm().screenshot_png)
+    from .kvm import ocr as kvm_ocr
+    try:
+        text = await asyncio.to_thread(kvm_ocr.image_to_text, png, "eng", psm, scale)
+    except Exception as exc:  # noqa: BLE001 — return a usable message, not a crash
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "text": text, "psm": psm, "scale": scale}
+
+
 @mcp.tool(name="mouse_move",
           description="Move the mouse to an absolute position in target video "
                       "pixels (top-left origin) via the KVM. Screenshot first to "

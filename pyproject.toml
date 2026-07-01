@@ -7,7 +7,7 @@ name = "comrade"
 version = "0.1.0"
 description = "MCP server + serial bridge for agentic control of an MS-DOS machine"
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.2", "pyserial-asyncio>=0.6", "Pillow>=9"]
+dependencies = ["mcp>=1.2", "pyserial-asyncio>=0.6", "Pillow>=9", "pytesseract>=0.3"]
 
 [project.optional-dependencies]
 test = ["pytest>=7", "pytest-asyncio>=0.23"]

@@ -30,6 +30,7 @@ the serial agent. This is deterministic in the tools, not just advisory:
 |---|---|
 | `keys_send`, `key_down`, `key_up` | `via="auto"` (default) → **KVM if a KVM link exists, else serial**. Force with `via="kvm"` / `via="serial"`. |
 | `screenshot` | KVM: live VGA as PNG (graphics/BIOS/any-OS). |
+| `screen_ocr` | KVM: OCR that screen to text (local Tesseract) — token-cheap; prefer `screen_read` for exact DOS text when serial is up. |
 | `mouse_move`, `mouse_click` | KVM: absolute mouse (target pixels). |
 | `screen_read`, `console_read` | Serial: structured DOS text (prefer for text — cheaper & lossless). |
 | `file_*`, `mem_*`, `io_*`, `reboot`, `update_agent` | Serial agent only. |
@@ -66,4 +67,6 @@ Example agent flow: `list_serial_ports` → `serial_connect(device=…)`;
 engineered from the appliance's own viewer. A single background thread owns the
 KVM session (heartbeat + live DVC15 decode + input queue); it connects lazily and
 idle-disconnects so it doesn't hog the appliance's single, fragile KVM path.
-Deps: `Pillow` (PNG). No Java, no vendor client.
+Deps: `Pillow` (PNG), `pytesseract` + the `tesseract` binary for `screen_ocr`
+(optional — the tool returns a clear "install tesseract" message if it's absent).
+No Java, no vendor client.

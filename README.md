@@ -42,7 +42,9 @@ The bridge can additionally drive the machine through an **Avocent DSR KVM-over-
 
 Use it to *bootstrap or recover* a machine — e.g. drive the boot menu and type the line that loads `COMRADE.EXE`, then hand off to the rich serial tools; if serial dies, fall back to the KVM. Configure a serial link, a KVM link, or **both** — at launch (`--kvm-host …`) or from the agent at runtime (`kvm_connect`). Input (keyboard/mouse) prefers the KVM when present (`keys_send via="auto"`); structured text/files/memory stay on the serial agent.
 
-The KVM client is **pure Python — no Java or vendor viewer**: it speaks the DSR protocol directly (APCP → TLS → AVSP login → keyboard/mouse + **DVC15** video decode), reverse-engineered from the appliance's own client. Full details, tool routing, and the runtime-config flow are in **[doc/KVM.md](doc/KVM.md)**.
+You can pull the screen either way: **`screenshot`** for the raw VGA image, or **`screen_ocr`** to OCR it to text locally (Tesseract — token-cheap, works with no agent and in graphics modes; approximate on bitmap fonts, so prefer the serial `screen_read` for exact DOS text when you have it).
+
+The KVM client is **pure Python — no Java or vendor viewer**: it speaks the DSR protocol directly (APCP → TLS → AVSP login → keyboard/mouse + **DVC15** video decode), reverse-engineered from the appliance's own client. `screen_ocr` needs the `tesseract` binary on the bridge host (e.g. `apt-get install tesseract-ocr`). Full details, tool routing, and the runtime-config flow are in **[doc/KVM.md](doc/KVM.md)**.
 
 ### Example session
 
@@ -65,6 +67,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | `key_down` / `key_up` | hold / release a key (KVM or serial hardware) — for games |
 | | `run_command` | type a command, run it, return its output once idle |
 | **KVM** | `screenshot` | live VGA screen as a PNG image (works at BIOS/graphics/any-OS) |
+| | `screen_ocr` | OCR that screen to text — local Tesseract, token-cheap, no agent needed |
 | | `mouse_move` / `mouse_click` | absolute mouse in target pixels |
 | | `kvm_targets` | list / switch the KVM's target devices |
 | **Links** | `list_serial_ports` | enumerate serial ports on the bridge host |
