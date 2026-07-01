@@ -154,23 +154,26 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "KVM (session/target/resolution). Either may be absent "
                       "depending on how the bridge was started.")
 async def dos_status() -> dict:
-    out: dict = {"serial": None, "kvm": None}
+    # Backward-compatible: the serial agent's status stays at the top level
+    # (connected, dos, ...); the KVM link is added under "kvm", plus a "links"
+    # summary and per-link "config".
     if _have_serial():
         cm = _cm()
-        st = cm.status()
-        if st.get("connected"):
+        out = cm.status()
+        if out.get("connected"):
             try:
-                st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
+                out["rtt_ms"] = round(await cm.ping(timeout=5), 1)
             except Exception as exc:  # noqa: BLE001
-                st["rtt_ms"] = None
-                st["ping_error"] = str(exc)
-        out["serial"] = st
-    if _have_kvm():
-        out["kvm"] = _kvm().status()
+                out["rtt_ms"] = None
+                out["ping_error"] = str(exc)
+    else:
+        out = {"connected": False}
+    out["kvm"] = _kvm().status() if _have_kvm() else None
+    out["links"] = {"serial": _have_serial(), "kvm": _have_kvm()}
     out["config"] = {
-        "serial": ({"transport": CONFIG["transport"],
-                    "device": CONFIG["device"], "port": CONFIG["port"],
-                    "baud": CONFIG["baud"]} if _have_serial() else None),
+        "serial": ({"transport": CONFIG["transport"], "device": CONFIG["device"],
+                    "port": CONFIG["port"], "baud": CONFIG["baud"]}
+                   if _have_serial() else None),
         "kvm": ({"host": CONFIG["kvm_host"], "user": CONFIG["kvm_user"],
                  "index": CONFIG["kvm_index"]} if _have_kvm() else None),
     }
