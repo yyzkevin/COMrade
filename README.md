@@ -11,6 +11,8 @@ It is two small pieces:
 
 Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **19/19**, Python unit suite **50/50**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
 
+Optionally, the same `comrade` bridge can *also* reach the machine through an **Avocent DSR KVM-over-IP** switch — a real hardware keyboard/mouse and the raw VGA screen, with **no agent on the target** — covering the BIOS/boot-menu, graphics-mode, hung-box, and non-DOS cases the serial agent can't. Run one link, the other, or both. See **[Hardware KVM control](#also-hardware-kvm-control-optional-second-link)** below and **[doc/KVM.md](doc/KVM.md)**.
+
 ---
 
 ## Why
@@ -30,6 +32,22 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
 - **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
 
+### Also: hardware KVM control (optional second link)
+
+The bridge can additionally drive the machine through an **Avocent DSR KVM-over-IP** switch — injecting a real hardware keyboard/mouse and capturing the raw VGA screen, with **no agent on the target at all**. This reaches exactly what the serial agent can't:
+
+- the **BIOS / POST / boot menu**, before DOS or `COMRADE.EXE` is loaded;
+- **graphics / full-screen** modes (real pixels, not B800 text);
+- a **hung** box, one with no COMrade installed, and **non-DOS** targets.
+
+Use it to *bootstrap or recover* a machine — e.g. drive the boot menu and type the line that loads `COMRADE.EXE`, then hand off to the rich serial tools; if serial dies, fall back to the KVM. Configure a serial link, a KVM link, or **both** — at launch (`--kvm-host …`) or from the agent at runtime (`kvm_connect`). Input (keyboard/mouse) prefers the KVM when present (`keys_send via="auto"`); structured text/files/memory stay on the serial agent.
+
+You can pull the screen either way: **`screenshot`** for the raw VGA image, or **`screen_ocr`** to OCR it to text locally (Tesseract — token-cheap, works with no agent and in graphics modes; approximate on bitmap fonts, so prefer the serial `screen_read` for exact DOS text when you have it).
+
+**Watch alongside the agent.** The appliance is single-path, so once the bridge holds the KVM channel you can't also attach the vendor viewer. Instead, `vnc_start` re-serves the live screen as a **VNC server** sharing the same session — point any VNC viewer at it to watch full-rate and even move the mouse / type, right alongside the agent. (`examples/vnc_bridge.py` does the same without the MCP.)
+
+The KVM client is **pure Python — no Java or vendor viewer**: it speaks the DSR protocol directly (APCP → TLS → AVSP login → keyboard/mouse + **DVC15** video decode), reverse-engineered from the appliance's own client. `screen_ocr` needs the `tesseract` binary on the bridge host (e.g. `apt-get install tesseract-ocr`). Full details, tool routing, and the runtime-config flow are in **[doc/KVM.md](doc/KVM.md)**.
+
 ### Example session
 
 ```
@@ -44,12 +62,20 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 
 | | Tool | Does |
 |---|---|---|
-| **Observe** | `dos_status` | connection + machine info, round-trip ping |
+| **Observe** | `dos_status` | status of **both** links (serial agent + KVM) + machine info + ping |
 | | `screen_read` | current 80×25 screen + cursor + attributes (B800 snapshot) |
 | | `console_read` | lossless output stream, pulled incrementally by sequence number |
-| **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) |
-| | `key_down` / `key_up` | hold / release a key (hardware) — for games |
+| **Drive** | `keys_send` | inject keystrokes — `via='auto'` uses the **KVM** when present (real hardware keyboard: BIOS/games/any-OS), else the serial agent (`method='bios'` type-ahead, or `'hardware'` 8042 scancodes) |
+| | `key_down` / `key_up` | hold / release a key (KVM or serial hardware) — for games |
 | | `run_command` | type a command, run it, return its output once idle |
+| **KVM** | `screenshot` | live VGA screen as a PNG image (works at BIOS/graphics/any-OS) |
+| | `screen_ocr` | OCR that screen to text — local Tesseract, token-cheap, no agent needed |
+| | `mouse_move` / `mouse_click` | absolute mouse in target pixels |
+| | `vnc_start` / `vnc_stop` | mirror the live screen as a VNC server so a human can watch/type alongside the agent |
+| | `kvm_targets` | list / switch the KVM's target devices |
+| **Links** | `list_serial_ports` | enumerate serial ports on the bridge host |
+| | `serial_connect` / `serial_disconnect` | wire up / drop the serial agent at runtime |
+| | `kvm_connect` / `kvm_disconnect` | wire up / drop the KVM at runtime |
 | **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) |
 | | `dir_list` | directory listing — names, sizes, attributes, timestamps |
 | | `file_stat` | stat a single file/dir |
@@ -122,6 +148,14 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
   .venv/bin/python -m comrade --tcp 127.0.0.1:7777
   ```
 
+**Add hardware KVM control (optional).** If the machine is also on an Avocent DSR KVM-over-IP switch, add a KVM link — with or without the serial agent:
+```
+claude mcp add comrade -- /path/.venv/bin/python -m comrade \
+    --serial /dev/ttyUSB0 \
+    --kvm-host 192.168.1.50 --kvm-user admin --kvm-password 'secret' --kvm-index 3
+```
+Both links are optional: you can start with **neither** and use the `list_serial_ports`, `serial_connect`, `kvm_connect`, and `kvm_targets` tools to configure everything from the agent at runtime. See **[doc/KVM.md](doc/KVM.md)** for the tool routing and full flow. (No extra hardware on the DOS side — the KVM link talks to the appliance over the network.)
+
 Codex stores MCP server configuration in `~/.codex/config.toml` and shares it across the Codex CLI, app, and IDE extension. After adding COMrade, use `/mcp` in Codex to confirm the server is enabled and its tools are visible.
 
 > ⚠️ **Use a USB-serial adapter, never the Raspberry Pi GPIO UART pins directly.** A PC COM port is ±12 V RS-232; the Pi's GPIO is 3.3 V TTL — wiring them together **destroys the Pi**. (A MAX3232 level shifter in between is the only safe way to use GPIO.)
@@ -134,9 +168,13 @@ For first-boot guidance (start at 38400 baud, minimal DOS config, then step up t
 |---|---|
 | `src/` | the DOS agent (C++/asm, Open Watcom) |
 | `comrade/` | the Python MCP bridge |
+| `comrade/kvm/` | pure-Python Avocent DSR KVM client (APCP/TLS/AVSP + DVC15 video) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
+| `examples/realtime_bot.py` | realtime KVM control loop (library use, no MCP) — e.g. a game bot |
+| `examples/vnc_bridge.py` | stand-alone KVM→VNC bridge (watch/type via a VNC viewer) |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
 | `doc/PROTOCOL.md` | wire protocol spec |
+| `doc/KVM.md` | the KVM link: config, tools, capability routing |
 | `STATUS.md` | architecture, design rationale, hardware bring-up |
 | `tests/` | Python unit suite + the QEMU end-to-end harness |
 
