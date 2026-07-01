@@ -167,6 +167,7 @@ For first-boot guidance (start at 38400 baud, minimal DOS config, then step up t
 | `comrade/` | the Python MCP bridge |
 | `comrade/kvm/` | pure-Python Avocent DSR KVM client (APCP/TLS/AVSP + DVC15 video) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
+| `examples/realtime_bot.py` | realtime KVM control loop (library use, no MCP) — e.g. a game bot |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
 | `doc/PROTOCOL.md` | wire protocol spec |
 | `doc/KVM.md` | the KVM link: config, tools, capability routing |

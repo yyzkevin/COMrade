@@ -55,6 +55,7 @@ class KVMSession:
         self._label = ""
         self._last_activity = 0.0
         self._connected = False
+        self._frame_seq = 0
 
     # ---- public API (called from MCP tool threads) ----
     def ensure(self, timeout=25.0):
@@ -109,6 +110,21 @@ class KVMSession:
             time.sleep(0.2)
         raise RuntimeError(self._err or
                            "no video within timeout (target may have no signal)")
+
+    @property
+    def frame_seq(self) -> int:
+        """Increments each time a batch of video packets is decoded — poll it to
+        know when a new frame is available without copying pixels."""
+        return self._frame_seq
+
+    def get_frame_np(self):
+        """Latest framebuffer as a numpy (H, W, 3) uint8 array, or None if no
+        video yet. Cheap enough for a realtime read loop."""
+        self.ensure()
+        with self._lock:
+            if not self._dec.fb:
+                return None
+            return self._dec.to_np()
 
     def status(self) -> dict:
         alive = bool(self._thread and self._thread.is_alive())
@@ -197,6 +213,7 @@ class KVMSession:
                                 for pk in pkts:
                                     confirm += 1
                                     self._dec.feed_packet(pk)
+                                self._frame_seq += 1
         except Exception as exc:  # noqa: BLE001
             self._err = str(exc)
             log.warning("KVM session ended: %s", exc)

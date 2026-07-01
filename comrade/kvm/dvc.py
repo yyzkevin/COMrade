@@ -158,6 +158,12 @@ class DVC15Decoder:
             self._copy_above(count)
 
     # --- output ---
+    def to_np(self):
+        """Current framebuffer as a numpy (H, W, 3) uint8 array — cheap for a
+        realtime loop (no PNG encode)."""
+        import numpy as np
+        return np.array(self.fb, dtype=np.uint8).reshape(self.height, self.width, 3)
+
     def to_pil(self):
         from PIL import Image
         img = Image.new("RGB", (self.width, self.height))

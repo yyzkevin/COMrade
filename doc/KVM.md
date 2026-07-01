@@ -60,6 +60,38 @@ Example agent flow: `list_serial_ports` → `serial_connect(device=…)`;
 `kvm_connect(host,user,password)` → `kvm_targets` to pick an index →
 `kvm_targets(index=N)` to select it → `dos_status` to confirm both links.
 
+## Programmatic / realtime use (beyond the MCP)
+
+The MCP tools are request/response — fine for agentic "look, think, act". For a
+tight loop (e.g. a bot that plays a game through the KVM), skip the MCP and use the
+same library directly: `KVMSession` already runs a background thread that keeps an
+always-current framebuffer and drains an input queue, so there's no round-trip per
+frame or key:
+
+```python
+from comrade.kvm.session import KVMSession
+
+s = KVMSession(host, user, password, index)   # same auth as the MCP (see below)
+s.ensure()                                     # connect + start video once
+while True:
+    if s.frame_seq == last: continue           # cheap poll; new frame?
+    frame = s.get_frame_np()                   # numpy (H, W, 3) uint8
+    ... decide ...
+    s.key_event("Left", True)                  # hold / release / tap, hardware level
+```
+
+A ready template is in **[examples/realtime_bot.py](../examples/realtime_bot.py)**.
+Needs numpy (`pip install '.[realtime]'`). Pure-Python decode runs ~40-100 fps at
+320x200; vectorize the decoder's framebuffer if you need more.
+
+**Authentication** is the same in every path (MCP tools, screenshots, the realtime
+bot): you supply the appliance's **web credentials** (the user/password you'd use
+in its web page or the Java viewer). On the first connect, `KVMSession` does an
+HTTPS web login (the only place the password is sent), the appliance mints a
+**one-time `1AVCT-` ticket**, and the KVM session authenticates with that ticket —
+so the password never touches the KVM data channel. The session is held and
+heartbeated, so it logs in once, not per frame.
+
 ## Implementation
 
 `comrade/kvm/` is a self-contained pure-Python client for the DSR protocol

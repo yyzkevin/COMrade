@@ -11,6 +11,7 @@ dependencies = ["mcp>=1.2", "pyserial-asyncio>=0.6", "Pillow>=9", "pytesseract>=
 
 [project.optional-dependencies]
 test = ["pytest>=7", "pytest-asyncio>=0.23"]
+realtime = ["numpy>=1.21"]
 
 [project.scripts]
 comrade = "comrade.__main__:main"
