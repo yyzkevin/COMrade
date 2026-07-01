@@ -44,6 +44,8 @@ Use it to *bootstrap or recover* a machine — e.g. drive the boot menu and type
 
 You can pull the screen either way: **`screenshot`** for the raw VGA image, or **`screen_ocr`** to OCR it to text locally (Tesseract — token-cheap, works with no agent and in graphics modes; approximate on bitmap fonts, so prefer the serial `screen_read` for exact DOS text when you have it).
 
+**Watch alongside the agent.** The appliance is single-path, so once the bridge holds the KVM channel you can't also attach the vendor viewer. Instead, `vnc_start` re-serves the live screen as a **VNC server** sharing the same session — point any VNC viewer at it to watch full-rate and even move the mouse / type, right alongside the agent. (`examples/vnc_bridge.py` does the same without the MCP.)
+
 The KVM client is **pure Python — no Java or vendor viewer**: it speaks the DSR protocol directly (APCP → TLS → AVSP login → keyboard/mouse + **DVC15** video decode), reverse-engineered from the appliance's own client. `screen_ocr` needs the `tesseract` binary on the bridge host (e.g. `apt-get install tesseract-ocr`). Full details, tool routing, and the runtime-config flow are in **[doc/KVM.md](doc/KVM.md)**.
 
 ### Example session
@@ -69,6 +71,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **KVM** | `screenshot` | live VGA screen as a PNG image (works at BIOS/graphics/any-OS) |
 | | `screen_ocr` | OCR that screen to text — local Tesseract, token-cheap, no agent needed |
 | | `mouse_move` / `mouse_click` | absolute mouse in target pixels |
+| | `vnc_start` / `vnc_stop` | mirror the live screen as a VNC server so a human can watch/type alongside the agent |
 | | `kvm_targets` | list / switch the KVM's target devices |
 | **Links** | `list_serial_ports` | enumerate serial ports on the bridge host |
 | | `serial_connect` / `serial_disconnect` | wire up / drop the serial agent at runtime |
@@ -168,6 +171,7 @@ For first-boot guidance (start at 38400 baud, minimal DOS config, then step up t
 | `comrade/kvm/` | pure-Python Avocent DSR KVM client (APCP/TLS/AVSP + DVC15 video) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
 | `examples/realtime_bot.py` | realtime KVM control loop (library use, no MCP) — e.g. a game bot |
+| `examples/vnc_bridge.py` | stand-alone KVM→VNC bridge (watch/type via a VNC viewer) |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
 | `doc/PROTOCOL.md` | wire protocol spec |
 | `doc/KVM.md` | the KVM link: config, tools, capability routing |

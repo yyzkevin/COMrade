@@ -85,6 +85,12 @@ class KVMSession:
         mods, code = keymap.resolve_one(key)
         self._cmds.put(("keyevent", (mods, code, down)))
 
+    def send_key_code(self, usb_code: int, down: bool):
+        """Hold/release a key by raw USB HID usage code (used by the VNC bridge,
+        which already has HID codes from keysyms)."""
+        self.ensure()
+        self._cmds.put(("keyevent", ([], usb_code, down)))
+
     def mouse(self, x, y, left=False, right=False, middle=False, wheel=0):
         self.ensure()
         self._cmds.put(("mouse", (x, y, left, right, middle, wheel)))

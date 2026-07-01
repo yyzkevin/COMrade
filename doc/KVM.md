@@ -32,6 +32,7 @@ the serial agent. This is deterministic in the tools, not just advisory:
 | `screenshot` | KVM: live VGA as PNG (graphics/BIOS/any-OS). |
 | `screen_ocr` | KVM: OCR that screen to text (local Tesseract) — token-cheap; prefer `screen_read` for exact DOS text when serial is up. |
 | `mouse_move`, `mouse_click` | KVM: absolute mouse (target pixels). |
+| `vnc_start`, `vnc_stop` | Mirror the live screen as a VNC server (watch/type alongside the agent — shares the one session). |
 | `screen_read`, `console_read` | Serial: structured DOS text (prefer for text — cheaper & lossless). |
 | `file_*`, `mem_*`, `io_*`, `reboot`, `update_agent` | Serial agent only. |
 | `kvm_targets` | List/switch the KVM's target devices. |
@@ -59,6 +60,23 @@ discover and connect:
 Example agent flow: `list_serial_ports` → `serial_connect(device=…)`;
 `kvm_connect(host,user,password)` → `kvm_targets` to pick an index →
 `kvm_targets(index=N)` to select it → `dos_status` to confirm both links.
+
+## Watch alongside the agent (VNC mirror)
+
+The appliance is single-path: while the bridge holds the KVM channel, the vendor
+viewer can't also connect. So instead of a second connection, `vnc_start` re-serves
+OUR live session as a VNC (RFB) server — attach any VNC viewer to watch full-rate
+and move the mouse / type, sharing the exact session the agent drives.
+
+```
+vnc_start(port=5900)          # then: vncviewer 127.0.0.1:5900
+```
+
+Minimal RFB 3.3/3.8: security None, Raw encoding, honors the client's pixel format,
+sends only the changed bounding box per frame, and relays keyboard/mouse to the
+target. Binds to 127.0.0.1 by default — RFB "None" auth is unauthenticated, so use
+localhost or an SSH tunnel (or `--bind 0.0.0.0` only on a trusted network). Needs
+numpy. Stand-alone (no MCP): `examples/vnc_bridge.py`.
 
 ## Programmatic / realtime use (beyond the MCP)
 

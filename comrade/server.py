@@ -48,8 +48,9 @@ CONFIG = {"serial_enabled": False,
           "kvm_host": "", "kvm_user": "", "kvm_password": "",
           "kvm_index": 0, "kvm_idle_timeout": 90.0, "kvm_depth": 15}
 
-# One machine per bridge: an optional serial agent link and/or an optional KVM link.
-_state: dict = {"cm": None, "kvm": None}
+# One machine per bridge: an optional serial agent link and/or an optional KVM link
+# (plus an optional VNC mirror of the KVM screen).
+_state: dict = {"cm": None, "kvm": None, "vnc": None}
 
 
 def _cm() -> ConnectionManager:
@@ -139,6 +140,9 @@ async def _lifespan(_server: FastMCP):
     try:
         yield {}
     finally:
+        if _state["vnc"] is not None:
+            await asyncio.to_thread(_state["vnc"].stop)
+            _state["vnc"] = None
         await _stop_serial()
         if _state["kvm"] is not None:
             await asyncio.to_thread(_state["kvm"].close)
@@ -169,6 +173,7 @@ async def dos_status() -> dict:
     else:
         out = {"connected": False}
     out["kvm"] = _kvm().status() if _have_kvm() else None
+    out["vnc"] = _state["vnc"].status() if _state.get("vnc") else None
     out["links"] = {"serial": _have_serial(), "kvm": _have_kvm()}
     out["config"] = {
         "serial": ({"transport": CONFIG["transport"], "device": CONFIG["device"],
@@ -396,6 +401,38 @@ async def mouse_move(x: int, y: int) -> dict:
 async def mouse_click(x: int, y: int, button: str = "left") -> dict:
     await asyncio.to_thread(_kvm().click, x, y, button)
     return {"ok": True, "x": x, "y": y, "button": button}
+
+
+@mcp.tool(name="vnc_start",
+          description="Start a VNC (RFB) server that mirrors the live KVM screen so "
+                      "a human can WATCH and interact alongside the agent — the "
+                      "appliance is single-path, so this shares our one session "
+                      "rather than opening a second. Attach any VNC viewer to "
+                      "<bind>:<port>. Bind defaults to 127.0.0.1 (RFB 'None' auth is "
+                      "unauthenticated — use localhost or an SSH tunnel). Needs numpy.")
+async def vnc_start(port: int = 5900, bind: str = "127.0.0.1") -> dict:
+    if not _have_kvm():
+        raise RuntimeError("no KVM link configured")
+    if _state.get("vnc") and _state["vnc"].status()["running"]:
+        return {"ok": True, "already_running": True, **_state["vnc"].status()}
+    from .kvm.vncserver import VNCServer
+    try:
+        srv = VNCServer(_kvm(), bind=bind, port=port)
+        await asyncio.to_thread(srv.start)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    _state["vnc"] = srv
+    return {"ok": True, **srv.status(),
+            "hint": f"connect a VNC viewer to {bind}:{port}"}
+
+
+@mcp.tool(name="vnc_stop", description="Stop the VNC server started by vnc_start.")
+async def vnc_stop() -> dict:
+    srv = _state.get("vnc")
+    if srv:
+        await asyncio.to_thread(srv.stop)
+        _state["vnc"] = None
+    return {"ok": True, "stopped": True}
 
 
 @mcp.tool(name="kvm_targets",
