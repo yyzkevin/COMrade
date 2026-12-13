@@ -4,7 +4,8 @@
 #include "types.h"
 
 /* Initialize a COM port (8N1) at the given divisor and hook its IRQ.
-   base: 0x3F8 (COM1) / 0x2F8 (COM2).  irq: 4 (COM1) / 3 (COM2).
+   base: UART I/O address (COM1 0x3F8, COM2 0x2F8, COM3 0x3E8, COM4 0x2E8).
+   irq: 2-7 on the master PIC, 8-15 on the slave (AT) PIC.
    divisor: 115200/baud (1=115200, 6=19200, 12=9600). */
 void serial_install( unsigned base, uint8_t irq, uint16_t divisor );
 void serial_uninstall( void );

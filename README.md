@@ -97,12 +97,16 @@ python3 -m venv .venv
 
 # run the suites:
 .venv/bin/pytest tests/                 # 50 passing
-DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 19 checks
+DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 22 checks
 ```
 
 ## Connecting to real hardware
 
-On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 115200`. Then connect the bridge from your control machine. Three common topologies:
+On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 115200`. Then connect the bridge from your control machine.
+
+The agent defaults to COM1. Pick another port with `/com1`–`/com4` (standard resources: COM1 3F8h IRQ 4, COM2 2F8h IRQ 3, COM3 3E8h IRQ 4, COM4 2E8h IRQ 3), and override the address or IRQ with `/base HEX` and `/irq N` for a card mapped elsewhere, e.g. a PCMCIA serial card at `COMRADE /com4 /irq 5` or `COMRADE /base 2A0 /irq 10` (IRQ 2–15; 8–15 use the AT's second PIC). The agent checks that a UART answers at the address and refuses to install if not. It uses no flow control (RTS/CTS, DSR/DTR or XON/XOFF): the CRC-checked frames are retried instead.
+
+Common topologies:
 
 - **Linux / macOS control host (simplest):** plug a USB-serial adapter in, null-modem it to the DOS box's COM1, and run the bridge directly:
   ```
@@ -116,6 +120,7 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
   # or, for Claude Code:
   claude mcp add comrade -- /path/.venv/bin/python -m comrade --tcp <relay-ip>:2001
   ```
+- **A network-attached UART (e.g. a Wi-Fi serial card acting as a terminal server):** the agent sees an ordinary UART at the card's address and IRQ, and the card carries the byte stream over TCP. Have the card listen on a port and point the bridge at it with `--tcp <card-ip>:<port>`, as for a relay. The card must pass raw 8-bit bytes (no telnet negotiation or line-ending translation).
 - **No hardware yet (development):** QEMU bridges the guest COM1 to a host socket:
   ```
   qemu-system-i386 ... -serial tcp:127.0.0.1:7777,server,nowait

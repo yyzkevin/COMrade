@@ -10,7 +10,7 @@ import asyncio
 import pytest
 import pytest_asyncio
 
-from comrade import keymap, screen, server
+from comrade import keymap, protocol, screen, server
 from comrade.connection import ConnectionManager
 from mock_dos import MockDos
 
@@ -199,6 +199,53 @@ async def test_start_tolerates_unreachable_box_then_reconnects():
         server._state["cm"] = None
         await cm.stop()
         await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_link_is_dropped_and_reconnected():
+    # A link that stays open but goes quiet (a Wi-Fi serial card losing power
+    # never closes its socket) must not hang the bridge: a timed-out request
+    # triggers a PING, and when that goes unanswered too the link is dropped
+    # and reopened.
+    dos = MockDos(chunk_max=512)
+    await dos.start_server()
+    cm = ConnectionManager(op_timeout=1, chunk_max=512, liveness_timeout=1)
+    await cm.start(dos.open_stream)
+    await asyncio.wait_for(cm.connected.wait(), 5)
+    try:
+        assert dos.connections == 1
+        dos.silent = True
+        with pytest.raises(TimeoutError):
+            await cm.get_screen()
+        for _ in range(40):                       # liveness PING fails -> drop
+            if not cm.connected.is_set():
+                break
+            await asyncio.sleep(0.1)
+        assert not cm.connected.is_set()
+        assert cm.status()["silent_drops"] == 1
+        dos.silent = False                        # the card comes back
+        await asyncio.wait_for(cm.connected.wait(), 10)
+        assert dos.connections >= 2               # on a fresh stream
+        assert (await cm.get_screen())
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_op_timeout_keeps_a_live_link(linked):
+    # A request that times out while the agent still answers PING (e.g. a file
+    # op deferred until DOS is idle) must NOT tear the link down.
+    cm, dos = linked
+    cm.op_timeout = 0.5
+    dos.fs["C:\\X"] = bytearray(b"x" * 16)
+    dos.drop_file_reads = 1
+    with pytest.raises(TimeoutError):
+        await cm.request(protocol.Op.FILE_READ, protocol.pack_file_read("C:\\X", 0, 16))
+    await asyncio.sleep(1.5)                      # let the liveness PING finish
+    assert cm.connected.is_set()
+    assert cm.status()["silent_drops"] == 0
+    assert dos.connections == 1
 
 
 @pytest.mark.asyncio
