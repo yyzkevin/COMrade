@@ -7,6 +7,10 @@
 #
 #   DOS=msdos   ./run-bridge-test.sh    (default: real MS-DOS 6.22)
 #   DOS=freedos ./run-bridge-test.sh    (FreeDOS)
+#
+# To test a non-COM1 data port, give the agent's options and the matching QEMU
+# UART (COM1 is then left unused):
+#   COMRADE_ARGS="/com3 /irq 5" DATA_UART="iobase=0x3e8,irq=5" ./run-bridge-test.sh
 set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -20,6 +24,8 @@ export MTOOLS_SKIP_CHECK=1
 
 [ -f "$EXE" ] || { echo "Build first: (cd $ROOT && . ./env.sh && ./build.sh)"; exit 1; }
 [ -x "$PY" ] || PY="python3"
+COMRADE_ARGS="${COMRADE_ARGS:-/com1}"
+DATA_UART="${DATA_UART:-}"
 mkdir -p "$CACHE"
 
 # --- pick a bootable base floppy --------------------------------------------
@@ -42,7 +48,8 @@ fi
 # --- build the test floppy (keep the base's boot files; swap AUTOEXEC) ------
 IMG="$HERE/test.img"
 cp "$BASE" "$IMG"
-sed 's/$/\r/' "$HERE/autoexec.bat" > "$HERE/autoexec.crlf"   # DOS needs CRLF
+sed -e "s|/com1|$COMRADE_ARGS|" -e 's/$/\r/' "$HERE/autoexec.bat" \
+  > "$HERE/autoexec.crlf"                                     # DOS needs CRLF
 mcopy -o -i "$IMG" "$HERE/autoexec.crlf" ::AUTOEXEC.BAT
 mcopy -o -i "$IMG" "$EXE"                ::COMRADE.EXE
 
@@ -68,9 +75,10 @@ mcopy -o -i "$IMG" "$HERE/big40.com" ::BIG40.COM
 rm -f "$HERE/big40.com"
 
 rm -f "$HERE/serial.txt"
-echo "Running serial bridge e2e (QEMU, DOS=$DOS) on COM1<->tcp:$PORT ..."
+echo "Running serial bridge e2e (QEMU, DOS=$DOS) COMRADE $COMRADE_ARGS <-> tcp:$PORT ..."
 cd "$ROOT"
-PYTHONPATH="$ROOT" "$PY" "$HERE/e2e_qemu.py" --img "$IMG" --port "$PORT" --serial "$HERE/serial.txt"
+PYTHONPATH="$ROOT" "$PY" "$HERE/e2e_qemu.py" --img "$IMG" --port "$PORT" --serial "$HERE/serial.txt" \
+  --data-uart "$DATA_UART"
 rc=$?
 
 echo

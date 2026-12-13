@@ -24,10 +24,16 @@ async def run(args):
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" - {detail}" if detail else ""),
               file=sys.stderr, flush=True)
 
+    sock = f"tcp:127.0.0.1:{args.port},server,nowait"
+    if args.data_uart:
+        # Data port on a non-COM1 UART, e.g. "iobase=0x3e8,irq=5": COM1 unused.
+        data = ["-serial", "null", "-serial", f"file:{args.serial}",
+                "-chardev", f"socket,id=data,host=127.0.0.1,port={args.port},server=on,wait=off",
+                "-device", f"isa-serial,chardev=data,{args.data_uart}"]
+    else:
+        data = ["-serial", sock, "-serial", f"file:{args.serial}"]  # COM1 = data, COM2 = log
     qemu = await asyncio.create_subprocess_exec(
-        "qemu-system-i386", "-m", "16", "-fda", args.img, "-boot", "a",
-        "-serial", f"tcp:127.0.0.1:{args.port},server,nowait",   # COM1 = data
-        "-serial", f"file:{args.serial}",                        # COM2 = boot log
+        "qemu-system-i386", "-m", "16", "-fda", args.img, "-boot", "a", *data,
         "-display", "none", "-monitor", "none", "-no-reboot",
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
     )
@@ -235,9 +241,22 @@ async def run(args):
         rb = await cm.mem_read(0x4F0, 4)
         check("mem_write/read round-trip (scratch 0040:00F0)",
               rb == b"\xDE\xAD\xBE\xEF", rb.hex())
+        # The agent's own IRQ must be unmasked: on the master PIC (0x21) for IRQ
+        # 2-7; for IRQ 8-15 on the slave PIC (0xA1) plus the cascade (IRQ2).
+        irq = 4
+        for prop in args.data_uart.split(","):
+            if prop.startswith("irq="):
+                irq = int(prop[4:])
         imr = await cm.io_in(0x21, 1)                 # master PIC interrupt mask register
-        check("io_in PIC mask shows COM1 IRQ4 unmasked (agent's own setup)",
-              (imr & 0x10) == 0, f"IMR=0x{imr:02X}, bit4(IRQ4)={'clear' if not imr & 0x10 else 'SET'}")
+        if irq < 8:
+            ok = (imr & (1 << irq)) == 0
+            detail = f"IMR=0x{imr:02X}, bit{irq}(IRQ{irq})={'SET' if imr & (1 << irq) else 'clear'}"
+        else:
+            simr = await cm.io_in(0xA1, 1)            # slave PIC interrupt mask register
+            ok = (simr & (1 << (irq - 8))) == 0 and (imr & 0x04) == 0
+            detail = f"IMR=0x{imr:02X} (cascade bit2), slave IMR=0x{simr:02X} bit{irq - 8}"
+        check(f"io_in PIC mask shows the agent's IRQ{irq} unmasked (agent's own setup)",
+              ok, detail)
 
         # Hardware keystroke injection: raw make/break scancodes via the 8042
         # controller (cmd 0xD2 -> a real INT 9), driving COMMAND.COM.
@@ -286,6 +305,9 @@ def main():
     ap.add_argument("--port", type=int, default=7799)
     ap.add_argument("--serial", default="serial.txt")
     ap.add_argument("--boot-timeout", type=float, default=25.0)
+    ap.add_argument("--data-uart", default="",
+                    help="put the data port on an extra QEMU isa-serial with these "
+                         "properties (e.g. iobase=0x3e8,irq=5) instead of COM1")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,

@@ -7,6 +7,12 @@ serial port via pyserial on hardware) and speak the framed protocol.  Requests
 are correlated to replies by reqId.  Unsolicited frames (reqId 0: HELLO) go to
 an event cache.  A PING elicits a HELLO from the agent, which we use to probe.
 
+Dead links are noticed even when they drop silently (a Wi-Fi serial card that
+loses power never closes its socket): TCP links get keepalive, and a request
+that times out triggers a quick PING -- which the agent answers from its ISR
+whatever DOS is doing -- so if that goes unanswered too the link is torn down
+and the usual reconnect loop takes over.
+
 All logging goes to stderr -- stdout is the MCP JSON-RPC channel.
 """
 
@@ -14,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 
 from . import protocol
 from .protocol import Op, Status, DosError
@@ -21,9 +28,35 @@ from .protocol import Op, Status, DosError
 log = logging.getLogger("comrade.connection")
 
 
+# TCP keepalive: start probing after 10 s idle, every 5 s, give up after 3 misses
+# (so a silently dead peer is noticed in ~25 s instead of the OS default ~2 h).
+KEEPALIVE_IDLE, KEEPALIVE_INTVL, KEEPALIVE_CNT = 10, 5, 3
+
+
+def _tune_socket(writer: asyncio.StreamWriter):
+    """Enable keepalive + no-delay on a TCP stream (no-op for a serial port)."""
+    sock = writer.get_extra_info("socket")
+    if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        if idle is not None:                         # Linux/Windows / macOS spelling
+            sock.setsockopt(socket.IPPROTO_TCP, idle, KEEPALIVE_IDLE)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, KEEPALIVE_INTVL)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, KEEPALIVE_CNT)
+    except OSError as exc:                           # best effort: never block the link
+        log.debug("could not tune TCP socket: %s", exc)
+
+
 class ConnectionManager:
-    def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX):
+    def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX,
+                 liveness_timeout: float = 4.0):
         self.op_timeout = op_timeout
+        self.liveness_timeout = liveness_timeout   # PING deadline after a request times out
         self.chunk_max = chunk_max
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -37,6 +70,8 @@ class ConnectionManager:
         self._open_stream = None
         self._closing = False
         self._reconnect_task: asyncio.Task | None = None
+        self._liveness_task: asyncio.Task | None = None
+        self.drops = 0             # links torn down because the agent went silent
 
     # ------------------------------------------------------------- lifecycle
 
@@ -65,6 +100,7 @@ class ConnectionManager:
             except Exception as exc:  # noqa: BLE001 — unreachable box must not kill us
                 log.warning("DOS link not up yet (%s)", exc)
                 return False
+            _tune_socket(self._writer)
             self._framer = protocol.SerialFramer()   # fresh framer for the new stream
             self._tx_crc = None                      # re-detect the box's format on this link
             self._reader_task = asyncio.create_task(self._reader_loop())
@@ -93,7 +129,7 @@ class ConnectionManager:
 
     async def stop(self):
         self._closing = True
-        for task in (self._reconnect_task, self._reader_task):
+        for task in (self._liveness_task, self._reconnect_task, self._reader_task):
             if task:
                 task.cancel()
                 try:
@@ -105,6 +141,40 @@ class ConnectionManager:
                 self._writer.close()
             except Exception:
                 pass
+
+    def _check_alive(self):
+        """A request timed out: confirm the agent is still there (once at a time).
+        Only while connected -- before that, the reconnect loop is already probing."""
+        if self._closing or not self.connected.is_set():
+            return
+        if self._liveness_task is None or self._liveness_task.done():
+            self._liveness_task = asyncio.create_task(self._liveness_check())
+
+    async def _liveness_check(self):
+        """PING the agent; if it doesn't answer, the link is dead even though the
+        stream may look open (half-open TCP, unplugged card): drop it so the
+        reconnect loop opens a fresh one.  A slow op (e.g. a file op deferred
+        until DOS is idle) times out harmlessly: the ISR still answers the PING."""
+        try:
+            await self.request(Op.PING, b"", self.liveness_timeout, _liveness=True)
+            return
+        except Exception as exc:  # noqa: BLE001 — timeout or a closed stream
+            if self._closing or not self.connected.is_set():
+                return
+            log.warning("DOS agent not answering (%s); dropping the link to reconnect", exc)
+        self.drops += 1
+        self._drop_link()
+
+    def _drop_link(self):
+        """Close the stream; the reader loop's cleanup then schedules a reconnect."""
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._reader_task is not None and not self._reader_task.done():
+            self._reader_task.cancel()
 
     async def _reader_loop(self):
         try:
@@ -185,7 +255,8 @@ class ConnectionManager:
         """Warm-boot the DOS box (it will reload COMRADE.EXE from AUTOEXEC)."""
         await self.send_oneway(Op.REBOOT)
 
-    async def request(self, op: int, payload: bytes = b"", timeout: float | None = None):
+    async def request(self, op: int, payload: bytes = b"", timeout: float | None = None,
+                      *, _liveness: bool = False):
         timeout = self.op_timeout if timeout is None else timeout
         if self._writer is None:
             raise ConnectionError("serial stream not open")
@@ -198,6 +269,8 @@ class ConnectionManager:
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             self._pending.pop(rid, None)
+            if not _liveness:
+                self._check_alive()                   # silent link? find out, then reconnect
             raise TimeoutError(f"DOS request op={op:#x} timed out after {timeout}s")
         finally:
             self._pending.pop(rid, None)
@@ -505,4 +578,4 @@ class ConnectionManager:
 
     def status(self) -> dict:
         return {"connected": self.connected.is_set(), "dos": self.hello,
-                "chunk_max": self.chunk_max}
+                "chunk_max": self.chunk_max, "silent_drops": self.drops}

@@ -31,6 +31,7 @@ static volatile unsigned txHead = 0, txTail = 0;   /* head=producer, tail=ISR wr
 static unsigned uartBase = 0x3F8;
 static uint8_t  uartIrq  = 4;
 static unsigned uartVec  = 0x0C;
+static uint8_t  uartSlave = 0;                  /* IRQ 8-15: on the slave PIC (AT) */
 
 typedef void ( __interrupt __far *INTVEC )( );
 static INTVEC oldUartVec;
@@ -138,7 +139,8 @@ static void __interrupt __far uart_isr( void )
     break;
   }
   outp( R_IER, ( txTail != txHead ) ? ( IER_RX | IER_TX ) : IER_RX );
-  outp( 0x20, 0x20 );                            /* EOI to the master PIC */
+  if ( uartSlave ) outp( 0xA0, 0x20 );           /* EOI to the slave PIC first, */
+  outp( 0x20, 0x20 );                            /* then the master (cascade on IRQ2) */
   if ( !g_busy ) {                               /* guard BEFORE the stack switch */
     g_busy = 1;
     g_fn = serial_on_rx;
@@ -164,6 +166,7 @@ void serial_install( unsigned base, uint8_t irq, uint16_t divisor )
   uartBase = base;
   uartIrq  = irq;
   uartVec  = ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 );
+  uartSlave = ( irq >= 8 );
 
   outp( R_IER, 0x00 );                           /* interrupts off while we set up */
   outp( R_LCR, 0x80 );                           /* DLAB=1 */
@@ -181,8 +184,15 @@ void serial_install( unsigned base, uint8_t irq, uint16_t divisor )
   _dos_setvect( uartVec, (INTVEC)uart_isr );
 
   _disable( );
-  mask = (uint8_t)inp( 0x21 );
-  outp( 0x21, (uint8_t)( mask & ~( 1 << uartIrq ) ) );  /* unmask our IRQ */
+  if ( uartSlave ) {
+    mask = (uint8_t)inp( 0xA1 );
+    outp( 0xA1, (uint8_t)( mask & ~( 1 << ( uartIrq - 8 ) ) ) );  /* unmask our IRQ */
+    mask = (uint8_t)inp( 0x21 );
+    outp( 0x21, (uint8_t)( mask & ~( 1 << 2 ) ) );                /* + the cascade */
+  } else {
+    mask = (uint8_t)inp( 0x21 );
+    outp( 0x21, (uint8_t)( mask & ~( 1 << uartIrq ) ) );          /* unmask our IRQ */
+  }
   _enable( );
 
   outp( R_IER, IER_RX );                          /* enable RX interrupts */
@@ -193,8 +203,13 @@ void serial_uninstall( void )
   uint8_t mask;
   outp( R_IER, 0x00 );
   _disable( );
-  mask = (uint8_t)inp( 0x21 );
-  outp( 0x21, (uint8_t)( mask | ( 1 << uartIrq ) ) );
+  if ( uartSlave ) {                              /* leave the cascade alone: shared */
+    mask = (uint8_t)inp( 0xA1 );
+    outp( 0xA1, (uint8_t)( mask | ( 1 << ( uartIrq - 8 ) ) ) );
+  } else {
+    mask = (uint8_t)inp( 0x21 );
+    outp( 0x21, (uint8_t)( mask | ( 1 << uartIrq ) ) );
+  }
   _enable( );
   if ( oldUartVec ) _dos_setvect( uartVec, oldUartVec );
 }

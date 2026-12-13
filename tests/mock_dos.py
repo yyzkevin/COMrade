@@ -36,6 +36,8 @@ class MockDos:
         self.raw_injected = bytearray()   # hardware (8042) make/break scancodes
         self.reboots = 0
         self.drop_file_reads = 0          # test hook: drop the next N FILE_READ replies
+        self.silent = False               # test hook: ignore everything (dead/half-open link)
+        self.connections = 0              # streams accepted so far
         self._line = bytearray()
         self.commands: dict[str, str] = {}   # cmd (lower) -> canned output
         self.default_output = "[ran {cmd}]\r\nA.TXT\r\nB.TXT\r\n\r\nC:\\>"
@@ -104,8 +106,10 @@ class MockDos:
 
     async def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self._writer = writer
-        await self._send(Op.HELLO, 0,
-                         protocol.pack_hello(self.cols, self.rows, self.chunk_max, self.machine))
+        self.connections += 1
+        if not self.silent:
+            await self._send(Op.HELLO, 0,
+                             protocol.pack_hello(self.cols, self.rows, self.chunk_max, self.machine))
         framer = protocol.SerialFramer()
         try:
             while True:
@@ -114,7 +118,8 @@ class MockDos:
                     break
                 framer.feed(data)
                 for op, rid, payload in framer.frames():
-                    await self._dispatch(op, rid, payload)
+                    if not self.silent:
+                        await self._dispatch(op, rid, payload)
         except (ConnectionError, asyncio.CancelledError):
             pass
 
