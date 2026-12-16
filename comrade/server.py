@@ -27,28 +27,53 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 
 from . import console as console_mod
 from . import keymap, protocol, screen
 from .connection import ConnectionManager
+from .kvm.session import KVMSession
+from .kvm.ticket import TicketClient as KVMTicketClient
 
 log = logging.getLogger("comrade.server")
 
-# Set by __main__ before mcp.run().
-CONFIG = {"transport": "tcp", "host": "127.0.0.1", "port": 7777,
+# Set by __main__ before mcp.run(). Either transport may be absent; at least one
+# of (serial/tcp) and KVM must be configured.
+CONFIG = {"serial_enabled": False,
+          "transport": "tcp", "host": "127.0.0.1", "port": 7777,
           "device": "/dev/ttyUSB0", "baud": 115200,
-          "op_timeout": 8.0, "chunk_max": 1024}
+          "op_timeout": 8.0, "chunk_max": 1024,
+          # KVM (Avocent DSR) transport
+          "kvm_enabled": False,
+          "kvm_host": "", "kvm_user": "", "kvm_password": "",
+          "kvm_index": 0, "kvm_idle_timeout": 90.0, "kvm_depth": 15}
 
-# Single shared connection manager (one DOS box per bridge).
-_state: dict = {"cm": None}
+# One machine per bridge: an optional serial agent link and/or an optional KVM link
+# (plus an optional VNC mirror of the KVM screen).
+_state: dict = {"cm": None, "kvm": None, "vnc": None}
 
 
 def _cm() -> ConnectionManager:
     cm = _state["cm"]
     if cm is None:
-        raise RuntimeError("bridge not started")
+        raise RuntimeError("no serial/COMrade link configured "
+                           "(start with --serial or --tcp)")
     return cm
+
+
+def _kvm() -> KVMSession:
+    kv = _state["kvm"]
+    if kv is None:
+        raise RuntimeError("no KVM link configured (start with --kvm-host ...)")
+    return kv
+
+
+def _have_kvm() -> bool:
+    return _state["kvm"] is not None
+
+
+def _have_serial() -> bool:
+    return _state["cm"] is not None
 
 
 async def _open_stream():
@@ -71,35 +96,168 @@ async def _open_stream():
             f"`dialout` group.") from exc
 
 
-@asynccontextmanager
-async def _lifespan(_server: FastMCP):
-    cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+async def _start_serial():
+    """(Re)start the serial/COMrade link from CONFIG. Stops any existing one."""
+    await _stop_serial()
+    cm = ConnectionManager(op_timeout=CONFIG["op_timeout"],
+                           chunk_max=CONFIG["chunk_max"])
     await cm.start(_open_stream)
     _state["cm"] = cm
-    try:
-        yield {"cm": cm}
-    finally:
+    CONFIG["serial_enabled"] = True
+
+
+async def _stop_serial():
+    cm = _state["cm"]
+    if cm is not None:
         await cm.stop()
         _state["cm"] = None
+    CONFIG["serial_enabled"] = False
+
+
+def _make_kvm():
+    """(Re)create the KVM link object from CONFIG (connects lazily on first use)."""
+    old = _state["kvm"]
+    if old is not None:
+        old.close()
+    _state["kvm"] = KVMSession(
+        CONFIG["kvm_host"], CONFIG["kvm_user"], CONFIG["kvm_password"],
+        CONFIG["kvm_index"], idle_timeout=CONFIG["kvm_idle_timeout"],
+        depth=CONFIG["kvm_depth"])
+    CONFIG["kvm_enabled"] = True
+
+
+@asynccontextmanager
+async def _lifespan(_server: FastMCP):
+    # Links configured at launch start now; otherwise the agent wires them at
+    # runtime via serial_connect / kvm_connect.
+    if CONFIG["serial_enabled"]:
+        try:
+            await _start_serial()
+        except Exception as exc:  # noqa: BLE001 — don't abort the whole bridge
+            log.warning("serial link failed to start: %s", exc)
+    if CONFIG["kvm_enabled"]:
+        _make_kvm()
+    try:
+        yield {}
+    finally:
+        if _state["vnc"] is not None:
+            await asyncio.to_thread(_state["vnc"].stop)
+            _state["vnc"] = None
+        await _stop_serial()
+        if _state["kvm"] is not None:
+            await asyncio.to_thread(_state["kvm"].close)
+            _state["kvm"] = None
 
 
 mcp = FastMCP("comrade", lifespan=_lifespan)
 
 
 @mcp.tool(name="dos_status",
-          description="Connection status to the DOS box plus its HELLO info "
-                      "(screen size, protocol version, machine). Includes a "
-                      "round-trip ping when connected.")
+          description="Status of both links to the machine: the serial COMrade "
+                      "agent (screen size, protocol version, HELLO, ping) and the "
+                      "KVM (session/target/resolution). Either may be absent "
+                      "depending on how the bridge was started.")
 async def dos_status() -> dict:
-    cm = _cm()
-    st = cm.status()
-    if st["connected"]:
+    # Backward-compatible: the serial agent's status stays at the top level
+    # (connected, dos, ...); the KVM link is added under "kvm", plus a "links"
+    # summary and per-link "config".
+    if _have_serial():
+        cm = _cm()
+        out = cm.status()
+        if out.get("connected"):
+            try:
+                out["rtt_ms"] = round(await cm.ping(timeout=5), 1)
+            except Exception as exc:  # noqa: BLE001
+                out["rtt_ms"] = None
+                out["ping_error"] = str(exc)
+    else:
+        out = {"connected": False}
+    out["kvm"] = _kvm().status() if _have_kvm() else None
+    out["vnc"] = _state["vnc"].status() if _state.get("vnc") else None
+    out["links"] = {"serial": _have_serial(), "kvm": _have_kvm()}
+    out["config"] = {
+        "serial": ({"transport": CONFIG["transport"], "device": CONFIG["device"],
+                    "port": CONFIG["port"], "baud": CONFIG["baud"]}
+                   if _have_serial() else None),
+        "kvm": ({"host": CONFIG["kvm_host"], "user": CONFIG["kvm_user"],
+                 "index": CONFIG["kvm_index"]} if _have_kvm() else None),
+    }
+    return out
+
+
+# ---- runtime connection management (configure links from the agent) ----
+
+@mcp.tool(name="list_serial_ports",
+          description="List serial ports available on the bridge HOST (this "
+                      "machine running the MCP), with device path, description, "
+                      "and hardware id. Use a device path with serial_connect. "
+                      "(Lists local ports; a QEMU/remote serial stream is reached "
+                      "with serial_connect tcp=... instead.)")
+async def list_serial_ports() -> dict:
+    def _ports():
         try:
-            st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
-        except Exception as exc:  # noqa: BLE001
-            st["rtt_ms"] = None
-            st["ping_error"] = str(exc)
-    return st
+            from serial.tools import list_ports
+        except ImportError:
+            return None
+        return [{"device": p.device, "description": p.description,
+                 "hwid": p.hwid} for p in list_ports.comports()]
+    ports = await asyncio.to_thread(_ports)
+    if ports is None:
+        return {"error": "pyserial not installed (pip install pyserial-asyncio)"}
+    return {"ports": ports}
+
+
+@mcp.tool(name="serial_connect",
+          description="Connect (or reconnect) the serial COMrade agent link at "
+                      "runtime. Give device=/dev/ttyUSB0 (or COM3) for a real port, "
+                      "or tcp=HOST:PORT for a QEMU/relayed stream. Replaces any "
+                      "existing serial link. Returns dos_status afterward.")
+async def serial_connect(device: str | None = None, tcp: str | None = None,
+                         baud: int = 115200) -> dict:
+    if bool(device) == bool(tcp):
+        raise ValueError("give exactly one of device= or tcp=")
+    if tcp:
+        host, port = tcp.rsplit(":", 1)
+        CONFIG.update(transport="tcp", host=host, port=int(port))
+    else:
+        CONFIG.update(transport="serial", device=device, baud=baud)
+    await _start_serial()
+    return await dos_status()
+
+
+@mcp.tool(name="serial_disconnect",
+          description="Disconnect the serial COMrade agent link (KVM link, if any, "
+                      "stays up).")
+async def serial_disconnect() -> dict:
+    await _stop_serial()
+    return {"ok": True, "serial": "disconnected"}
+
+
+@mcp.tool(name="kvm_connect",
+          description="Connect (or reconfigure) the Avocent DSR KVM link at "
+                      "runtime: host, web user/password, and target index (see "
+                      "kvm_targets to discover indices). Verifies by opening the "
+                      "session. Replaces any existing KVM link. Returns dos_status.")
+async def kvm_connect(host: str, user: str, password: str, index: int = 0,
+                      idle_timeout: float = 90.0) -> dict:
+    CONFIG.update(kvm_host=host, kvm_user=user, kvm_password=password,
+                  kvm_index=index, kvm_idle_timeout=idle_timeout)
+    _make_kvm()
+    try:
+        await asyncio.to_thread(_kvm().ensure)     # confirm it actually connects
+    except Exception as exc:  # noqa: BLE001 — report, keep link configured
+        return {"ok": False, "error": str(exc), "status": await dos_status()}
+    return await dos_status()
+
+
+@mcp.tool(name="kvm_disconnect",
+          description="Disconnect the KVM link (serial link, if any, stays up).")
+async def kvm_disconnect() -> dict:
+    if _state["kvm"] is not None:
+        await asyncio.to_thread(_state["kvm"].close)
+        _state["kvm"] = None
+    CONFIG["kvm_enabled"] = False
+    return {"ok": True, "kvm": "disconnected"}
 
 
 @mcp.tool(name="screen_read",
@@ -137,49 +295,176 @@ _KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
 
 
 @mcp.tool(name="keys_send",
-          description="Inject keystrokes into the foreground DOS program. "
-                      "Plain text is typed literally; use brace tokens for "
-                      "special keys, e.g. {Enter} {Esc} {Tab} {Up} {F1} "
-                      "{Ctrl+C}. Newlines map to Enter. method='bios' (default) "
-                      "stuffs the BIOS type-ahead buffer (works for DOS/INT 16h "
-                      "input); method='hardware' feeds raw make/break scancodes "
-                      "to the keyboard controller (a real INT 9) so it also "
-                      "reaches games and full-screen apps that bypass the BIOS. "
-                      "Keys are paced at ~human speed in buffer-safe batches; pass "
-                      "delay_ms to change the per-key rate (0 = send all at once).")
-async def keys_send(keys: str, method: str = "bios",
+          description="Type into the target. via='auto' (default) uses the KVM "
+                      "(a real hardware keyboard: works at BIOS/boot menus, in "
+                      "games/full-screen apps, on any OS, before any agent is "
+                      "loaded) when a KVM link exists, else the serial COMrade "
+                      "agent. Force with via='kvm' or via='serial'. Plain text is "
+                      "typed literally; brace tokens for special keys: {Enter} "
+                      "{Esc} {Tab} {Up} {F1} {Ctrl+C} {Ctrl+Alt+Delete}. Newlines "
+                      "map to Enter. For the serial path, method='bios' (default) "
+                      "stuffs the BIOS type-ahead buffer; method='hardware' feeds "
+                      "raw scancodes (games). delay_ms sets the per-key rate.")
+async def keys_send(keys: str, via: str = "auto", method: str = "bios",
                     delay_ms: float | None = None) -> dict:
+    use = "kvm" if (via == "kvm" or (via == "auto" and _have_kvm())) else "serial"
+    if use == "kvm":
+        if not _have_kvm():
+            raise RuntimeError("via='kvm' but no KVM link configured")
+        await asyncio.to_thread(_kvm().send_keys, keys)
+        return {"ok": True, "via": "kvm", "sent": keys}
     cm = _cm()
     d = _KEY_DELAY_MS if delay_ms is None else float(delay_ms)
     if method == "hardware":
         key_seqs = keymap.to_scancode_keys(keys)
         sent = await cm.type_scancode_keys(key_seqs, d, _KEY_BATCH)
-        return {"ok": True, "method": "hardware", "keys": len(key_seqs),
-                "scancodes_sent": sent, "delay_ms": d}
+        return {"ok": True, "via": "serial", "method": "hardware",
+                "keys": len(key_seqs), "scancodes_sent": sent, "delay_ms": d}
     pairs = keymap.parse(keys)
     sent = await cm.type_pairs(pairs, d, _KEY_BATCH)
-    return {"ok": True, "method": "bios", "pairs_parsed": len(pairs),
-            "pairs_injected": sent, "delay_ms": d}
+    return {"ok": True, "via": "serial", "method": "bios",
+            "pairs_parsed": len(pairs), "pairs_injected": sent, "delay_ms": d}
 
 
 @mcp.tool(name="key_down",
-          description="Press and HOLD a key down (hardware injection, no release) "
-                      "-- for games / held keys. key is a name like 'Up', 'Left', "
-                      "'Space', 'Ctrl', or a single character. Release it with "
-                      "key_up. (8042 controller; needs the box to accept cmd 0xD2.)")
-async def key_down(key: str) -> dict:
+          description="Press and HOLD a key (no release) -- for games / held keys. "
+                      "via='auto' (default) uses the KVM's real hardware make/break "
+                      "when available (no 8042 0xD2 / resident-agent dependency), "
+                      "else the serial agent. key is a name like 'Up', 'Left', "
+                      "'Space', 'Ctrl', or a single character. Release with key_up.")
+async def key_down(key: str, via: str = "auto") -> dict:
+    if via == "kvm" or (via == "auto" and _have_kvm()):
+        await asyncio.to_thread(_kvm().key_event, key, True)
+        return {"ok": True, "via": "kvm", "key": key, "event": "down"}
     cm = _cm()
     n = await cm.send_keys_raw(keymap.key_make(key))
-    return {"ok": True, "key": key, "event": "down", "scancodes_sent": n}
+    return {"ok": True, "via": "serial", "key": key, "event": "down",
+            "scancodes_sent": n}
 
 
 @mcp.tool(name="key_up",
-          description="Release a key previously held with key_down (hardware "
-                      "injection). key as in key_down.")
-async def key_up(key: str) -> dict:
+          description="Release a key previously held with key_down. via as in "
+                      "key_down (defaults to the same backend preference).")
+async def key_up(key: str, via: str = "auto") -> dict:
+    if via == "kvm" or (via == "auto" and _have_kvm()):
+        await asyncio.to_thread(_kvm().key_event, key, False)
+        return {"ok": True, "via": "kvm", "key": key, "event": "up"}
     cm = _cm()
     n = await cm.send_keys_raw(keymap.key_break(key))
-    return {"ok": True, "key": key, "event": "up", "scancodes_sent": n}
+    return {"ok": True, "via": "serial", "key": key, "event": "up",
+            "scancodes_sent": n}
+
+
+# ---- KVM-only capabilities (hardware video + mouse) ----
+
+@mcp.tool(name="screenshot",
+          description="Capture the target's live VGA screen as a PNG image via the "
+                      "KVM (real pixels -- works at BIOS/boot, graphics mode, any "
+                      "OS, even with no agent). For DOS *text*, prefer screen_read / "
+                      "console_read (structured + token-cheap); use this when the "
+                      "screen isn't text (graphics/BIOS/non-DOS) or no agent is up.")
+async def screenshot() -> Image:
+    png = await asyncio.to_thread(_kvm().screenshot_png)
+    return Image(data=png, format="png")
+
+
+@mcp.tool(name="screen_ocr",
+          description="OCR the KVM's live VGA screen to text (local Tesseract, no "
+                      "cloud). Token-cheap alternative to `screenshot` for text "
+                      "screens, and works with no agent / in graphics modes. "
+                      "Approximate (bitmap fonts) — for exact DOS text prefer the "
+                      "serial `screen_read` when available. Tune with psm (Tesseract "
+                      "page-seg mode; 6=uniform block) and scale (upscale factor). "
+                      "Needs the tesseract binary installed on the bridge host.")
+async def screen_ocr(psm: int = 6, scale: int = 2) -> dict:
+    png = await asyncio.to_thread(_kvm().screenshot_png)
+    from .kvm import ocr as kvm_ocr
+    try:
+        text = await asyncio.to_thread(kvm_ocr.image_to_text, png, "eng", psm, scale)
+    except Exception as exc:  # noqa: BLE001 — return a usable message, not a crash
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "text": text, "psm": psm, "scale": scale}
+
+
+@mcp.tool(name="mouse_move",
+          description="Move the mouse to an absolute position in target video "
+                      "pixels (top-left origin) via the KVM. Screenshot first to "
+                      "see the layout/resolution.")
+async def mouse_move(x: int, y: int) -> dict:
+    await asyncio.to_thread(_kvm().mouse, x, y)
+    return {"ok": True, "x": x, "y": y}
+
+
+@mcp.tool(name="mouse_click",
+          description="Click at an absolute position in target video pixels via the "
+                      "KVM. button = left|right|middle.")
+async def mouse_click(x: int, y: int, button: str = "left") -> dict:
+    await asyncio.to_thread(_kvm().click, x, y, button)
+    return {"ok": True, "x": x, "y": y, "button": button}
+
+
+@mcp.tool(name="vnc_start",
+          description="Start a VNC (RFB) server that mirrors the live KVM screen so "
+                      "a human can WATCH and interact alongside the agent — the "
+                      "appliance is single-path, so this shares our one session "
+                      "rather than opening a second. Attach any VNC viewer to "
+                      "<bind>:<port>. Bind defaults to 127.0.0.1 (RFB 'None' auth is "
+                      "unauthenticated — use localhost or an SSH tunnel). Needs numpy.")
+async def vnc_start(port: int = 5900, bind: str = "127.0.0.1") -> dict:
+    if not _have_kvm():
+        raise RuntimeError("no KVM link configured")
+    if _state.get("vnc") and _state["vnc"].status()["running"]:
+        return {"ok": True, "already_running": True, **_state["vnc"].status()}
+    from .kvm.vncserver import VNCServer
+    try:
+        srv = VNCServer(_kvm(), bind=bind, port=port)
+        await asyncio.to_thread(srv.start)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    _state["vnc"] = srv
+    return {"ok": True, **srv.status(),
+            "hint": f"connect a VNC viewer to {bind}:{port}"}
+
+
+@mcp.tool(name="vnc_stop", description="Stop the VNC server started by vnc_start.")
+async def vnc_stop() -> dict:
+    srv = _state.get("vnc")
+    if srv:
+        await asyncio.to_thread(srv.stop)
+        _state["vnc"] = None
+    return {"ok": True, "stopped": True}
+
+
+@mcp.tool(name="kvm_targets",
+          description="List the KVM appliance's target devices (index, label, port) "
+                      "and switch which one the KVM drives. Pass index to switch; "
+                      "omit to just list. Only relevant when a KVM link is configured.")
+async def kvm_targets(index: int | None = None) -> dict:
+    if not _have_kvm():
+        raise RuntimeError("no KVM link configured")
+    def _list():
+        tc = KVMTicketClient(CONFIG["kvm_host"], CONFIG["kvm_user"],
+                             CONFIG["kvm_password"])
+        tc.login()
+        try:
+            out = []
+            for i in tc.list_targets():
+                try:
+                    t = tc.get_ticket(i)
+                    out.append({"index": i, "label": t.label, "port": t.port})
+                except Exception as exc:  # noqa: BLE001
+                    out.append({"index": i, "error": str(exc)})
+            return out
+        finally:
+            tc.logout()
+    targets = await asyncio.to_thread(_list)
+    if index is not None:
+        await asyncio.to_thread(_kvm().close)
+        CONFIG["kvm_index"] = index
+        _state["kvm"] = KVMSession(
+            CONFIG["kvm_host"], CONFIG["kvm_user"], CONFIG["kvm_password"], index,
+            idle_timeout=CONFIG["kvm_idle_timeout"], depth=CONFIG["kvm_depth"])
+    return {"current_index": CONFIG["kvm_index"], "targets": targets}
 
 
 # Direct disk<->disk transfers read/write the BRIDGE HOST's filesystem, so the
