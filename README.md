@@ -6,7 +6,7 @@ COMrade lets a modern AI coding agent drive an actual DOS PC the way a person wo
 
 It is two small pieces:
 
-- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~30 KB on disk, ~92 KB resident) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~30 KB on disk, ~76 KB resident, or ~61 KB without compression) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
 Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **19/19**, Python unit suite **50/50**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
@@ -107,6 +107,8 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
 The agent defaults to COM1. Pick another port with `/com1`–`/com4` (standard resources: COM1 3F8h IRQ 4, COM2 2F8h IRQ 3, COM3 3E8h IRQ 4, COM4 2E8h IRQ 3), and override the address or IRQ with `/base HEX` and `/irq N` for a card mapped elsewhere, e.g. a PCMCIA serial card at `COMRADE /com4 /irq 5` or `COMRADE /base 2A0 /irq 10` (IRQ 2–15; 8–15 use the AT's second PIC). The agent checks that a UART answers at the address and refuses to install if not. It uses no flow control (RTS/CTS, DSR/DTR or XON/XOFF): the CRC-checked frames are retried instead.
 
 Running `COMRADE` again doesn't load a second copy. It re-arms the resident one: the UART, the interrupt mask and the serial rings are set up again, which brings the link back after a laptop suspend. The port, IRQ and speed stay as they were unless you give new ones; a different port or IRQ replaces the resident copy instead. `COMRADE /R` always replaces it, and `COMRADE /U` unloads it.
+
+The speed has a short form: `/b 57600` or `/b57600` is the same as `/baud 57600`. `/NOLZ` turns off compression of the replies, which saves about 15 KB of memory. COMRADE also does this by itself when there isn't enough memory for the compressor, for example when loaded into a small UMB with `LH`.
 
 Common topologies:
 
