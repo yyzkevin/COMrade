@@ -17,6 +17,7 @@
 */
 
 #include <dos.h>
+#include "tsr.h"
 #include "capture.h"
 
 #define RING_SZ    8192u           /* scrollback ring; pull often (overflow is signalled) */
@@ -52,6 +53,13 @@ void capture_install( void )
 void capture_uninstall( void )
 {
   if ( oldInt29 ) _dos_setvect( 0x29, oldInt29 );
+}
+
+/* For tsr.cpp. */
+void capture_ctl_fill( tsr_ctl __far *c )
+{
+  c->isr29 = (TSRVEC)int29_stub;
+  c->old29 = oldInt29;
 }
 
 uint32_t capture_head( void )

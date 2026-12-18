@@ -8,6 +8,12 @@
 
    Usage:
      COMRADE [/com1|/com2|/com3|/com4] [/base HEX] [/irq N] [/baud N]
+                                         install + stay resident; if a copy
+                                         is already resident, re-arm it
+                                         instead (after a suspend), keeping
+                                         its port and speed unless given
+     COMRADE ... /R                      replace the resident copy
+     COMRADE /U                          unload the resident copy
      COMRADE /?                          help
    Defaults: COM1, 115200 baud, 8N1.  /comN picks the standard address + IRQ
    (COM1 3F8/4, COM2 2F8/3, COM3 3E8/4, COM4 2E8/3); /base and /irq override
@@ -23,6 +29,7 @@
 #include "serial.h"
 #include "resident.h"
 #include "dossafe.h"
+#include "tsr.h"
 
 static void usage( void )
 {
@@ -32,6 +39,9 @@ static void usage( void )
           "                          COM3 3E8 IRQ4, COM4 2E8 IRQ3\n"
           "  /base    UART I/O address in hex (overrides /comN), e.g. /base 2E8\n"
           "  /irq     UART IRQ 2-15 (overrides /comN), e.g. /irq 5\n"
+          "  already resident: re-arm it, no new copy; port and speed stay\n"
+          "           as they were unless given\n"
+          "  /R       replace the resident copy    /U  unload it\n"
           "  defaults: COM1, 115200 baud, 8N1\n" );
 }
 
@@ -54,6 +64,24 @@ static int uart_present( unsigned base )
   return ok;
 }
 
+/* 1..4 if `base` is a standard COM address, else 0. */
+static int com_number( unsigned base )
+{
+  int n;
+  for ( n = 0; n < 4; n++ ) if ( com_base[ n ] == base ) return n + 1;
+  return 0;
+}
+
+/* "COM2" or "UART 2A0h", for messages about the resident copy. */
+static const char *port_name( unsigned base )
+{
+  static char name[ 12 ];
+  int n = com_number( base );
+  if ( n ) sprintf( name, "COM%d", n );
+  else     sprintf( name, "UART %Xh", base );
+  return name;
+}
+
 int main( int argc, char **argv )
 {
   int           com  = 1;                          /* 1..4, or 0 = custom /base */
@@ -65,14 +93,21 @@ int main( int argc, char **argv )
   uint16_t      divisor;
   char         *end;
   int           i;
+  int           unload = 0, replace = 0, baudSet = 0, portSet = 0;
+  tsr_ctl __far *old;
+  uint8_t       vec;
 
   for ( i = 1; i < argc; i++ ) {
     char *a = argv[i];
     if ( ( a[0] == '/' || a[0] == '-' ) && !strnicmp( a + 1, "com", 3 )
          && a[4] >= '1' && a[4] <= '4' && a[5] == 0 ) {
       com = a[4] - '0';
+      portSet = 1;
     }
-    else if ( !stricmp( a, "/baud" ) && i + 1 < argc ) baud = strtoul( argv[++i], 0, 10 );
+    else if ( !stricmp( a, "/baud" ) && i + 1 < argc ) {
+      baud = strtoul( argv[++i], 0, 10 );
+      baudSet = 1;
+    }
     else if ( !stricmp( a, "/base" ) && i + 1 < argc ) {
       v = strtoul( argv[++i], &end, 16 );
       if ( *end || v < 0x100 || v > 0xFFF8 ) {
@@ -80,6 +115,7 @@ int main( int argc, char **argv )
         return 1;
       }
       base = (unsigned)v;
+      portSet = 1;
     }
     else if ( !stricmp( a, "/irq" ) && i + 1 < argc ) {
       v = strtoul( argv[++i], &end, 10 );
@@ -89,12 +125,33 @@ int main( int argc, char **argv )
       }
       irq = (int)v;
     }
+    else if ( !stricmp( a, "/u" ) ) unload = 1;
+    else if ( !stricmp( a, "/r" ) ) replace = 1;
     else if ( !stricmp( a, "/?" ) || !stricmp( a, "-h" ) ) { usage( ); return 0; }
     else {
       printf( "COMRADE: unknown option '%s'\n", a );
       usage( );
       return 1;
     }
+  }
+
+  old = tsr_find( );
+  if ( unload ) {
+    if ( !old ) { printf( "COMRADE is not resident.\n" ); return 1; }
+    base = old->uartBase;
+    if ( tsr_unload( old, &vec ) ) {
+      printf( "Cannot unload: INT %02Xh was hooked by another program "
+              "after COMRADE.\n", vec );
+      return 1;
+    }
+    printf( "COMRADE unloaded from %s.\n", port_name( base ) );
+    return 0;
+  }
+  if ( old && !portSet ) {                        /* keep what was not given */
+    base = old->uartBase;
+    com  = com_number( base );
+    if ( !com ) com = 1;                          /* custom: cleared again below */
+    if ( irq < 0 ) irq = old->uartIrq;
   }
   if ( base == 0 ) base = com_base[ com - 1 ];
   else if ( base != com_base[ com - 1 ] ) com = 0;   /* custom address: not a COMn */
@@ -103,10 +160,32 @@ int main( int argc, char **argv )
   if ( baud == 0 ) baud = 115200UL;
   divisor = (uint16_t)( 115200UL / baud );
   if ( divisor == 0 ) divisor = 1;
+  if ( old && !baudSet && old->divisor ) {
+    divisor = old->divisor;
+    baud    = 115200UL / divisor;
+  }
 
   if ( !uart_present( base ) ) {
     printf( "COMRADE: no UART found at %Xh -- check /com, /base (card enabled?)\n", base );
     return 1;
+  }
+
+  if ( old && !replace && old->uartBase == base && old->uartIrq == irq ) {
+    if ( tsr_rearm( old, divisor ) )
+      printf( "Warning: INT %02Xh was hooked by another program after "
+              "COMRADE.\n", old->uartVec );
+    printf( "COMRADE already resident: %s re-armed at %lu baud.\n",
+            port_name( base ), baud );
+    return 0;
+  }
+  if ( old ) {                                    /* /R, or another port or IRQ */
+    unsigned was = old->uartBase;
+    if ( tsr_unload( old, &vec ) ) {
+      printf( "Cannot replace: INT %02Xh was hooked by another program "
+              "after COMRADE.\n", vec );
+      return 1;
+    }
+    printf( "Resident COMRADE on %s unloaded.\n", port_name( was ) );
   }
 
   if ( com ) printf( "COMRADE (serial) starting on COM%d (%Xh, IRQ %d), %lu baud...\n",
@@ -117,6 +196,7 @@ int main( int argc, char **argv )
   psp = getCurrentPSP( );
   serial_install( base, (uint8_t)irq, divisor );
   resident_setup( psp );
+  tsr_publish( psp, divisor );
 
   paras = PEEKW( psp - 1, 3 );                     /* program block size (paragraphs) */
   printf( "COMRADE resident (~%u KB). Listening on %Xh IRQ %d.\n",
