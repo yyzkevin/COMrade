@@ -21,8 +21,16 @@
 #define MAXCHAIN  16              /* candidates examined per position        */
 #define MAXIN     4300u           /* largest payload we compress (one frame) */
 
-static int g_head[ HSIZE ];       /* last position with a given 3-byte hash  */
-static int g_prev[ MAXIN ];       /* chain: previous position with same hash */
+/* The tables live outside the static data (agent.cpp places them above it,
+   or leaves them out with /NOLZ); until they are set, nothing is compressed. */
+static int __far *g_head = 0;     /* [HSIZE] last position with a given hash */
+static int __far *g_prev = 0;     /* [MAXIN] chain: previous position, same hash */
+
+void lzss_set_tables( void __far *mem )
+{
+  g_head = (int __far *)mem;
+  g_prev = g_head + HSIZE;
+}
 
 static unsigned h3( const uint8_t *p )
 {
@@ -33,7 +41,7 @@ unsigned lzss_compress( const uint8_t *src, unsigned slen, uint8_t *dst, unsigne
 {
   unsigned di = 0, i = 0, k;
 
-  if ( slen > MAXIN ) return 0;                  /* tables can't index it -> raw */
+  if ( !g_head || slen > MAXIN ) return 0;       /* no tables, or too big -> raw */
   for ( k = 0; k < HSIZE; k++ ) g_head[k] = -1;
 
   while ( i < slen ) {

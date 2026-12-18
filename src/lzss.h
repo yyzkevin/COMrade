@@ -10,4 +10,9 @@
    with distance=d+1, length 3..18, window 4096. */
 unsigned lzss_compress( const uint8_t *src, unsigned slen, uint8_t *dst, unsigned dcap );
 
+/* Working tables (hash heads + chains), LZSS_TABLE_BYTES at mem.  Until this
+   is called lzss_compress returns 0 (send raw). */
+#define LZSS_TABLE_BYTES  ( ( 1024u + 4300u ) * 2u )
+void lzss_set_tables( void __far *mem );
+
 #endif

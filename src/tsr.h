@@ -38,6 +38,10 @@ tsr_ctl __far *tsr_find( void );
    anyway). */
 int tsr_rearm( tsr_ctl __far *c, uint16_t divisor );
 
+/* Free the install-time DOS blocks this copy owns (all but its program
+   block and environment).  Call last, just before _dos_keep. */
+void tsr_free_install_blocks( unsigned psp );
+
 /* Unhook and free the resident copy.  Returns 0, or 1 with *vec = the first
    vector another program has hooked since (nothing is changed then). */
 int tsr_unload( tsr_ctl __far *c, uint8_t *vec );
