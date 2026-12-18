@@ -35,7 +35,8 @@ def main() -> int:
                     help="link ownership at startup. 'on'/'auto' (default) take "
                          "the DOS link if it's free; 'off' start PARKED and take "
                          "it later with the link_toggle tool. Only one session "
-                         "owns the one cable at a time (take-if-free, no stealing).")
+                         "owns the cable at a time; link_toggle with force=True "
+                         "takes it from its owner.")
     ap.add_argument("--label", default=os.environ.get("COMRADE_SESSION", ""),
                     help="a name for THIS session, shown to other sessions as the "
                          "link holder (e.g. 'pc110-build', 'codex-repl').")
