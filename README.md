@@ -106,7 +106,7 @@ On the DOS box, load the agent (e.g. from `AUTOEXEC.BAT`): `COMRADE /com1 /baud 
 
 The agent defaults to COM1. Pick another port with `/com1`–`/com4` (standard resources: COM1 3F8h IRQ 4, COM2 2F8h IRQ 3, COM3 3E8h IRQ 4, COM4 2E8h IRQ 3), and override the address or IRQ with `/base HEX` and `/irq N` for a card mapped elsewhere, e.g. a PCMCIA serial card at `COMRADE /com4 /irq 5` or `COMRADE /base 2A0 /irq 10` (IRQ 2–15; 8–15 use the AT's second PIC). The agent checks that a UART answers at the address and refuses to install if not. It uses no flow control (RTS/CTS, DSR/DTR or XON/XOFF): the CRC-checked frames are retried instead.
 
-Running `COMRADE` again doesn't load a second copy. It re-arms the resident one: the UART, the interrupt mask and the serial rings are set up again, which brings the link back after a laptop suspend. The port and speed stay as they were unless you give new ones. `COMRADE /R` replaces the resident copy, and `COMRADE /U` unloads it.
+Running `COMRADE` again doesn't load a second copy. It re-arms the resident one: the UART, the interrupt mask and the serial rings are set up again, which brings the link back after a laptop suspend. The port, IRQ and speed stay as they were unless you give new ones; a different port or IRQ replaces the resident copy instead. `COMRADE /R` always replaces it, and `COMRADE /U` unloads it.
 
 Common topologies:
 
