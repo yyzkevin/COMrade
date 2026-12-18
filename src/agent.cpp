@@ -14,6 +14,8 @@
                                          its port and speed unless given
      COMRADE ... /R                      replace the resident copy
      COMRADE /U                          unload the resident copy
+     COMRADE ... /NOLZ                   no compression (~15 KB less memory)
+     /b N, /bN, /b:N, /baudN             same as /baud N
      COMRADE /?                          help
    Defaults: COM1, 115200 baud, 8N1.  /comN picks the standard address + IRQ
    (COM1 3F8/4, COM2 2F8/3, COM3 3E8/4, COM4 2E8/3); /base and /irq override
@@ -30,6 +32,50 @@
 #include "resident.h"
 #include "dossafe.h"
 #include "tsr.h"
+#include "lzss.h"
+
+static unsigned get_ds( void );
+#pragma aux get_ds = "mov ax,ds" value [ax];
+
+/* Lowest stack offset in DGROUP (Watcom startup): the startup stack sits
+   above all static data. */
+extern "C" unsigned _STACKLOW;
+
+/* INT 21h AH=31h: terminate and stay resident with DX paragraphs. */
+extern void dos_keep( unsigned paras );
+#pragma aux dos_keep =      \
+  "mov ax,0x3100"           \
+  "int 0x21"                \
+  parm [dx]                 \
+  aborts;
+
+/* INT 21h AH=4Ah: resize the block at ES to BX paragraphs.  Returns 1 if
+   DOS agreed. */
+extern int dos_resize( unsigned seg, unsigned paras );
+#pragma aux dos_resize =    \
+  "mov ah,0x4a"             \
+  "int 0x21"                \
+  "mov ax,0"                \
+  "jc  short fail"          \
+  "inc ax"                  \
+  "fail:"                   \
+  parm [es] [bx]            \
+  modify [ax bx]            \
+  value [ax];
+
+/* "/b57600", "/b:57600", "/b=57600" and the same with /baud.  Returns 1 and
+   sets *baud if arg is one of those. */
+static int baud_inline( const char *arg, unsigned long *baud )
+{
+  const char *p;
+  if ( arg[0] != '/' || ( arg[1] != 'b' && arg[1] != 'B' ) ) return 0;
+  p = arg + 2;
+  if ( !strnicmp( p, "aud", 3 ) ) p += 3;
+  if ( *p == ':' || *p == '=' ) p++;
+  if ( *p < '0' || *p > '9' ) return 0;
+  *baud = strtoul( p, 0, 10 );
+  return 1;
+}
 
 static void usage( void )
 {
@@ -41,6 +87,8 @@ static void usage( void )
           "  /irq     UART IRQ 2-15 (overrides /comN), e.g. /irq 5\n"
           "  already resident: re-arm it, no new copy; port and speed stay\n"
           "           as they were unless given\n"
+          "  /b N     short for /baud N; /b57600 and /b:57600 work too\n"
+          "  /NOLZ    no compression, ~15 KB less memory\n"
           "  /R       replace the resident copy    /U  unload it\n"
           "  defaults: COM1, 115200 baud, 8N1\n" );
 }
@@ -93,9 +141,15 @@ int main( int argc, char **argv )
   uint16_t      divisor;
   char         *end;
   int           i;
-  int           unload = 0, replace = 0, baudSet = 0, portSet = 0;
+  int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 0;
+  unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
   uint8_t       vec;
+
+  /* Unbuffered stdout: a buffered one makes the C library allocate a DOS
+     block above us, which stays resident and splits off the memory the
+     smaller _dos_keep below gives back. */
+  setvbuf( stdout, 0, _IONBF, 0 );
 
   for ( i = 1; i < argc; i++ ) {
     char *a = argv[i];
@@ -104,10 +158,11 @@ int main( int argc, char **argv )
       com = a[4] - '0';
       portSet = 1;
     }
-    else if ( !stricmp( a, "/baud" ) && i + 1 < argc ) {
+    else if ( ( !stricmp( a, "/baud" ) || !stricmp( a, "/b" ) ) && i + 1 < argc ) {
       baud = strtoul( argv[++i], 0, 10 );
       baudSet = 1;
     }
+    else if ( baud_inline( a, &baud ) ) baudSet = 1;   /* /b57600, /baud:57600 */
     else if ( !stricmp( a, "/base" ) && i + 1 < argc ) {
       v = strtoul( argv[++i], &end, 16 );
       if ( *end || v < 0x100 || v > 0xFFF8 ) {
@@ -127,6 +182,7 @@ int main( int argc, char **argv )
     }
     else if ( !stricmp( a, "/u" ) ) unload = 1;
     else if ( !stricmp( a, "/r" ) ) replace = 1;
+    else if ( !stricmp( a, "/nolz" ) ) nolz = 1;
     else if ( !stricmp( a, "/?" ) || !stricmp( a, "-h" ) ) { usage( ); return 0; }
     else {
       printf( "COMRADE: unknown option '%s'\n", a );
@@ -198,10 +254,36 @@ int main( int argc, char **argv )
   resident_setup( psp );
   tsr_publish( psp, divisor );
 
-  paras = PEEKW( psp - 1, 3 );                     /* program block size (paragraphs) */
-  printf( "COMRADE resident (~%u KB). Listening on %Xh IRQ %d.\n",
-          (unsigned)( ( paras + 63 ) / 64 ), base, irq );
+  /* Keep up to the start of the startup stack, not the whole block: the
+     startup code grows it towards 64K of DGROUP for a near heap that the
+     resident code never uses, and the interrupt handlers run on their own
+     stacks.  The compressor's workspace (tables + scratch) goes right above
+     that, in the same block, unless /NOLZ or the block is too small. */
+  lzseg   = get_ds( ) + ( _STACKLOW + 15u ) / 16u;
+  lzparas = ( LZSS_TABLE_BYTES + RESIDENT_CBUF_BYTES + 15u ) / 16u;
   fflush( stdout );
-  _dos_keep( 0, paras );
+  tsr_free_install_blocks( psp );     /* first: they may sit right above us */
+  if ( !nolz && lzseg + lzparas > psp + PEEKW( psp - 1, 3 ) )
+    (void)dos_resize( psp, lzseg + lzparas - psp );   /* grow into free memory */
+  if ( !nolz && lzseg + lzparas > psp + PEEKW( psp - 1, 3 ) ) {
+    printf( "Not enough memory for compression: running without it.\n" );
+    nolz = 1;
+  }
+  paras = lzseg - psp + ( nolz ? 0 : lzparas );
+  printf( "COMRADE resident (~%u KB%s). Listening on %Xh IRQ %d.\n",
+          (unsigned)( ( paras + 63 ) / 64 ), nolz ? ", no compression" : "",
+          base, irq );
+  fflush( stdout );
+  tsr_free_install_blocks( psp );     /* again, in case printing allocated */
+
+  /* The workspace overlaps the startup stack we are still running on, so
+     hand it over with interrupts off and go resident at once: INT 21h
+     switches to DOS's own stack before it enables interrupts again. */
+  _disable( );
+  if ( !nolz ) {
+    lzss_set_tables( MK_FP( lzseg, 0 ) );
+    resident_set_cbuf( (uint8_t __far *)MK_FP( lzseg, LZSS_TABLE_BYTES ) );
+  }
+  dos_keep( paras );
   return 0;   /* not reached */
 }

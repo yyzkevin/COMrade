@@ -42,7 +42,7 @@
 static uint8_t  inbuf[ INBUF_SZ ];
 static unsigned inLen = 0;
 static uint8_t  outbuf[ OUTBUF_SZ ];
-static uint8_t  cbuf[ OUTBUF_SZ ];               /* scratch for LZSS-compressed payloads */
+static uint8_t *cbuf = 0;                        /* LZSS output scratch, OUTBUF_SZ; 0 = off */
 static uint8_t far *inDosPtr = (uint8_t far *)0;
 
 #define COMPRESS_MIN  48u          /* don't bother compressing tiny payloads */
@@ -96,7 +96,7 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   unsigned i;
   uint16_t crc;
 
-  if ( plen >= COMPRESS_MIN ) {
+  if ( plen >= COMPRESS_MIN && cbuf ) {
     unsigned clen = lzss_compress( outbuf + 6, plen, cbuf, plen );  /* cap=plen: bail if no win */
     if ( clen && clen + 2 < plen ) {
       wr16( outbuf + 6, plen );                  /* original length */
@@ -456,6 +456,12 @@ void serial_on_rx( void )
        idle hook instead (DOS idle = the foreground is not mid-read). */
     if ( serial_rx_count( ) == 0 ) break;         /* nothing new arrived meanwhile */
   }
+}
+
+/* Compression scratch (RESIDENT_CBUF_BYTES), placed by agent.cpp. */
+void resident_set_cbuf( uint8_t __far *p )
+{
+  cbuf = p;
 }
 
 void resident_setup( unsigned psp )
