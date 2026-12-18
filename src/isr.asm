@@ -32,6 +32,14 @@ idle_ss_priv    dw      0
 idle_sp_priv    dw      0
 
 ;-----------------------------------------------------------------------
+; Signature + far pointer to the control block (tsr.cpp), 12 bytes before
+; each stub, so a later COMRADE can find this copy from the INT 29h / 28h
+; vector.  Layout is fixed: 8 signature bytes, then offset, then segment.
+                db      'COMRADE1'
+ctl29_off       dw      0
+ctl29_seg       dw      0
+
+;-----------------------------------------------------------------------
 ; INT 29h: AL = character.  Capture it, then jump to the original handler.
         public  int29_stub_
 int29_stub_     proc    far
@@ -58,6 +66,10 @@ int29_stub_     proc    far
 int29_stub_     endp
 
 ;-----------------------------------------------------------------------
+                db      'COMRADE1'
+ctl28_off       dw      0
+ctl28_seg       dw      0
+
 ; INT 28h: drain a deferred file op on a private stack.
         public  int28_stub_
 int28_stub_     proc    far
@@ -103,6 +115,15 @@ cap_set_old29_  proc    far
         mov     cs:cap_old29_seg, ax
         ret
 cap_set_old29_  endp
+
+        public  tsr_set_ctl_           ; (uint16 seg, uint16 off)
+tsr_set_ctl_    proc    far
+        mov     cs:ctl29_off, dx
+        mov     cs:ctl29_seg, ax
+        mov     cs:ctl28_off, dx
+        mov     cs:ctl28_seg, ax
+        ret
+tsr_set_ctl_    endp
 
         public  idle_set_stack_        ; (uint16 ss, uint16 sp)
 idle_set_stack_ proc    far

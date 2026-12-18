@@ -17,6 +17,7 @@
 #include <dos.h>
 #include <conio.h>
 #include "serial.h"
+#include "tsr.h"
 
 #define RX_SZ  2048u
 #define RX_MASK (RX_SZ - 1u)
@@ -239,4 +240,21 @@ unsigned serial_tx( const uint8_t *buf, unsigned len )
   }
   outp( R_IER, IER_RX | IER_TX );                 /* (re)enable transmit interrupt */
   return i;
+}
+
+/* For tsr.cpp: describe this copy so a later COMRADE can find, re-arm or
+   unload it. */
+void serial_ctl_fill( tsr_ctl __far *c )
+{
+  c->uartBase = uartBase;
+  c->uartIrq  = uartIrq;
+  c->uartVec  = (uint8_t)uartVec;
+  c->isrUart  = (TSRVEC)uart_isr;
+  c->oldUart  = oldUartVec;
+  c->isr28    = (TSRVEC)int28_stub;
+  c->old28    = oldInt28;
+  c->rxHead   = &rxHead;
+  c->rxTail   = &rxTail;
+  c->txHead   = &txHead;
+  c->txTail   = &txTail;
 }

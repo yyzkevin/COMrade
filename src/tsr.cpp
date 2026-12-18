@@ -1,0 +1,193 @@
+/*
+   tsr.cpp - find, re-arm and unload a resident COMRADE.
+
+   A second COMRADE used to go resident beside the first.  After a laptop
+   suspend the first copy's UART settings are gone, so the link dies, and
+   loading again cost another ~100 KB.  Now a new COMRADE looks for a resident
+   copy first (through the signature before its INT 29h / INT 28h stubs) and
+   either re-arms it in place, replaces it, or unloads it (/U).
+*/
+
+#include <dos.h>
+#include <conio.h>
+#include <string.h>
+#include "tsr.h"
+#include "dossafe.h"
+
+extern "C" void tsr_set_ctl( unsigned seg, unsigned off );   /* isr.asm */
+extern void serial_ctl_fill( tsr_ctl __far *c );            /* serial.cpp */
+extern void capture_ctl_fill( tsr_ctl __far *c );           /* capture.cpp */
+
+static tsr_ctl g_ctl;
+
+/* INT 21h AH=52h: segment of the first memory control block (ES:[BX-2]). */
+extern unsigned first_mcb( void );
+#pragma aux first_mcb =     \
+  "mov ah,0x52"             \
+  "int 0x21"                \
+  "mov ax,es:[bx-2]"        \
+  modify [ax bx es]         \
+  value [ax];
+
+/* INT 21h AX=5802h: UMB link state (AL). */
+extern unsigned char umb_link_get( void );
+#pragma aux umb_link_get =  \
+  "mov ax,0x5802"           \
+  "int 0x21"                \
+  modify [ax]               \
+  value [al];
+
+/* INT 21h AX=5803h: set UMB link state (BX). */
+extern void umb_link_set( unsigned on );
+#pragma aux umb_link_set =  \
+  "mov ax,0x5803"           \
+  "int 0x21"                \
+  parm [bx]                 \
+  modify [ax];
+
+/* INT 21h AH=49h: free the memory block at ES. */
+extern void dos_free( unsigned seg );
+#pragma aux dos_free =      \
+  "mov ah,0x49"             \
+  "int 0x21"                \
+  parm [es]                 \
+  modify [ax];
+
+/* INT 21h AH=3Eh: close handle BX (of the current PSP). */
+extern void dos_close( unsigned h );
+#pragma aux dos_close =     \
+  "mov ah,0x3e"             \
+  "int 0x21"                \
+  parm [bx]                 \
+  modify [ax];
+
+void tsr_publish( unsigned psp, uint16_t divisor )
+{
+  tsr_ctl __far *c = &g_ctl;
+  _fmemcpy( c->sig, TSR_SIG, 8 );
+  c->ver     = TSR_CTL_VER;
+  c->psp     = psp;
+  c->divisor = divisor;
+  serial_ctl_fill( c );
+  capture_ctl_fill( c );
+  tsr_set_ctl( FP_SEG( c ), FP_OFF( c ) );
+}
+
+static tsr_ctl __far *probe( TSRVEC v )
+{
+  unsigned seg = FP_SEG( (void __far *)v ), off = FP_OFF( (void __far *)v );
+  tsr_ctl __far *c;
+  if ( off < 12 ) return 0;
+  if ( _fmemcmp( MK_FP( seg, off - 12 ), TSR_SIG, 8 ) ) return 0;
+  c = *(tsr_ctl __far * __far *)MK_FP( seg, off - 4 );
+  if ( !c ) return 0;
+  if ( _fmemcmp( c->sig, TSR_SIG, 8 ) || c->ver != TSR_CTL_VER ) return 0;
+  return c;
+}
+
+tsr_ctl __far *tsr_find( void )
+{
+  tsr_ctl __far *c = probe( _dos_getvect( 0x29 ) );
+  if ( !c ) c = probe( _dos_getvect( 0x28 ) );
+  return c;
+}
+
+static int vec_is( uint8_t n, TSRVEC v )
+{
+  TSRVEC cur = _dos_getvect( n );
+  return FP_SEG( (void __far *)cur ) == FP_SEG( (void __far *)v ) &&
+         FP_OFF( (void __far *)cur ) == FP_OFF( (void __far *)v );
+}
+
+/* Mask or unmask an IRQ.  IRQ 8-15 sit on the slave PIC, which also needs the
+   cascade (IRQ 2) open on the master; the cascade is shared, so it is never
+   masked here. */
+static void pic_mask( uint8_t irq, int on )
+{
+  unsigned port = ( irq < 8 ) ? 0x21 : 0xA1;
+  uint8_t  bit  = (uint8_t)( 1 << ( irq & 7 ) );
+  uint8_t  m    = (uint8_t)inp( port );
+  outp( port, (uint8_t)( on ? ( m | bit ) : ( m & ~bit ) ) );
+  if ( irq >= 8 && !on ) outp( 0x21, (uint8_t)( inp( 0x21 ) & ~( 1 << 2 ) ) );
+}
+
+int tsr_rearm( tsr_ctl __far *c, uint16_t divisor )
+{
+  unsigned b = c->uartBase;
+  _disable( );
+  outp( b + 1, 0x00 );                           /* IER off while we set up */
+  outp( b + 3, 0x80 );                           /* DLAB=1 */
+  outp( b + 0, (uint8_t)( divisor & 0xFF ) );
+  outp( b + 1, (uint8_t)( divisor >> 8 ) );
+  outp( b + 3, 0x03 );                           /* 8N1, DLAB=0 */
+  outp( b + 2, 0x07 );                           /* enable + clear FIFOs */
+  outp( b + 4, 0x0B );                           /* DTR+RTS+OUT2 */
+  (void)inp( b + 5 ); (void)inp( b + 0 );
+  (void)inp( b + 2 ); (void)inp( b + 6 );
+  *c->rxHead = 0; *c->rxTail = 0;                /* drop half-received frames */
+  *c->txHead = 0; *c->txTail = 0;                /* and stale replies */
+  c->divisor = divisor;
+  pic_mask( c->uartIrq, 0 );
+  outp( b + 1, 0x01 );                           /* RX interrupts on */
+  _enable( );
+  return vec_is( c->uartVec, c->isrUart ) ? 0 : 1;
+}
+
+/* Close the handles the resident copy left open (file transfers aborted by a
+   link drop leak them: "DOS error 4").  0-4 are the standard handles. */
+static void close_handles( unsigned psp )
+{
+  uint8_t __far *jft = *(uint8_t __far * __far *)MK_FP( psp, 0x34 );
+  unsigned n  = PEEKW( psp, 0x32 );
+  unsigned me = getCurrentPSP( );
+  unsigned h;
+  setCurrentPSP( psp );
+  for ( h = 5; h < n; h++ )
+    if ( jft[ h ] != 0xFF ) dos_close( h );
+  setCurrentPSP( me );
+}
+
+/* Free every memory block the resident copy owns (program, environment, any
+   allocations), low memory and UMBs. */
+static void free_blocks( unsigned psp )
+{
+  unsigned list[ 16 ];
+  unsigned n = 0, i, seg;
+  unsigned char link = umb_link_get( );
+  umb_link_set( 1 );
+  seg = first_mcb( );
+  for ( ;; ) {
+    uint8_t sig = PEEKB( seg, 0 );
+    if ( sig != 'M' && sig != 'Z' ) break;
+    if ( PEEKW( seg, 1 ) == psp && n < 16 ) list[ n++ ] = seg + 1;
+    if ( sig == 'Z' ) break;
+    seg += PEEKW( seg, 3 ) + 1;
+  }
+  for ( i = 0; i < n; i++ ) dos_free( list[ i ] );
+  umb_link_set( link );
+}
+
+int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
+{
+  unsigned b   = c->uartBase;
+  unsigned psp = c->psp;
+  uint8_t  irq = c->uartIrq, uv = c->uartVec;
+  TSRVEC   oU = c->oldUart, o28 = c->old28, o29 = c->old29;
+
+  if ( !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
+  if ( !vec_is( 0x28, c->isr28 ) ) { *vec = 0x28; return 1; }
+  if ( !vec_is( 0x29, c->isr29 ) ) { *vec = 0x29; return 1; }
+
+  _disable( );
+  outp( b + 1, 0x00 );                           /* UART interrupts off */
+  outp( b + 4, 0x00 );                           /* OUT2 off: IRQ line released */
+  pic_mask( irq, 1 );                            /* mask its IRQ */
+  _enable( );
+  if ( oU )  _dos_setvect( uv, oU );
+  if ( o28 ) _dos_setvect( 0x28, o28 );
+  if ( o29 ) _dos_setvect( 0x29, o29 );
+
+  close_handles( psp );
+  free_blocks( psp );
+  return 0;
+}

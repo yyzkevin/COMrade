@@ -35,7 +35,7 @@ echo "  version: $VER"
 OPTS="-0 -ml -bt=dos -oh -ok -ot -s -zp2 -zpw -we -ob -ol+ -oi+ ${CEXTRA:-}"
 INC="-i=$SRC"
 
-APP="screen keys capture fileops dirlist hwaccess lzss serial resident agent"
+APP="screen keys capture fileops dirlist hwaccess lzss serial resident tsr agent"
 for f in $APP; do
   echo "  wpp  src/$f.cpp"
   wpp "$SRC/$f.cpp" $OPTS $INC -fo="$BUILD/$f.obj"
