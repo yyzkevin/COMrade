@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 
 from . import server
@@ -29,6 +30,15 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=115200, help="serial baud (default 115200)")
     ap.add_argument("--op-timeout", type=float, default=8.0)
     ap.add_argument("--chunk-max", type=int, default=1024)
+    ap.add_argument("--link", choices=["on", "off", "auto"],
+                    default=os.environ.get("COMRADE_LINK", "auto"),
+                    help="link ownership at startup. 'on'/'auto' (default) take "
+                         "the DOS link if it's free; 'off' start PARKED and take "
+                         "it later with the link_toggle tool. Only one session "
+                         "owns the one cable at a time (take-if-free, no stealing).")
+    ap.add_argument("--label", default=os.environ.get("COMRADE_SESSION", ""),
+                    help="a name for THIS session, shown to other sessions as the "
+                         "link holder (e.g. 'pc110-build', 'codex-repl').")
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args()
 
@@ -43,6 +53,7 @@ def main() -> int:
         server.CONFIG.update(transport="serial",
                              device=args.serial or "/dev/ttyUSB0", baud=args.baud)
     server.CONFIG.update(op_timeout=args.op_timeout, chunk_max=args.chunk_max)
+    server.CONFIG.update(link=args.link, label=args.label)
 
     server.mcp.run(transport="stdio")
     return 0
