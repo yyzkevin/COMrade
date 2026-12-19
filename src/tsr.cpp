@@ -167,6 +167,30 @@ static void free_blocks( unsigned psp )
   umb_link_set( link );
 }
 
+/* Before going resident: free the DOS blocks the C library allocated during
+   install (its far heap grows in 8K blocks above the program).  Nothing
+   resident uses them, and left in place they split off the memory the
+   smaller _dos_keep gives back.  Keeps the program block and environment. */
+void tsr_free_install_blocks( unsigned psp )
+{
+  unsigned list[ 16 ];
+  unsigned n = 0, i, seg;
+  unsigned env = PEEKW( psp, 0x2C );
+  unsigned char link = umb_link_get( );
+  umb_link_set( 1 );
+  seg = first_mcb( );
+  for ( ;; ) {
+    uint8_t sig = PEEKB( seg, 0 );
+    if ( sig != 'M' && sig != 'Z' ) break;
+    if ( PEEKW( seg, 1 ) == psp && seg + 1 != psp && seg + 1 != env && n < 16 )
+      list[ n++ ] = seg + 1;
+    if ( sig == 'Z' ) break;
+    seg += PEEKW( seg, 3 ) + 1;
+  }
+  for ( i = 0; i < n; i++ ) dos_free( list[ i ] );
+  umb_link_set( link );
+}
+
 int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
 {
   unsigned b   = c->uartBase;
