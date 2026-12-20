@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from comrade import bootstrap, server
+from comrade import bootstrap, printable, server
 from comrade.connection import ConnectionManager
 from mock_console import MockConsoleDos
 
@@ -59,17 +59,18 @@ async def test_console_mode_detected_and_probing_stops():
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_installs_and_starts_comrade():
-    cm, dos = await _console_link()
+async def test_bootstrap_with_the_printable_loader():
+    cm, dos = await _console_link(has_debug=False)
     try:
         steps = []
         res = await bootstrap.bootstrap(cm, EXE, com=2, window=8, progress=steps.append)
+        assert res["method"] == "loader"
+        assert dos.programs_run == ["CLOAD"]
         assert cm.connected.is_set() and cm.hello["machine"].startswith("MOCK DOS")
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
-        assert "COMRADE.BIN" not in dos.fs
+        assert "CLOAD.COM" not in dos.fs                    # cleaned up
         assert dos.loaded_with == "COMRADE /COM2"
-        assert res["lines_retyped"] == 0
-        h = await cm.file_hash("COMRADE.EXE")             # the agent now answers normally
+        h = await cm.file_hash("COMRADE.EXE")
         assert h["crc32"] == zlib.crc32(EXE) & 0xFFFFFFFF
     finally:
         await cm.stop()
@@ -77,10 +78,39 @@ async def test_bootstrap_installs_and_starts_comrade():
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_retypes_lines_when_bytes_are_lost():
+async def test_loader_resends_after_a_lost_character():
+    # Lose one byte in the middle of the payload stream (after the loader has been typed in).
+    loader_chars = sum(map(len, printable.build())) + 200
+    cm, dos = await _console_link(has_debug=False, drop_at={loader_chars + 900})
+    try:
+        res = await bootstrap.bootstrap(cm, EXE[:3000], window=8, ack_timeout=1.0)
+        assert res["method"] == "loader"
+        assert dos.programs_run == ["CLOAD", "CLOAD"]       # first run lost a byte, second went through
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE[:3000]
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_with_debug():
+    cm, dos = await _console_link()
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, com=2, window=8, method="debug")
+        assert res["method"] == "debug" and res["lines_retyped"] == 0
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert "COMRADE.BIN" not in dos.fs
+        assert dos.loaded_with == "COMRADE /COM2"
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_debug_method_retypes_lines_when_bytes_are_lost():
     cm, dos = await _console_link(drop_every=997)
     try:
-        res = await bootstrap.bootstrap(cm, EXE[:2000], window=4, char_timeout=0.5)
+        res = await bootstrap.bootstrap(cm, EXE[:2000], window=4, char_timeout=0.5, method="debug")
         assert res["lines_retyped"] > 0
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE[:2000]
     finally:
@@ -89,11 +119,11 @@ async def test_bootstrap_retypes_lines_when_bytes_are_lost():
 
 
 @pytest.mark.asyncio
-async def test_bootstrap_without_debug_says_so():
+async def test_debug_method_without_debug_says_so():
     cm, dos = await _console_link(has_debug=False)
     try:
         with pytest.raises(bootstrap.BootstrapError, match="no DEBUG"):
-            await bootstrap.bootstrap(cm, EXE)
+            await bootstrap.bootstrap(cm, EXE, method="debug")
     finally:
         await cm.stop()
         await dos.close()
@@ -123,3 +153,23 @@ async def test_bootstrap_tool_on_a_named_machine(tmp_path, monkeypatch):
         finally:
             server.MACHINES.clear()
             await dos.close()
+
+
+def test_printable_loader_runs_on_an_8086():
+    """The loader alone, on the test CPU: only printable bytes, and it rebuilds the file exactly."""
+    import os
+    from x86mini import Cpu
+    lines = printable.build()
+    assert all(0x20 <= ord(c) <= 0x7E for l in lines for c in l)
+    assert all(len(l) <= 126 for l in lines)
+    image = ("\r\n".join(lines) + "\r\n").encode()
+    payload = os.urandom(4099) + bytes(200)
+    stream = list(printable.encode(payload) + ".")
+    out, fs = [], {}
+
+    async def getc():
+        return ord(stream.pop(0))
+    rc = asyncio.run(Cpu(image, fs).run(getc, lambda c: out.append(c)))
+    assert rc == 0 and out[0] == printable.READY and out[-1] == ord("!")
+    assert out.count(ord("+")) == len(payload) // 8
+    assert bytes(fs["COMRADE.EXE"]) == payload

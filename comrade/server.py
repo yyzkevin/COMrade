@@ -548,16 +548,17 @@ async def link_release(machine: MachineArg = None) -> dict:
                       "prompt on its serial port -- no disk or network access needed. First, on "
                       "the DOS machine: MODE COM1:9600,N,8,1 then CTTY COM1 (your port and speed; "
                       "the bridge's link must use the same speed). machines_list then shows the "
-                      "machine in 'console' mode. This types the EXE in with DEBUG (checking every "
-                      "echoed character), renames it to COMRADE.EXE, and runs a batch file that "
-                      "gives the console back to the keyboard (CTTY CON) and loads COMRADE on the "
-                      "same port. A 32 KB EXE is about 100,000 typed characters of hex, so it takes "
-                      "a few minutes at 9600 baud. Needs DEBUG on the DOS machine (MS-DOS, PC DOS, "
-                      "FreeDOS, Windows 9x all have it).")
+                      "machine in 'console' mode. By default (method='auto') it types a ~500-character "
+                      "printable loader in with COPY CON (works on any DOS), runs it, and sends the EXE "
+                      "to it as text with an acknowledgement every 8 bytes (about a minute at 9600 "
+                      "baud for 32 KB); if that fails it falls back to typing the EXE in with DEBUG "
+                      "(method='debug', slower). Then a batch file gives the console back to the "
+                      "keyboard (CTTY CON) and loads COMRADE on the same port. Writes COMRADE.EXE and "
+                      "CGO.BAT in `directory` (default: the current one), which must be writable.")
 @_box_op(critical=True)
 async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: str = "",
                           agent_args: str = "", host_path: str | None = None,
-                          window: int = 4) -> dict:
+                          window: int = 4, method: str = "auto") -> dict:
     cm = _cm(machine)
     m = _machine(machine)
     path = host_path or bundled_exe()
@@ -567,12 +568,14 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
         exe = f.read()
     if not 1 <= com <= 4:
         raise ValueError("com is 1-4")
+    if method not in ("auto", "loader", "debug"):
+        raise ValueError("method is auto, loader or debug")
     args = agent_args
     if m.spec["transport"] == "serial" and "/b" not in args.lower():
         args = f"{args} /B {m.spec['baud']}".strip()    # keep the speed the bridge is using
     steps: list[str] = []
     result = await bootstrap_mod.bootstrap(cm, exe, com=com, agent_args=args, directory=directory,
-                                           window=window, progress=steps.append)
+                                           window=window, progress=steps.append, method=method)
     result["steps"] = steps
     try:
         h = await cm.file_hash(result["installed"])

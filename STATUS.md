@@ -11,7 +11,7 @@ bridge (`comrade`) over a **serial line**.
 ## Working end to end ✅
 
 QEMU e2e (`tests/qemu/run-bridge-test.sh`): **19/19** on **real MS-DOS 6.22**
-*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **78/78**.
+*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **99/99**.
 
 Run against MS-DOS 6.22 (default) or FreeDOS:
 ```
@@ -138,11 +138,14 @@ including mid-command. That dissolved the whole problem.
 
 - One bridge holds several named links (`--machine NAME=ENDPOINT`, `machine_add`); every tool takes `machine`.
 - Console mode: a bare DOS prompt on the line (after `CTTY COMx`) is recognised from the raw bytes, PING probes
-  stop (they'd be typed at the prompt), and `bootstrap_agent` types COMRADE.EXE in through DEBUG with
-  echo-checked, retried lines, then loads it via a `CTTY CON` + `COMRADE /COMn` batch file.
-- Tested against `tests/mock_console.py` (an emulated COMMAND.COM + DEBUG, including lost bytes). **Not yet run
-  against real MS-DOS / FreeDOS DEBUG** under QEMU or on hardware: echo and prompt details there are the thing to
-  watch (`bootstrap.py` expects DEBUG's `-` prompt at line start and `Writing NNNN bytes`).
+  stop (they'd be typed at the prompt), and `bootstrap_agent` types a printable-ASCII loader in with COPY CON
+  (`comrade/printable.py`: self-patching 8086 code, then COMRADE.EXE streamed as letters with an ack every 8
+  bytes), falling back to a DEBUG script, then loads it via a `CTTY CON` + `COMRADE /COMn` batch file.
+- The loader is executed in the tests on a small 8086 interpreter (`tests/x86mini.py`), byte for byte as COPY
+  CON would save it (CR LF line breaks included).
+- Tested against `tests/mock_console.py` (an emulated COMMAND.COM + DEBUG + the loader on the test 8086,
+  including lost bytes). **Not yet run on a real DOS** (MS-DOS, FreeDOS, DOSBox-X's shell) or hardware: how each
+  DOS echoes under CTTY and reads with INT 21h AH=07h is the thing to watch.
 
 ## Deferred
 - INT 28h does not chain to the previous handler (29h tail-chains the original;
@@ -209,7 +212,7 @@ See [README.md](README.md) for prerequisites and the one-time Python venv setup
 
 ```
 . ./env.sh && ./build.sh                 # -> dist/COMRADE.EXE
-.venv/bin/pytest tests/                  # 78/78
+.venv/bin/pytest tests/                  # 99/99
 DOS=msdos ./tests/qemu/run-bridge-test.sh   # QEMU e2e, 19/19
 
 # MCP server (real hardware): DOS box COM1 <-> null-modem/USB-serial
