@@ -230,6 +230,10 @@ async def test_auto_sends_the_loader_with_copy_com_first():
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
         assert bytes(dos.fs["CGO.BAT"]) == b"CTTY CON\r\nCOMRADE /COM1 /B 9600\r\n"   # written with ECHO
         assert dos.loaded_with == "COMRADE /COM1 /B 9600"
+        # The loader drew a progress bar on the PC's own screen: one bright block per 512 bytes, bottom row.
+        row = dos.cpu.video[24 * 160:25 * 160]
+        blocks = sum(1 for i in range(0, 160, 2) if row[i] == 0xDB and row[i + 1] == 0x0F)
+        assert blocks == (len(EXE) - 1) // 512 + 1
     finally:
         await cm.stop()
         await dos.close()

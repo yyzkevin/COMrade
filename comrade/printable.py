@@ -33,6 +33,8 @@ READY = 0x06          # stage 2 says it's ready with an ASCII ACK (never part of
 BUF = 0x0400          # where stage 2 collects the payload (the .COM's own segment, past the code)
 LINE = 100            # characters per COPY CON line (DOS takes up to 127)
 FILLER = ord("A")     # `inc cx`: harmless where it runs, and the imm byte after a line break
+VIDEO_ROW = 24        # the bottom row of an 80x25 colour text screen (segment B800h): stage 2's progress bar
+S2_LINE = 125         # stage 2 bytes on its first line (after the filler); the rest go on a second line
 
 
 class LoaderError(RuntimeError):
@@ -72,6 +74,15 @@ def stage2(base: int, name: str) -> bytes:
     b(0xAA)                                    # stosb
     b(0xF7, 0xC7, 0x07, 0x00)                  # test di, 7
     rel8(0x75, "loop")                         # jnz loop
+    # A progress bar on the PC's own screen (CTTY sends DOS's output down the serial line, so the screen is quiet):
+    # one block on the bottom row of the colour text screen per 512 bytes received.
+    b(0x89, 0xFB)                              # mov bx, di
+    b(0xB1, 0x09, 0xD3, 0xEB)                  # mov cl, 9 / shr bx, cl
+    b(0xD1, 0xE3)                              # shl bx, 1  (two bytes a character cell)
+    b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax, 0B800h / mov ds, ax
+    bar = (VIDEO_ROW * 160 - (BUF >> 9) * 2) & 0xFFFF
+    b(0xC7, 0x87, bar & 0xFF, bar >> 8, 0xDB, 0x0F)    # mov word [bx+bar], 0FDBh  (bright white block)
+    b(0x1F)                                    # pop ds
     b(0xB2, ord("+"))                          # mov dl, '+'  (ack every 8 bytes)
     b(0xB4, 0x06, 0xCD, 0x21)                  # mov ah,6 / int 21h (direct output, no ^C check)
     rel8(0xEB, "loop")                         # jmp loop
@@ -204,10 +215,14 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
     # then stage 2's bytes, stored in printable form.
     a2 = 0x100 + s1_lines * (line + 2) + 1
     want = stage2(a2, name)
-    if len(want) + 1 > 126:
-        raise LoaderError("stage 2 doesn't fit on one COPY CON line")
-    stored = {o: v for o, v in enumerate(want) if 0x20 <= v <= 0x7E}
-    todo = [(o, v) for o, v in enumerate(want) if not 0x20 <= v <= 0x7E]
+    # Stage 2 longer than one line goes on two: the line break between them puts CR LF into stage 2's bytes, so those
+    # two bytes are fixed (0Dh 0Ah) and get patched like any other.
+    if len(want) > S2_LINE + 2 + 126:
+        raise LoaderError("stage 2 doesn't fit on two COPY CON lines")
+    forced = {S2_LINE: 0x0D, S2_LINE + 1: 0x0A} if len(want) > S2_LINE else {}
+    stored = {o: v for o, v in enumerate(want) if 0x20 <= v <= 0x7E and o not in forced}
+    stored.update({o: v for o, v in forced.items() if want[o] == v})
+    todo = [(o, v) for o, v in enumerate(want) if (o in forced and want[o] != forced[o]) or (o not in forced and not 0x20 <= v <= 0x7E)]
 
     lines: list[bytearray] = [bytearray()]
     al = None            # AL's value, once known
@@ -254,7 +269,7 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
         best = None
         for _attempt in range(2):
             best = None
-            for s_ in PRINTABLE:
+            for s_ in ([forced[o]] if o in forced else PRINTABLE):
                 for op, need in ((0x30, s_ ^ v), (0x28, (s_ - v) & 0xFF)):
                     path = _path(al, need)
                     cost = 2 * len(path)
@@ -279,8 +294,9 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
         raise _TooBig()
     lines[-1].extend(bytes([FILLER]) * (line - len(lines[-1])))
 
-    s2 = bytearray([FILLER]) + bytes(stored[i] for i in range(len(want)))
-    out = [bytes(l) for l in lines] + [bytes(s2)]
+    s2 = bytes(stored[i] for i in range(len(want)))
+    s2_lines = [bytes([FILLER]) + s2[:S2_LINE]] + ([s2[S2_LINE + 2:]] if forced else [])
+    out = [bytes(l) for l in lines] + s2_lines
     for l in out:
         if any(not 0x20 <= c <= 0x7E for c in l):
             raise LoaderError("non-printable byte in the loader")

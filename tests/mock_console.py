@@ -226,7 +226,8 @@ class MockConsoleDos(MockDos):
         def putc(c):
             self._writer.write(bytes([c]))
         try:
-            await Cpu(image, self.fs).run(getc, putc)
+            self.cpu = Cpu(image, self.fs)
+            await self.cpu.run(getc, putc)
         except Exception as exc:  # noqa: BLE001 — a crash in the loader shows as DOS output, like a hang would
             self._out(f"\r\n[program crashed: {exc}]\r\n")
         self.mode = "command"

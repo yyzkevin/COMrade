@@ -19,6 +19,8 @@ class Cpu:
 
     def __init__(self, image: bytes, fs: dict):
         self.mem = bytearray(0x10000)
+        self.ds = 0                    # 0 = the .COM's own segment; 0xB800 = the colour text screen
+        self.video = bytearray(4000)   # what the program wrote to the screen (80x25 cells)
         self.mem[0x100:0x100 + len(image)] = image
         self.r = {n: 0 for n in self.REGS16}
         self.r["ax"] = 0xBEEF          # junk: the loader must not assume anything
@@ -153,6 +155,34 @@ class Cpu:
                 if (modrm >> 3) & 7 != 5 or modrm >> 6 != 3:
                     raise Unsupported("81")
                 n = self.REGS16[modrm & 7]; b = self.fetch16(); self.cf = r[n] < b; r[n] = (r[n] - b) & 0xFFFF
+            elif op == 0xB1:                     # mov cl, imm8
+                self.w8(1, self.fetch())
+            elif op == 0xD3:                     # shr r16, cl (register form, /5)
+                modrm = self.fetch()
+                if modrm & 0xF8 != 0xE8:
+                    raise Unsupported("D3")
+                n = self.REGS16[modrm & 7]; c = r["cx"] & 0x1F; r[n] >>= c; self.zf = r[n] == 0
+            elif op == 0xD1:                     # shl r16, 1 (register form, /4)
+                modrm = self.fetch()
+                if modrm & 0xF8 != 0xE0:
+                    raise Unsupported("D1")
+                n = self.REGS16[modrm & 7]; self.cf = bool(r[n] & 0x8000); r[n] = (r[n] << 1) & 0xFFFF
+            elif op == 0x1E:                     # push ds
+                r["sp"] = (r["sp"] - 2) & 0xFFFF; self.mem[r["sp"]] = self.ds & 0xFF; self.mem[r["sp"] + 1] = self.ds >> 8
+            elif op == 0x1F:                     # pop ds
+                self.ds = self.mem[r["sp"]] | (self.mem[r["sp"] + 1] << 8); r["sp"] = (r["sp"] + 2) & 0xFFFF
+            elif op == 0x8E:                     # mov ds, r16
+                modrm = self.fetch()
+                if modrm & 0xF8 != 0xD8:
+                    raise Unsupported("8E")
+                self.ds = r[self.REGS16[modrm & 7]]
+            elif op == 0xC7:                     # mov word [bx+d16], imm16 (only into the screen)
+                modrm = self.fetch()
+                if modrm != 0x87 or self.ds != 0xB800:
+                    raise Unsupported("C7")
+                a = (r["bx"] + self.fetch16()) & 0xFFFF; v = self.fetch16()
+                if a + 1 < len(self.video):
+                    self.video[a], self.video[a + 1] = v & 0xFF, v >> 8
             elif op == 0xF8:
                 self.cf = False
             elif op == 0xF9:
