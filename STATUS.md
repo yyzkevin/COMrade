@@ -11,7 +11,7 @@ bridge (`comrade`) over a **serial line**.
 ## Working end to end ✅
 
 QEMU e2e (`tests/qemu/run-bridge-test.sh`): **19/19** on **real MS-DOS 6.22**
-*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **50/50**.
+*and* FreeDOS, stable across runs. Python suite (`pytest tests/`): **78/78**.
 
 Run against MS-DOS 6.22 (default) or FreeDOS:
 ```
@@ -134,6 +134,16 @@ including mid-command. That dissolved the whole problem.
   mid-read). e2e regression test added (`type` a 300-line file → 300/300 lines
   captured, no crash).
 
+## New: several machines, and bootstrapping over a CTTY console
+
+- One bridge holds several named links (`--machine NAME=ENDPOINT`, `machine_add`); every tool takes `machine`.
+- Console mode: a bare DOS prompt on the line (after `CTTY COMx`) is recognised from the raw bytes, PING probes
+  stop (they'd be typed at the prompt), and `bootstrap_agent` types COMRADE.EXE in through DEBUG with
+  echo-checked, retried lines, then loads it via a `CTTY CON` + `COMRADE /COMn` batch file.
+- Tested against `tests/mock_console.py` (an emulated COMMAND.COM + DEBUG, including lost bytes). **Not yet run
+  against real MS-DOS / FreeDOS DEBUG** under QEMU or on hardware: echo and prompt details there are the thing to
+  watch (`bootstrap.py` expects DEBUG's `-` prompt at line start and `Writing NNNN bytes`).
+
 ## Deferred
 - INT 28h does not chain to the previous handler (29h tail-chains the original;
   28h just IRETs). Only matters if another TSR also hooks INT 28h.
@@ -199,7 +209,7 @@ See [README.md](README.md) for prerequisites and the one-time Python venv setup
 
 ```
 . ./env.sh && ./build.sh                 # -> dist/COMRADE.EXE
-.venv/bin/pytest tests/                  # 50/50
+.venv/bin/pytest tests/                  # 78/78
 DOS=msdos ./tests/qemu/run-bridge-test.sh   # QEMU e2e, 19/19
 
 # MCP server (real hardware): DOS box COM1 <-> null-modem/USB-serial
