@@ -34,6 +34,10 @@ class BootstrapError(RuntimeError):
     pass
 
 
+class NoDebug(BootstrapError):
+    """This DOS has no DEBUG command (nothing was typed into it, the prompt is back)."""
+
+
 def debug_script(data: bytes, name: str = "COMRADE.BIN", base: int = 0x100) -> list[str]:
     """DEBUG commands that recreate `data` as file `name` (DEBUG writes CX bytes from CS:100).
     Memory is zero-filled first, so all-zero lines are skipped."""
@@ -118,7 +122,7 @@ async def _install_with_debug(cm, con, exe: bytes, say):
     say("checking for DEBUG")
     out = await con.line("DEBUG", re.compile(rb"(\n-$)|(" + PROMPT_PATTERN + rb")"), 15.0)
     if not out.rstrip().endswith("-"):
-        raise BootstrapError("this DOS has no DEBUG command. "
+        raise NoDebug("this DOS has no DEBUG command. "
                              f"DOS said: {out.strip()[:120]!r}")
     script = debug_script(exe, "COMRADE.BIN")
     total = len(script)
@@ -154,6 +158,18 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
     lines = printable.build("COMRADE.EXE")
     say(f"typing a {sum(map(len, lines))}-character loader in with COPY CON")
     await con.line("COPY CON CLOAD.COM", None)
+    # On real MS-DOS, CTTY moves the standard handles only: COPY CON still reads the PC's own keyboard, so nothing
+    # typed here is echoed. Say so at once instead of retrying.
+    # ESC is the probe: an empty line cancelled, so nothing goes into the file; DOS echoes "\" and a line break.
+    await asyncio.sleep(0.3)
+    mark = cm.console_pos
+    await cm.console_write(b"\x1b")
+    try:
+        await cm.console_wait(re.compile(rb"\\\r?\n"), mark, 4.0)
+    except TimeoutError:
+        raise BootstrapError("COPY CON on this DOS reads the PC's own keyboard, not the serial console, so the "
+                             "loader can't be typed in. On the PC press Ctrl-Z then Enter to end COPY CON. This "
+                             "DOS needs DEBUG, or COMRADE.EXE copied over another way (a floppy, say).") from None
     for text in lines:
         await con.line(text, None, copycon=True)
     out = await con.line("\x1a", PROMPT, 15.0, copycon=True)
@@ -238,16 +254,18 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
             if re.search(r"invalid|not found", out, re.I):
                 raise BootstrapError(f"can't change to {directory!r}: {out.strip()[:120]!r}")
 
+    # DEBUG first: it reads the serial console on every DOS. The COPY CON loader is for a DOS without DEBUG, and
+    # works only where COPY CON reads the serial console too (not real MS-DOS, where it reads the keyboard).
     how = None
-    if method in ("auto", "loader"):
+    if method in ("auto", "debug"):
         try:
-            how = await _install_with_loader(cm, con, exe, say, ack_timeout)
-        except BootstrapError as exc:
-            if method == "loader":
+            how = await _install_with_debug(cm, con, exe, say)
+        except NoDebug:
+            if method == "debug":
                 raise
-            say(f"the COPY CON loader didn't work ({exc}); trying DEBUG")
+            say("no DEBUG on this DOS; trying the COPY CON loader")
     if how is None:
-        how = await _install_with_debug(cm, con, exe, say)
+        how = await _install_with_loader(cm, con, exe, say, ack_timeout)
     d = ""                                             # we're in the target directory now
 
     # A batch file gives the console back to the keyboard and loads the agent on the same port.

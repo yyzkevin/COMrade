@@ -548,11 +548,11 @@ async def link_release(machine: MachineArg = None) -> dict:
                       "prompt on its serial port -- no disk or network access needed. First, on "
                       "the DOS machine: MODE COM1:9600,N,8,1 then CTTY COM1 (your port and speed; "
                       "the bridge's link must use the same speed). machines_list then shows the "
-                      "machine in 'console' mode. By default (method='auto') it types a ~500-character "
-                      "printable loader in with COPY CON (works on any DOS), runs it, and sends the EXE "
-                      "to it as text with an acknowledgement every 8 bytes (about a minute at 9600 "
-                      "baud for 32 KB); if that fails it falls back to typing the EXE in with DEBUG "
-                      "(method='debug', slower). Then a batch file gives the console back to the "
+                      "machine in 'console' mode. By default (method='auto') it types the EXE in with DEBUG "
+                      "(MS-DOS 2-6.22, PC DOS, Windows 9x, FreeDOS; a few minutes at 9600 baud). Only if "
+                      "there's no DEBUG does it type a ~500-character printable loader in with COPY CON "
+                      "(method='loader'; about a minute), which needs a DOS whose COPY CON reads the "
+                      "serial console (on real MS-DOS it reads the PC's keyboard). Then a batch file gives the console back to the "
                       "keyboard (CTTY CON) and loads COMRADE on the same port. Writes COMRADE.EXE and "
                       "CGO.BAT in `directory` (default: the current one), which must be writable.")
 @_box_op(critical=True)

@@ -218,3 +218,27 @@ async def test_bootstrap_recovers_a_box_left_inside_copy_con():
     finally:
         await cm.stop()
         await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_uses_debug_first():
+    cm, dos = await _console_link()
+    try:
+        res = await bootstrap.bootstrap(cm, EXE[:3000], window=8)
+        assert res["method"] == "debug"
+        assert "CLOAD.COM" not in dos.fs and dos.programs_run == []
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_loader_says_so_when_copy_con_reads_the_keyboard():
+    # Real MS-DOS: after CTTY COM1, COPY CON still reads the PC's keyboard, so the serial side gets no echo.
+    cm, dos = await _console_link(has_debug=False, copycon_reads_keyboard=True)
+    try:
+        with pytest.raises(bootstrap.BootstrapError, match="own keyboard"):
+            await bootstrap.bootstrap(cm, EXE, window=8)
+    finally:
+        await cm.stop()
+        await dos.close()
