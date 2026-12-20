@@ -188,3 +188,33 @@ def test_printable_loader_runs_on_an_8086():
     assert rc == 0 and out[0] == printable.READY and out[-1] == ord("!")
     assert out.count(ord("+")) == len(payload) // 8
     assert bytes(fs["COMRADE.EXE"]) == payload
+
+
+@pytest.mark.asyncio
+async def test_loader_survives_a_lost_character_while_typing_it_in():
+    # A real PC reading its port through the BIOS drops characters that arrive while it echoes. Inside COPY CON a
+    # retyped line must not leave an empty line behind (ESC then CR would add one and break the loader).
+    cm, dos = await _console_link(has_debug=False, drop_at={150})
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, window=4)
+        assert res["method"] == "loader"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert cm.connected.is_set()
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_recovers_a_box_left_inside_copy_con():
+    # An earlier attempt cut off while typing the loader leaves DOS inside COPY CON: Ctrl-Z gets the prompt back.
+    cm, dos = await _console_link(has_debug=False)
+    try:
+        await cm.console_write(b"COPY CON STUCK.TXT\r")
+        await asyncio.sleep(0.2)
+        res = await bootstrap.bootstrap(cm, EXE, window=8)
+        assert res["method"] == "loader"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+    finally:
+        await cm.stop()
+        await dos.close()

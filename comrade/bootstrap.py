@@ -73,10 +73,11 @@ class Console:
             i += len(group)
         return pos
 
-    async def line(self, text: str, expect, timeout: float = 20.0, tries: int = 3) -> str:
+    async def line(self, text: str, expect, timeout: float = 20.0, tries: int = 3, copycon: bool = False) -> str:
         """Type one line plus Enter, then wait for `expect` (a regex on the text after it).
         A lost character shows up as a missing echo: cancel the line with ESC and type it again
-        (more slowly)."""
+        (more slowly). Inside COPY CON (`copycon`) ESC alone: a CR after it would add an empty line
+        to the file."""
         for attempt in range(tries):
             start = self.cm.console_pos
             try:
@@ -86,6 +87,16 @@ class Console:
                 self.retyped += 1
                 self.window = 1
                 log.warning("echo lost while typing %r; cancelling the line and retrying", text[:40])
+                if copycon:
+                    # ESC: DOS drops the line and echoes "\" and a line break; COPY CON keeps reading.
+                    await asyncio.sleep(0.3)                     # let the line's last echoes arrive first
+                    mark = self.cm.console_pos
+                    await self.cm.console_write(b"\x1b")
+                    try:
+                        await self.cm.console_wait(re.compile(rb"\\\r?\n"), mark, 5.0)
+                    except TimeoutError:
+                        pass
+                    continue
                 await self.cm.console_write(b"\x1b\r")      # ESC: DOS drops the line; CR: fresh prompt
                 try:
                     await self.cm.console_wait(re.compile(rb"(\n-|>)\s*$"), start, 5.0)
@@ -144,8 +155,8 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
     say(f"typing a {sum(map(len, lines))}-character loader in with COPY CON")
     await con.line("COPY CON CLOAD.COM", None)
     for text in lines:
-        await con.line(text, None)
-    out = await con.line("\x1a", PROMPT, 15.0)
+        await con.line(text, None, copycon=True)
+    out = await con.line("\x1a", PROMPT, 15.0, copycon=True)
     if not re.search(r"1\s+file", out, re.I):
         raise BootstrapError(f"COPY CON didn't save the loader: {out.strip()[:120]!r}")
 
@@ -205,9 +216,18 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
         d += "\\"
 
     # A clean prompt: ESC cancels any half-typed line (e.g. bytes left in the UART), CR asks for a prompt.
-    start = cm.console_pos
-    await cm.console_write(b"\x1b\r")
-    await cm.console_wait(PROMPT, start, 10.0)
+    # An earlier attempt cut off midway can leave DOS inside COPY CON (Ctrl-Z ends it) or DEBUG (Q quits it).
+    for nudge in (b"\x1b\r", b"\x1b\x1a\r", b"\x1bQ\r"):
+        start = cm.console_pos
+        await cm.console_write(nudge)
+        try:
+            await cm.console_wait(PROMPT, start, 5.0)
+            break
+        except TimeoutError:
+            pass
+    else:
+        raise BootstrapError("no DOS prompt came back on the serial console: on the DOS machine check it's at a "
+                             "prompt after CTTY COMn")
 
     if d:
         drive, rest = (d[:2], d[2:]) if d[1:2] == ":" else ("", d)
