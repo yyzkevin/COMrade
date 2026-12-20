@@ -379,7 +379,7 @@ def bundled_exe() -> str | None:
 async def _lifespan(_server: FastMCP):
     _state["started"] = True
     specs = dict(MACHINES)
-    if not specs:
+    if not specs and not CONFIG.get("no_default"):
         specs[DEFAULT_NAME] = {k: CONFIG[k] for k in ("transport", "host", "port", "device", "baud")}
     for name, spec in specs.items():
         await _add_machine(name, spec)
