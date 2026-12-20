@@ -69,7 +69,7 @@ async def test_bootstrap_with_the_printable_loader():
         assert cm.connected.is_set() and cm.hello["machine"].startswith("MOCK DOS")
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
         assert "CLOAD.COM" not in dos.fs                    # cleaned up
-        assert dos.loaded_with == "COMRADE /COM2"
+        assert dos.loaded_with == "COMRADE /COM2 /B 2400"   # the loader left the line at 2400
         h = await cm.file_hash("COMRADE.EXE")
         assert h["crc32"] == zlib.crc32(EXE) & 0xFFFFFFFF
     finally:
@@ -100,7 +100,7 @@ async def test_loader_resends_after_a_lost_character():
     try:
         res = await bootstrap.bootstrap(cm, EXE[:3000], window=8, ack_timeout=1.0)
         assert res["method"] == "loader"
-        assert dos.programs_run == ["CLOAD", "CLOAD"]       # first run lost a byte, second went through
+        assert dos.programs_run == ["CLOAD"]                # the block with the lost byte was sent again
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE[:3000]
     finally:
         await cm.stop()
@@ -115,7 +115,7 @@ async def test_bootstrap_with_debug():
         assert res["method"] == "debug" and res["lines_retyped"] == 0
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
         assert "COMRADE.BIN" not in dos.fs
-        assert dos.loaded_with == "COMRADE /COM2"
+        assert dos.loaded_with == "COMRADE /COM2 /B 2400"   # the console's speed (COMRADE's own is 115200)
     finally:
         await cm.stop()
         await dos.close()
@@ -179,14 +179,31 @@ def test_printable_loader_runs_on_an_8086():
     assert all(len(l) <= 126 for l in lines)
     image = ("\r\n".join(lines) + "\r\n").encode()
     payload = os.urandom(4099) + bytes(200)
-    stream = list(printable.encode(payload) + ".")
+    blocks = [payload[i:i + printable.BLOCK] for i in range(0, len(payload), printable.BLOCK)]
+    # Through DOS: "S", COM1, divisor 12 (9600). Then, from the port: "Z", and each block followed by "y".
+    dos_in = list("SAAM")
+    port_in = "Z" + "".join(printable.encode(b) + "#y" for b in blocks) + "."
     out, fs = [], {}
 
     async def getc():
-        return ord(stream.pop(0))
-    rc = asyncio.run(Cpu(image, fs).run(getc, lambda c: out.append(c)))
-    assert rc == 0 and out[0] == printable.READY and out[-1] == ord("!")
-    assert out.count(ord("+")) == len(payload) // 8
+        return ord(dos_in.pop(0))
+
+    async def run():
+        cpu = Cpu(image, fs)
+        cpu.rx = asyncio.Queue()
+        for c in port_in:
+            cpu.rx.put_nowait(ord(c))
+        return await cpu.run(getc, lambda c: out.append(c)), cpu
+    rc, cpu = asyncio.run(run())
+    text = bytes(out)
+    assert rc == 0 and text[0] == printable.READY and text.endswith(b"!")
+    assert cpu.divisor == 12
+    replies = [m for m in __import__("re").findall(rb"\+([A-P]{8})", text)]
+    assert len(replies) == len(blocks)
+    for blk, r in zip(blocks, replies):
+        v = [c - 65 for c in r]
+        assert (v[0] << 12 | v[1] << 8 | v[2] << 4 | v[3]) == sum(blk) & 0xFFFF
+        assert (v[4] << 12 | v[5] << 8 | v[6] << 4 | v[7]) == len(blk)
     assert bytes(fs["COMRADE.EXE"]) == payload
 
 
@@ -224,16 +241,16 @@ async def test_bootstrap_recovers_a_box_left_inside_copy_con():
 async def test_auto_sends_the_loader_with_copy_com_first():
     cm, dos = await _console_link()
     try:
-        res = await bootstrap.bootstrap(cm, EXE, window=8, agent_args="/B 9600")
+        res = await bootstrap.bootstrap(cm, EXE, window=8, agent_args="/B 9600", baud=9600)
         assert res["method"] == "loader" and res["loader_via"] == "COPY COM"
         assert dos.programs_run == ["CLOAD"]
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
         assert bytes(dos.fs["CGO.BAT"]) == b"CTTY CON\r\nCOMRADE /COM1 /B 9600\r\n"   # written with ECHO
         assert dos.loaded_with == "COMRADE /COM1 /B 9600"
-        # The loader drew a progress bar on the PC's own screen: one bright block per 512 bytes, bottom row.
+        # The loader drew a progress bar on the PC's own screen: a bright block per 512 bytes kept, bottom row.
         row = dos.cpu.video[24 * 160:25 * 160]
         blocks = sum(1 for i in range(0, 160, 2) if row[i] == 0xDB and row[i + 1] == 0x0F)
-        assert blocks == (len(EXE) - 1) // 512 + 1
+        assert blocks == len({min(len(EXE), k + 512) // 512 for k in range(0, len(EXE), 512)})
     finally:
         await cm.stop()
         await dos.close()
@@ -283,6 +300,56 @@ async def test_says_so_when_nothing_can_work():
     try:
         with pytest.raises(bootstrap.BootstrapError, match="own keyboard"):
             await bootstrap.bootstrap(cm, EXE, window=8)
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_loader_switches_to_a_faster_speed_for_the_transfer():
+    # The console is at 2400 (no MODE); the loader moves the port to 115200 when asked, and we follow.
+    cm, dos = await _console_link(has_debug=False)
+    moves = []
+
+    async def set_speed(b):
+        moves.append(b)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, window=8, baud=2400, speed=115200, set_speed=set_speed)
+        assert res["speed"] == 115200 and moves == [115200]
+        assert 1 in dos.cpu.divisors                       # divisor 1: 115200 baud
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert dos.loaded_with == "COMRADE /COM1 /B 115200"
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_loader_steps_down_when_blocks_keep_failing():
+    # This PC loses bytes above 38400: the transfer starts at 115200, blocks fail, it steps down until they don't.
+    cm, dos = await _console_link(has_debug=False, max_baud=38400)
+    moves = []
+
+    async def set_speed(b):
+        moves.append(b)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, window=8, baud=2400, speed=115200, set_speed=set_speed)
+        assert res["speed"] == 38400
+        assert moves[0] == 115200 and moves[-1] == 38400
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert dos.loaded_with == "COMRADE /COM1 /B 38400"
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_loader_stays_at_the_console_speed_without_a_way_to_follow():
+    cm, dos = await _console_link(has_debug=False)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE[:3000], window=8, baud=9600, speed=115200)   # no set_speed
+        assert res["speed"] == 9600
+        assert dos.cpu.divisor == 12 and 1 not in dos.cpu.divisors
     finally:
         await cm.stop()
         await dos.close()

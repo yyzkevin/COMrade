@@ -20,9 +20,11 @@ from x86mini import Cpu
 
 class MockConsoleDos(MockDos):
     def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), prompt: str = "C:\\>",
-                 copycon_reads_keyboard: bool = False, copy_com: bool = True, **kw):
+                 copycon_reads_keyboard: bool = False, copy_com: bool = True, max_baud: int = 0, **kw):
         super().__init__(*a, **kw)
         self.copy_com = copy_com                       # False: this DOS can't COPY from a COM port
+        self.max_baud = max_baud                       # faster than this, a running program loses bytes
+        self.cpu = None
         self.copycon_reads_keyboard = copycon_reads_keyboard   # real MS-DOS: CTTY doesn't reach COPY CON
         self.prompt_text = prompt        # "C:\\>" ($P$G) or a bare "A>" (older DOS with PROMPT unset)
         self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
@@ -63,6 +65,10 @@ class MockConsoleDos(MockDos):
                     if self.received in self.drop_at:
                         continue
                     if self.mode == "program":
+                        cpu = self.cpu
+                        if (self.max_baud and cpu and 115200 // max(1, cpu.divisor) > self.max_baud
+                                and self.received % 5 == 0):
+                            continue                        # too fast for this PC: a byte lost now and then
                         self.prog_in.put_nowait(b)          # a running .COM reads stdin itself (no echo)
                         continue
                     if self.mode == "copycom":              # COPY COMn reads the port raw: no echo, Ctrl-Z ends it
@@ -87,7 +93,7 @@ class MockConsoleDos(MockDos):
         self._writer.write(text.encode("latin-1"))
 
     def _prompt(self):
-        self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else self.prompt_text))
+        self._out("-" if self.mode == "debug" else ("" if self.mode in ("copycon", "copycom") else self.prompt_text))
 
     async def _key(self, b: int):
         if self.mode == "copycon" and self.copycon_reads_keyboard:
@@ -227,6 +233,7 @@ class MockConsoleDos(MockDos):
             self._writer.write(bytes([c]))
         try:
             self.cpu = Cpu(image, self.fs)
+            self.cpu.rx = self.prog_in
             await self.cpu.run(getc, putc)
         except Exception as exc:  # noqa: BLE001 — a crash in the loader shows as DOS output, like a hang would
             self._out(f"\r\n[program crashed: {exc}]\r\n")

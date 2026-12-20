@@ -147,6 +147,26 @@ class ConnectionManager:
             if await self._connect_attempt():
                 return
 
+    def can_set_speed(self) -> bool:
+        """True if this link's speed can be changed from here (a serial port, or an RFC 2217 server)."""
+        w = self._writer
+        return w is not None and (hasattr(w, "set_baud")
+                                  or getattr(getattr(w, "transport", None), "serial", None) is not None)
+
+    async def set_speed(self, baud: int) -> bool:
+        """Move our end of the line to `baud`. False if this link can't."""
+        w = self._writer
+        if w is None:
+            return False
+        if hasattr(w, "set_baud"):
+            await w.set_baud(baud)
+            return True
+        ser = getattr(getattr(w, "transport", None), "serial", None)
+        if ser is not None:
+            ser.baudrate = baud
+            return True
+        return False
+
     async def stop(self):
         self._closing = True
         for task in (self._liveness_task, self._reconnect_task, self._reader_task):
