@@ -59,9 +59,12 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **Maintain** | `check_update` | is the box's agent up to date vs the host's `COMRADE.EXE`? |
 | | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
 | | `reboot` | warm-boot the box |
-| **Machines** | `machines_list` | every DOS box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, or nothing yet |
+| **Machines** | `machines_list` | every DOS box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link) |
 | | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT` or `serial:DEVICE[@BAUD]`) or let one go |
 | | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port |
+| **Link** | `link_status` | does THIS session own a machine's link? who holds it if not |
+| | `link_toggle` | take the link (if free, or `force=True` from its holder) / release it |
+| | `link_release` | release the link when you're done (idempotent) |
 
 Every tool takes an optional `machine`. With a single machine you can leave it out.
 
@@ -104,6 +107,59 @@ python3 -m venv .venv
 .venv/bin/pytest tests/                 # 78 passing
 DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 22 checks
 ```
+
+## One box, many sessions (the link toggle)
+
+Every MCP client — each Claude Code / Codex window, the IDE, the desktop app —
+launches its **own** `python -m comrade` process. Point several at the same DOS
+box and, left alone, they all open the one serial cable and drive it at once;
+their framed requests interleave on the wire and corrupt each other. (Symptom:
+"many processes, one tty," garbled replies, timeouts.)
+
+COMrade arbitrates this with a **whole-host advisory lock keyed to the transport
+target** (the serial device, or the relay `host:port`), so **only one session
+owns the cable at a time**. A parked session takes the link once the owner
+releases it, or takes it by force. On real serial the port is also opened
+`exclusive` (TIOCEXCL) as a hard backstop. The lock is released automatically if
+a session crashes.
+
+- **Pick the owner at launch** with `--link` (or `COMRADE_LINK`):
+  ```
+  # this window drives the box; extra windows come up parked
+  comrade --serial /dev/ttyUSB0 --link on   --label pc110-build
+  comrade --serial /dev/ttyUSB0 --link off  --label spare      # parked on purpose
+  ```
+  Default (`--link auto`) takes the link if it's free, otherwise starts parked —
+  so a lone session still Just Works with zero ceremony.
+- **Hand off live**, without restarting anything:
+  - `link_status` — am I the owner? if not, who is?
+  - `link_toggle` — parked → take the link (only if free); owner → release it.
+  - `link_toggle(force=True, grace=10)` — take it from the window that has it.
+  - `link_release` — release when you're done so another window can grab it.
+
+  A parked session's box tools (`run_command`, `file_read`, `mem_dump`, …) return
+  a clear "this session is PARKED — call link_toggle" instead of fighting for the
+  cable. To move the link from window A to window B: `link_release` in A, then
+  `link_toggle` in B.
+- **Take it by force** when the owner is busy elsewhere or forgotten:
+  `link_toggle(force=True)` in B posts a takeover request next to the lock. A's
+  bridge picks it up within a quarter second, lets its current tool call run for
+  up to `grace` seconds (default 10), then closes the cable and parks; B opens it.
+  Writes (`file_write`, `mem_write`, `update_agent`) always run to completion
+  first, so a takeover never leaves half a file on the box. A's interrupted call
+  and its later box tools report that the link was taken by force, and by whom.
+  If A doesn't let go within `grace` + 5 s (a long write, a hung bridge, or a
+  bridge from before this feature) B reports who still holds it and A keeps it.
+
+- **Several machines:** the lock is per machine (per endpoint), so one session
+  can own `pc110` while another owns `qemu`. `--link` applies to every machine
+  given at startup; `machine_add` takes the new machine's link if it's free and
+  adds it parked otherwise. The link tools take `machine` like the rest.
+
+> Coordination is **per host**: it covers all the bridges running on one control
+> machine (the normal case). For the remote-relay topology, keep the relay
+> single-client (`tools/pi-relay.py` and `ser2net` already accept one at a time),
+> which arbitrates the cable on the relay's side.
 
 ## Connecting to real hardware
 

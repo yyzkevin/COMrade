@@ -16,6 +16,13 @@ standing in for the COM port under QEMU.  Tools map onto the control protocol:
   run_command   -> KEYS_SEND + CONSOLE_GET poll loop
   dos_status    -> connection + HELLO info / ping
 
+Link ownership.  Every MCP client (each Claude Code / Codex window, the IDE,
+the desktop app) runs its own bridge process.  So that two of them never drive
+the same box at once, each machine's link is guarded by a host-wide lock keyed
+on its endpoint (linklock.py): one process owns it, the others are PARKED for
+that machine until it is released or taken by force (link_toggle).  Locks are
+per machine, so two sessions can each own a different box.
+
 All logging is forced to stderr (stdout is the MCP JSON-RPC channel).
 """
 
@@ -23,8 +30,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -35,6 +44,7 @@ from . import console as console_mod
 from . import bootstrap as bootstrap_mod
 from . import keymap, protocol, screen
 from .connection import ConnectionManager
+from .linklock import LinkLock
 
 log = logging.getLogger("comrade.server")
 
@@ -43,22 +53,70 @@ log = logging.getLogger("comrade.server")
 # DOS boxes at once: every tool takes an optional `machine`.
 CONFIG = {"transport": "tcp", "host": "127.0.0.1", "port": 7777,
           "device": "/dev/ttyUSB0", "baud": 115200,
-          "op_timeout": 8.0, "chunk_max": 1024}
+          "op_timeout": 8.0, "chunk_max": 1024,
+          "link": "auto", "label": ""}
 MACHINES: dict[str, dict] = {}
 DEFAULT_NAME = "dos"
 
+# Forced takeover: how often an owner checks for a request (s), how long a
+# requester keeps waiting past its grace period (s), and the longest grace (s).
+_PREEMPT_POLL = 0.25
+_TAKEOVER_MARGIN = 5.0
+_MAX_GRACE = 300.0
+
+
+def _describe_holder(holder: dict | None) -> str:
+    if not holder:
+        return "the link is currently free"
+    lbl = f" '{holder['label']}'" if holder.get("label") else ""
+    gone = "" if holder.get("alive", True) else " (that process looks gone)"
+    return f"held by pid {holder['pid']}{lbl}{gone}"
+
+
+def _who(d: dict) -> str:
+    lbl = f" '{d['label']}'" if d.get("label") else ""
+    return f"pid {d['pid']}{lbl}"
+
 
 class Machine:
-    def __init__(self, name: str, spec: dict):
+    """One DOS box: its connection, and whether THIS process owns its link.
+
+    `active` says whether this process holds the machine's link lock; only
+    then is the cable open.  `inflight`/`critical` count running box tools
+    (see _box_op), `epoch` bumps on every park, `watch` is the owner's
+    takeover watcher, and `preempted_by` names the session that last took the
+    link by force."""
+
+    def __init__(self, name: str, spec: dict, lock: bool = True):
         self.name = name
         self.spec = spec
         self.cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+        self.lock: LinkLock | None = LinkLock.for_target(self.target()) if lock else None
+        self.active = False
+        self.inflight = 0
+        self.critical = 0
+        self.epoch = 0
+        self.watch: asyncio.Task | None = None
+        self.preempted_by: dict | None = None
 
     def endpoint(self) -> str:
         sp = self.spec
         if sp["transport"] == "tcp":
             return f"tcp:{sp['host']}:{sp['port']}"
         return f"serial:{sp['device']}@{sp['baud']}"
+
+    def target(self) -> str:
+        """A stable id for the physical link, so the lock is shared only between
+        sessions pointed at the SAME box (the speed is not part of it)."""
+        sp = self.spec
+        if sp["transport"] == "tcp":
+            return f"tcp:{sp['host']}:{sp['port']}"
+        dev = sp.get("device") or ""
+        try:
+            dev = os.path.realpath(dev)      # collapse by-id symlinks onto /dev/ttyUSBn
+        except OSError:
+            pass
+        return f"serial:{dev}"
 
     async def open_stream(self):
         sp = self.spec
@@ -71,19 +129,147 @@ class Machine:
                 "the serial transport needs pyserial-asyncio: "
                 "`pip install pyserial-asyncio` (or `pip install -e .`)") from exc
         dev = sp["device"]
+        # exclusive=True sets TIOCEXCL (POSIX) so a second process physically cannot
+        # open the same tty -- a hard backstop under the advisory link lock. Only the
+        # session that holds the lock ever reaches this open.
+        kw = {"exclusive": True} if os.name == "posix" else {}
         try:
-            return await serial_asyncio.open_serial_connection(url=dev, baudrate=sp["baud"])
+            return await serial_asyncio.open_serial_connection(url=dev, baudrate=sp["baud"], **kw)
         except Exception as exc:  # noqa: BLE001 — surface a usable message, not a raw traceback
             raise RuntimeError(
                 f"cannot open serial device {dev!r} at {sp['baud']} baud: {exc}. "
                 f"Check the node exists (`dmesg | grep tty`) and you are in the "
                 f"`dialout` group.") from exc
 
-    async def start(self):
-        await self.cm.start(self.open_stream)
+    # -- link ownership -------------------------------------------------------
+
+    async def start(self, want: str | None = None):
+        """Take the link if it is free (unless want is 'off') and open it;
+        otherwise come up parked."""
+        want = want or CONFIG.get("link", "auto")
+        if self.lock is None:
+            await self.go_active()
+        elif want != "off" and self.lock.try_acquire(CONFIG.get("label", "")):
+            await self.go_active()
+            log.info("%s: DOS link acquired (%s)", self.name, self.lock.target)
+        elif want == "off":
+            log.info("%s: starting PARKED (--link off); take it with link_toggle", self.name)
+        else:
+            log.warning("%s: DOS link busy (%s); starting PARKED. Use link_toggle to take it.",
+                        self.name, _describe_holder(self.lock.read_holder()))
 
     async def stop(self):
+        if self.active:
+            await self.go_parked()
+        if self.lock is not None:
+            self.lock.release()
+
+    async def go_active(self) -> None:
+        """Become the owner (the lock is already held): open the cable and start
+        watching for takeover requests."""
+        self.active = True
+        self.preempted_by = None
+        await self.cm.start(self.open_stream)
+        if self.lock is not None:
+            self.watch = asyncio.create_task(self._preempt_watch())
+
+    async def go_parked(self) -> None:
+        """Stop owning the link: gate new box tools, close the cable, then drop the
+        lock, in that order, so the next owner never finds the port still open."""
+        self.active = False
+        self.epoch += 1
+        watch, self.watch = self.watch, None
+        if watch is not None and watch is not asyncio.current_task():
+            watch.cancel()
+            try:
+                await watch
+            except asyncio.CancelledError:
+                pass
         await self.cm.stop()
+        if self.lock is not None:
+            self.lock.release()
+
+    def gate(self) -> ConnectionManager:
+        """The connection, for a tool that drives the box -- but only if THIS
+        session owns the link."""
+        if self.lock is not None and not self.active:
+            pre = self.preempted_by
+            who = (f"it was taken by force by {_who(pre)}" if pre
+                   else _describe_holder(self.lock.read_holder()))
+            raise RuntimeError(
+                f"this comrade session is PARKED for machine {self.name!r} -- it does not "
+                f"hold that DOS link ({who}). Call link_toggle to take it when it is free. "
+                "If the user wants this session to have it now, link_toggle with "
+                "force=True takes it from the holder.")
+        return self.cm
+
+    def link_info(self) -> dict:
+        out = {"link_active": self.active}
+        if self.lock is not None:
+            out["link_target"] = self.lock.target
+            if not self.active:
+                out["link_held_by"] = self.lock.read_holder()
+                if self.preempted_by:
+                    out["link_taken_by_force"] = self.preempted_by
+        return out
+
+    async def _preempt_watch(self) -> None:
+        """Runs while this session owns the link.  When another session posts a
+        takeover request: let a write finish whatever it takes, let anything else
+        run until the requester's grace period ends, then hand the link over.  A
+        request that is withdrawn or lapses first leaves the link here."""
+        lock = self.lock
+        me = os.getpid()
+        while self.active:
+            await asyncio.sleep(_PREEMPT_POLL)
+            req = lock.read_request()
+            if req is None or req["pid"] == me:
+                continue
+            log.warning("%s: takeover requested by %s; yielding the DOS link", self.name, _who(req))
+            while True:
+                cur = lock.read_request()
+                if cur is None or cur.get("nonce") != req["nonce"]:
+                    break                       # withdrawn, lapsed or replaced
+                if self.critical == 0 and (
+                        self.inflight == 0 or time.time() >= req["grace_until"]):
+                    self.preempted_by = {"pid": req["pid"], "label": req.get("label", ""),
+                                         "since": int(time.time())}
+                    await self.go_parked()
+                    log.warning("%s: DOS link handed over to %s", self.name, _who(req))
+                    return
+                await asyncio.sleep(0.05)
+
+    async def force_take(self, holder: dict | None, grace: float) -> dict:
+        """Post a takeover request and wait for the owner to let go."""
+        lock = self.lock
+        label = CONFIG.get("label", "")
+        grace = max(0.0, min(float(grace), _MAX_GRACE))
+        req = lock.request_takeover(label, grace, _TAKEOVER_MARGIN)
+        got = False
+        try:
+            while time.time() < req["expires"]:
+                if lock.try_acquire(label):
+                    got = True
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            lock.withdraw_request(req["nonce"])
+        if not got:
+            got = lock.try_acquire(label)       # it may have let go right at the end
+        if got:
+            await self.go_active()
+            return {"machine": self.name, "active": True, "action": "taken", "forced": True,
+                    "from": holder, "connected": self.cm.connected.is_set(), "dos": self.cm.hello}
+        now = lock.read_holder()
+        pid = (now or {}).get("pid")
+        return {"machine": self.name, "active": False, "action": "blocked", "forced": True,
+                "held_by": now,
+                "note": (f"{_describe_holder(now)} did not let go within "
+                         f"{grace + _TAKEOVER_MARGIN:.0f}s. An owner always finishes a "
+                         "write (file_write, mem_write, update_agent, bootstrap_agent) "
+                         "before yielding, and a hung bridge, or one from before forced "
+                         "takeover existed, never yields. Retry later, or end that process"
+                         + (f", pid {pid}." if pid else "."))}
 
 
 _machines: dict[str, Machine] = {}
@@ -107,14 +293,12 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
     return {"transport": "tcp", "host": host.strip("[]"), "port": int(port)}
 
 
-def _cm(machine: str | None = None) -> ConnectionManager:
-    if machine is None and _state.get("cm") is not None:
-        return _state["cm"]
+def _machine(machine: str | None = None) -> Machine:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
     if machine is None:
         if len(_machines) == 1:
-            return next(iter(_machines.values())).cm
+            return next(iter(_machines.values()))
         if not _machines:
             raise RuntimeError("no machines: add one with machine_add")
         raise ValueError("several machines are configured; say which with machine=… "
@@ -122,15 +306,59 @@ def _cm(machine: str | None = None) -> ConnectionManager:
     m = _machines.get(machine)
     if m is None:
         raise ValueError(f"no machine named {machine!r} (have: {', '.join(sorted(_machines)) or 'none'})")
-    return m.cm
+    return m
 
 
-async def _add_machine(name: str, spec: dict) -> Machine:
+def _cm(machine: str | None = None) -> ConnectionManager:
+    """The connection for a tool that drives the box -- refused (PARKED) when
+    another session owns that machine's link."""
+    if machine is None and _state.get("cm") is not None:
+        return _state["cm"]
+    return _machine(machine).gate()
+
+
+def _box_op(critical: bool = False):
+    """Mark a tool as driving the box.  While it runs it counts as in flight on
+    its machine, so a forced takeover lets it finish within the requester's
+    grace period.  A critical tool (a write) always finishes before the link is
+    handed over: a write cut in half can leave a stub over a good file."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                m = None if _state.get("cm") is not None else _machine(kwargs.get("machine"))
+            except Exception:                   # noqa: BLE001 -- the tool reports it
+                m = None
+            if m is None:
+                return await fn(*args, **kwargs)
+            epoch = m.epoch
+            m.inflight += 1
+            if critical:
+                m.critical += 1
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as exc:
+                pre = m.preempted_by
+                if pre and m.epoch != epoch:
+                    raise RuntimeError(
+                        f"the DOS link to {m.name!r} was taken by force by {_who(pre)} "
+                        f"while {fn.__name__} was running; this session is now "
+                        f"PARKED for it. Cause: {exc}") from exc
+                raise
+            finally:
+                m.inflight -= 1
+                if critical:
+                    m.critical -= 1
+        return wrapper
+    return deco
+
+
+async def _add_machine(name: str, spec: dict, want: str | None = None) -> Machine:
     if name in _machines:
         raise ValueError(f"there is already a machine named {name!r}")
     m = Machine(name, spec)
     _machines[name] = m
-    await m.start()
+    await m.start(want)
     return m
 
 
@@ -176,8 +404,18 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "(screen size, protocol version, machine). Includes a "
                       "round-trip ping when connected.")
 async def dos_status(machine: MachineArg = None) -> dict:
-    cm = _cm(machine)
+    if machine is None and _state.get("cm") is not None:
+        cm, m = _state["cm"], None
+    else:
+        m = _machine(machine)
+        cm = m.cm
     st = cm.status()
+    if m is not None and m.lock is not None:
+        st.update(m.link_info())
+        if not m.active:                  # parked: can't ping a cable we don't own
+            st["note"] = ("this session is PARKED for this machine -- link_toggle takes "
+                          "the DOS link when it's free; force=True takes it from the holder")
+            return st
     if st["connected"]:
         try:
             st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
@@ -192,14 +430,17 @@ async def dos_status(machine: MachineArg = None) -> dict:
                       "endpoint, and mode -- 'comrade' (COMRADE.EXE answering: every tool works), "
                       "'console' (a plain DOS prompt is on the line after CTTY COMx: use "
                       "bootstrap_agent to install and start COMRADE), or 'waiting' (nothing "
-                      "answering yet). Pass a name as `machine` to the other tools.")
+                      "answering yet), or 'parked' (another session owns that machine's link: "
+                      "see link_toggle). Pass a name as `machine` to the other tools.")
 async def machines_list() -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
     out = []
     for name, m in sorted(_machines.items()):
         st = m.cm.status()
-        st.update(name=name, endpoint=m.endpoint())
+        st.update(name=name, endpoint=m.endpoint(), **m.link_info())
+        if not m.active:
+            st["mode"] = "parked"
         out.append(st)
     return {"machines": out}
 
@@ -208,7 +449,8 @@ async def machines_list() -> dict:
           description="Connect to another DOS machine. endpoint is tcp:HOST:PORT (an emulator's COM "
                       "port, a ser2net/Wi-Fi serial relay) or serial:DEVICE[@BAUD] (e.g. "
                       "serial:/dev/ttyUSB0@115200). The link comes up in the background and "
-                      "reconnects by itself; check it with machines_list.")
+                      "reconnects by itself; check it with machines_list. If another session "
+                      "owns that link, the machine is added parked (see link_toggle).")
 async def machine_add(name: str, endpoint: str) -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
@@ -216,10 +458,11 @@ async def machine_add(name: str, endpoint: str) -> dict:
     if not name or len(name) > 40:
         raise ValueError("give the machine a short name")
     spec = parse_endpoint(endpoint, CONFIG.get("baud", 115200))
-    m = await _add_machine(name, spec)
-    await asyncio.sleep(0.5)          # let a quick HELLO or DOS prompt arrive before reporting
+    m = await _add_machine(name, spec, "auto")
+    if m.active:
+        await asyncio.sleep(0.5)      # let a quick HELLO or DOS prompt arrive before reporting
     st = m.cm.status()
-    st.update(name=name, endpoint=m.endpoint())
+    st.update(name=name, endpoint=m.endpoint(), **m.link_info())
     return st
 
 
@@ -233,6 +476,73 @@ async def machine_remove(name: str) -> dict:
     return {"removed": name}
 
 
+@mcp.tool(name="link_status",
+          description="Does THIS comrade session own the link to a DOS machine? Several "
+                      "sessions (Claude/Codex windows, the IDE, the app) each run their own "
+                      "bridge, but only one can drive a given machine at a time. Reports who "
+                      "holds it if this session doesn't.")
+async def link_status(machine: MachineArg = None) -> dict:
+    m = _machine(machine)
+    if m.lock is None:
+        return {"machine": m.name, "managed": False, "active": True,
+                "note": "link ownership not enabled for this machine"}
+    out = {"machine": m.name, "managed": True, "active": m.active, "target": m.lock.target}
+    if not m.active:
+        out["held_by"] = m.lock.read_holder()
+        if m.preempted_by:
+            out["taken_by_force"] = m.preempted_by
+    return out
+
+
+@mcp.tool(name="link_toggle",
+          description="Toggle whether THIS session owns the link to a DOS machine. If active, "
+                      "RELEASE it so another session can take it. If parked, TAKE it when it's "
+                      "free; when another session holds it, report who. With force=True a parked "
+                      "session takes it from the holder: the holder gets up to `grace` seconds "
+                      "(default 10) to finish its current tool call, always finishes a write "
+                      "first, then hands over, and its own tools for that machine start "
+                      "reporting PARKED. Force interrupts the other session's work, so use it "
+                      "when the user asks for the link or the holder is idle. force=True on a "
+                      "session that already owns the link changes nothing.")
+async def link_toggle(machine: MachineArg = None, force: bool = False, grace: float = 10.0) -> dict:
+    m = _machine(machine)
+    if m.lock is None:
+        return {"machine": m.name, "managed": False, "active": True,
+                "note": "link ownership not enabled for this machine"}
+    if m.active:
+        if force:
+            return {"machine": m.name, "active": True, "action": "noop",
+                    "note": "this session already owns the link"}
+        await m.go_parked()
+        return {"machine": m.name, "active": False, "action": "released",
+                "note": "link freed; another session can take it now"}
+    if m.lock.try_acquire(CONFIG.get("label", "")):
+        await m.go_active()
+        return {"machine": m.name, "active": True, "action": "acquired",
+                "connected": m.cm.connected.is_set(), "dos": m.cm.hello}
+    holder = m.lock.read_holder()
+    if force:
+        return await m.force_take(holder, grace)
+    return {"machine": m.name, "active": False, "action": "blocked", "held_by": holder,
+            "note": _describe_holder(holder) +
+                    " -- release it there first, or link_toggle with force=True takes it"}
+
+
+@mcp.tool(name="link_release",
+          description="Release the link to a DOS machine if THIS session holds it "
+                      "(idempotent). Call it when you're done so another session can take it. "
+                      "A no-op if this session is already parked for that machine.")
+async def link_release(machine: MachineArg = None) -> dict:
+    m = _machine(machine)
+    if m.lock is None:
+        return {"machine": m.name, "managed": False, "active": True,
+                "note": "link ownership not enabled for this machine"}
+    if not m.active:
+        return {"machine": m.name, "active": False, "action": "noop", "note": "already parked"}
+    await m.go_parked()
+    return {"machine": m.name, "active": False, "action": "released"}
+
+
 @mcp.tool(name="bootstrap_agent",
           description="Install and start COMRADE.EXE on a DOS machine that only has a plain DOS "
                       "prompt on its serial port -- no disk or network access needed. First, on "
@@ -244,12 +554,12 @@ async def machine_remove(name: str) -> dict:
                       "same port. A 32 KB EXE is about 100,000 typed characters of hex, so it takes "
                       "a few minutes at 9600 baud. Needs DEBUG on the DOS machine (MS-DOS, PC DOS, "
                       "FreeDOS, Windows 9x all have it).")
+@_box_op(critical=True)
 async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: str = "",
                           agent_args: str = "", host_path: str | None = None,
                           window: int = 4) -> dict:
     cm = _cm(machine)
-    name = machine or next(iter(_machines))
-    m = _machines[name]
+    m = _machine(machine)
     path = host_path or bundled_exe()
     if not path:
         raise RuntimeError("no COMRADE.EXE to install: build it (./build.sh) or set COMRADE_EXE")
@@ -278,6 +588,7 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
                       "window) and cursor. Use this for full-screen / TUI "
                       "programs (editors). For scrolling command output use "
                       "console_read instead.")
+@_box_op()
 async def screen_read(annotate_cursor: bool = False, include_cells: bool = False, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     payload = await cm.get_screen()
@@ -291,6 +602,7 @@ async def screen_read(annotate_cursor: bool = False, include_cells: bool = False
                       "get only new output (start with since=0). This captures "
                       "fast-scrolling output (compilers, DIR, build logs) that "
                       "a screen snapshot would miss.")
+@_box_op()
 async def console_read(since: int = 0, max_bytes: int = 0, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     max_len = max_bytes if max_bytes > 0 else (cm.chunk_max or 1024)
@@ -318,6 +630,7 @@ _KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
                       "reaches games and full-screen apps that bypass the BIOS. "
                       "Keys are paced at ~human speed in buffer-safe batches; pass "
                       "delay_ms to change the per-key rate (0 = send all at once).")
+@_box_op()
 async def keys_send(keys: str, method: str = "bios",
                     delay_ms: float | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
@@ -338,6 +651,7 @@ async def keys_send(keys: str, method: str = "bios",
                       "-- for games / held keys. key is a name like 'Up', 'Left', "
                       "'Space', 'Ctrl', or a single character. Release it with "
                       "key_up. (8042 controller; needs the box to accept cmd 0xD2.)")
+@_box_op()
 async def key_down(key: str, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     n = await cm.send_keys_raw(keymap.key_make(key))
@@ -347,6 +661,7 @@ async def key_down(key: str, machine: MachineArg = None) -> dict:
 @mcp.tool(name="key_up",
           description="Release a key previously held with key_down (hardware "
                       "injection). key as in key_down.")
+@_box_op()
 async def key_up(key: str, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     n = await cm.send_keys_raw(keymap.key_break(key))
@@ -381,6 +696,7 @@ def _host_path(p: str, must_exist: bool = False) -> str:
                       "BRIDGE HOST instead -- bytes bypass the model context and the "
                       "transfer is verified end-to-end (CRC-32) with retry; the "
                       "result is metadata only (size, crc32, sha256), no content.")
+@_box_op()
 async def file_read(path: str, offset: int = 0, length: int = -1,
                     encoding: str = "text", dest_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
@@ -405,6 +721,7 @@ async def file_read(path: str, offset: int = 0, length: int = -1,
                       "file from the BRIDGE HOST straight to the box instead "
                       "(overwrites; bytes bypass the model context; verified "
                       "end-to-end with CRC-32 + retry); data is then ignored.")
+@_box_op(critical=True)
 async def file_write(path: str, data: str = "", mode: str = "overwrite",
                      encoding: str = "text", src_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
@@ -424,6 +741,7 @@ async def file_write(path: str, data: str = "", mode: str = "overwrite",
                       "hashed too and {match: bool} is returned, so you can confirm "
                       "a DOS file and a host file are byte-identical. The agent "
                       "reads the whole file in a DOS-safe window.")
+@_box_op()
 async def file_hash(path: str, host_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     h = await cm.file_hash(path)
@@ -448,6 +766,7 @@ async def file_hash(path: str, host_path: str | None = None, machine: MachineArg
                       "'A:\\\\*.*', 'C:\\\\DOS\\\\*.EXE', or a drive root 'C:\\\\'. "
                       "Returns entries with name, size, attributes and mtime. "
                       "Hidden, system and subdirectory entries are included.")
+@_box_op()
 async def dir_list(path: str, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     if path.endswith("\\") or path.endswith(":"):
@@ -460,6 +779,7 @@ async def dir_list(path: str, machine: MachineArg = None) -> dict:
           description="Stat a single file or directory on the DOS filesystem "
                       "out-of-band. Give an exact path (e.g. 'C:\\\\FOO.TXT'). "
                       "Returns {exists, entry:{name,size,attr,mtime,is_dir,...}}.")
+@_box_op()
 async def file_stat(path: str, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     entries = await cm.list_dir(path)
@@ -472,6 +792,7 @@ async def file_stat(path: str, machine: MachineArg = None) -> dict:
                       "Pass hidden/system/readonly/archive as true to set, false "
                       "to clear, or omit to leave unchanged. Returns the resulting "
                       "attributes.")
+@_box_op()
 async def file_setattr(path: str, hidden: bool | None = None,
                        system: bool | None = None, readonly: bool | None = None,
                        archive: bool | None = None, machine: MachineArg = None) -> dict:
@@ -532,6 +853,7 @@ def _hexdump(data: bytes, base: int) -> str:
                       "hex string ('B800:0000'), or a hex string. Returns the bytes "
                       "as hex (or base64 if encoding='base64'). E.g. read the BIOS "
                       "data area, video RAM, or ROMs.")
+@_box_op()
 async def mem_read(address, length: int, encoding: str = "hex", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     addr = _parse_addr(address)
@@ -547,6 +869,7 @@ async def mem_read(address, length: int, encoding: str = "hex", machine: Machine
                       "corrupt DOS/the agent or crash the box -- it is an unguarded "
                       "hardware/debug poke. address as in mem_read; data is hex "
                       "(or base64 if encoding='base64').")
+@_box_op(critical=True)
 async def mem_write(address, data: str, encoding: str = "hex", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     addr = _parse_addr(address)
@@ -561,6 +884,7 @@ async def mem_write(address, data: str, encoding: str = "hex", machine: MachineA
           description="Hex + ASCII dump of DOS memory, DEBUG 'D'-style (16 bytes "
                       "per row). address as in mem_read; length defaults to 128. "
                       "Returns {text} ready to read, plus the raw hex.")
+@_box_op()
 async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     addr = _parse_addr(address)
@@ -575,6 +899,7 @@ async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> di
           description="Read an I/O port (IN instruction). width 1 (byte) or 2 "
                       "(word). Returns the value. Reading some ports has side "
                       "effects -- know the hardware.")
+@_box_op()
 async def io_in(port: int, width: int = 1, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     val = await cm.io_in(port, width)
@@ -585,6 +910,7 @@ async def io_in(port: int, width: int = 1, machine: MachineArg = None) -> dict:
           description="Write an I/O port (OUT instruction). width 1 (byte) or 2 "
                       "(word). DANGER: writing ports reprograms hardware (PIC, "
                       "PIT, disk, video, ...) and can hang/damage the box.")
+@_box_op()
 async def io_out(port: int, value: int, width: int = 1, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     await cm.io_out(port, value, width)
@@ -595,6 +921,7 @@ async def io_out(port: int, value: int, width: int = 1, machine: MachineArg = No
           description="Warm-boot the DOS box; it reloads COMRADE.EXE from "
                       "AUTOEXEC and the bridge auto-reconnects. Running programs "
                       "are lost.")
+@_box_op()
 async def reboot(machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     await cm.reboot()
@@ -635,6 +962,7 @@ async def _wait_for_reboot(cm, timeout: float):
                       "agent to come back -- reporting old vs new version. DANGER: "
                       "a broken build leaves the box needing physical recovery "
                       "(the .BAK helps); test the build under QEMU first.")
+@_box_op(critical=True)
 async def update_agent(host_path: str | None = None,
                        dos_path: str = "C:\\COMRADE.EXE", backup: bool = True,
                        timeout: float = 90.0, machine: MachineArg = None) -> dict:
@@ -685,6 +1013,7 @@ def _exe_version(path: str):
                       "embedded in the binary on the bridge host (default "
                       "dist/COMRADE.EXE). Returns {running, available, "
                       "update_available}. Apply with update_agent.")
+@_box_op()
 async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
@@ -701,6 +1030,7 @@ async def check_update(host_path: str | None = None, machine: MachineArg = None)
                       "its console output. Polls the output stream until it "
                       "goes idle or the timeout elapses. Requires a shell "
                       "prompt (COMMAND.COM) to be the foreground program.")
+@_box_op()
 async def run_command(command: str, timeout: float = 30.0,
                       idle_ms: int = 700, machine: MachineArg = None) -> dict:
     cm = _cm(machine)

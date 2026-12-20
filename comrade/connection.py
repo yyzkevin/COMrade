@@ -153,10 +153,16 @@ class ConnectionManager:
                     await task
                 except (asyncio.CancelledError, Exception):  # cleanup: swallow either
                     pass
-        if self._writer:
+        writer, self._writer, self._reader = self._writer, None, None
+        if writer:
+            # Drop the writer first so any request still in flight fails at once
+            # ("serial stream not open") instead of waiting out op_timeout, then
+            # wait for the port to really close: whoever takes the link next
+            # opens it exclusive (TIOCEXCL) and would otherwise hit EBUSY.
             try:
-                self._writer.close()
-            except Exception:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+            except Exception:  # noqa: BLE001 — cleanup: a slow or failed close is not fatal
                 pass
 
     def _check_alive(self):
