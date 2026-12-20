@@ -78,6 +78,21 @@ async def test_bootstrap_with_the_printable_loader():
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_with_a_bare_drive_prompt():
+    # DOS before 6 shows just "A>" unless PROMPT $P$G is set: still a prompt, and the install lands on A:.
+    cm, dos = await _console_link(has_debug=False, prompt="A>")
+    try:
+        assert cm.console_mode and cm.status()["console_prompt"] == "A>"
+        res = await bootstrap.bootstrap(cm, EXE, window=8)
+        assert res["method"] == "loader"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert cm.connected.is_set()
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
 async def test_loader_resends_after_a_lost_character():
     # Lose one byte in the middle of the payload stream (after the loader has been typed in).
     loader_chars = sum(map(len, printable.build())) + 200

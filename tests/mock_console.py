@@ -19,8 +19,9 @@ from x86mini import Cpu
 
 
 class MockConsoleDos(MockDos):
-    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), **kw):
+    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), prompt: str = "C:\\>", **kw):
         super().__init__(*a, **kw)
+        self.prompt_text = prompt        # "C:\\>" ($P$G) or a bare "A>" (older DOS with PROMPT unset)
         self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
         self.prog_in: asyncio.Queue | None = None
         self.programs_run: list[str] = []
@@ -73,7 +74,7 @@ class MockConsoleDos(MockDos):
         self._writer.write(text.encode("latin-1"))
 
     def _prompt(self):
-        self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else "C:\\>"))
+        self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else self.prompt_text))
 
     async def _key(self, b: int):
         if b == 0x1B:                                  # ESC: drop the line
