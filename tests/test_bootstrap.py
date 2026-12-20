@@ -221,21 +221,61 @@ async def test_bootstrap_recovers_a_box_left_inside_copy_con():
 
 
 @pytest.mark.asyncio
-async def test_auto_uses_debug_first():
+async def test_auto_sends_the_loader_with_copy_com_first():
     cm, dos = await _console_link()
     try:
-        res = await bootstrap.bootstrap(cm, EXE[:3000], window=8)
-        assert res["method"] == "debug"
-        assert "CLOAD.COM" not in dos.fs and dos.programs_run == []
+        res = await bootstrap.bootstrap(cm, EXE, window=8, agent_args="/B 9600")
+        assert res["method"] == "loader" and res["loader_via"] == "COPY COM"
+        assert dos.programs_run == ["CLOAD"]
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert bytes(dos.fs["CGO.BAT"]) == b"CTTY CON\r\nCOMRADE /COM1 /B 9600\r\n"   # written with ECHO
+        assert dos.loaded_with == "COMRADE /COM1 /B 9600"
     finally:
         await cm.stop()
         await dos.close()
 
 
 @pytest.mark.asyncio
-async def test_loader_says_so_when_copy_con_reads_the_keyboard():
-    # Real MS-DOS: after CTTY COM1, COPY CON still reads the PC's keyboard, so the serial side gets no echo.
+async def test_real_ms_dos_without_debug():
+    # Real MS-DOS after CTTY COM1: COPY CON reads the PC's keyboard. COPY COM1 and ECHO still work, so no DEBUG needed.
     cm, dos = await _console_link(has_debug=False, copycon_reads_keyboard=True)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, window=8)
+        assert res["loader_via"] == "COPY COM"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE and cm.connected.is_set()
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_com_resends_the_loader_when_bytes_are_lost():
+    cm, dos = await _console_link(has_debug=False)
+    try:
+        start = dos.received
+        dos.drop_at = {start + 120}                       # one loader byte lost while COPY COM1 reads it
+        res = await bootstrap.bootstrap(cm, EXE, window=8)
+        assert res["loader_via"] == "COPY COM"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_falls_back_to_debug_when_copy_com_does_not_work():
+    cm, dos = await _console_link(copy_com=False)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE[:3000], window=8)
+        assert res["method"] == "debug"
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_says_so_when_nothing_can_work():
+    cm, dos = await _console_link(has_debug=False, copy_com=False, copycon_reads_keyboard=True)
     try:
         with pytest.raises(bootstrap.BootstrapError, match="own keyboard"):
             await bootstrap.bootstrap(cm, EXE, window=8)

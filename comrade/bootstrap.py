@@ -150,13 +150,62 @@ async def _install_with_debug(cm, con, exe: bytes, say):
     return {"method": "debug", "lines_typed": total}
 
 
-async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10.0):
-    """Type the printable loader in with COPY CON, run it, and stream the EXE to it as letters,
-    one ack per 8 bytes so the sender never gets ahead of DOS."""
+async def _dir_size(con, name: str):
+    """The size DIR shows for `name`, or None if it can't be read."""
+    out = await con.command(f"DIR {name}")
+    base, _, ext = name.partition(".")
+    m = re.search(rf"{base}\s+{ext}\s+([\d,.]+)\s", out, re.I)
+    return int(re.sub(r"[,.]", "", m.group(1))) if m else None
+
+
+async def _send_loader_with_copy_com(cm, con, lines, com: int, say):
+    """COPY COMn CLOAD.COM reads the serial port itself, raw: it works on real MS-DOS, where COPY CON reads the
+    keyboard. Nothing is echoed, so the bytes go slowly (DOS reads the port through the BIOS, one byte at a time,
+    with no buffer) and DIR checks the size. False if this DOS can't do it."""
+    body = "".join(t + "\r\n" for t in lines).encode("latin-1")
+    for attempt, gap in enumerate((0.004, 0.012, 0.03)):
+        say(f"sending a {len(body)}-byte loader with COPY COM{com}" + (" (slower)" if attempt else ""))
+        await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
+        await con.line(f"COPY COM{com} CLOAD.COM", None)
+        await asyncio.sleep(0.15)                  # COPY opens the port; start before the BIOS read times out
+        start = cm.console_pos
+        for b in body:
+            await cm.console_write(bytes([b]))
+            await asyncio.sleep(gap)
+        await cm.console_write(b"\x1a")
+        try:
+            await cm.console_wait(PROMPT, start, 15.0)
+        except TimeoutError:
+            text = cm.console_text(start)
+            if re.search(r"abort|retry|fail", text, re.I):     # "Read fault error reading device COM1": give up
+                await cm.console_write(b"F")
+                await asyncio.sleep(0.5)
+                await cm.console_write(b"A")
+            await cm.console_write(b"\x1a\r")
+            try:
+                await cm.console_wait(PROMPT, start, 5.0)
+            except TimeoutError:
+                return False
+            continue
+        out = cm.console_text(start)
+        if not re.search(r"1\s+file", out, re.I):
+            if re.search(r"invalid|not found|bad command|cannot", out, re.I):
+                return False
+            continue
+        size = await _dir_size(con, "CLOAD.COM")
+        if size is None or size in (len(body), len(body) + 1):   # COPY may add a closing Ctrl-Z
+            return True
+        say(f"the loader arrived as {size} bytes, not {len(body)}: some were lost")
+    return False
+
+
+async def _install_with_copy_con(cm, con, exe: bytes, say, ack_timeout: float = 10.0):
+    """Type the printable loader in with COPY CON (only where COPY CON reads the serial console), then run it."""
     if len(exe) > printable.MAX_PAYLOAD:
         raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
     lines = printable.build("COMRADE.EXE")
-    say(f"typing a {sum(map(len, lines))}-character loader in with COPY CON")
+    await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
+    say(f"typing the {sum(map(len, lines))}-character loader in with COPY CON")
     await con.line("COPY CON CLOAD.COM", None)
     # On real MS-DOS, CTTY moves the standard handles only: COPY CON still reads the PC's own keyboard, so nothing
     # typed here is echoed. Say so at once instead of retrying.
@@ -175,7 +224,11 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
     out = await con.line("\x1a", PROMPT, 15.0, copycon=True)
     if not re.search(r"1\s+file", out, re.I):
         raise BootstrapError(f"COPY CON didn't save the loader: {out.strip()[:120]!r}")
+    return await _run_loader(cm, con, exe, say, ack_timeout, via="COPY CON")
 
+
+async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "COPY COM"):
+    """Run CLOAD.COM and stream the EXE to it as letters, one ack per 8 bytes so the sender never gets ahead."""
     data = printable.encode(exe)
     for attempt in range(2):
         await con._type_exact("CLOAD")
@@ -215,7 +268,8 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
                                  "pick a writable directory)")
         await cm.console_wait(PROMPT, end, 20.0)
         await con.command("DEL CLOAD.COM")
-        return {"method": "loader", "loader_chars": sum(map(len, lines))}
+        return {"method": "loader", "loader_via": via,
+                "loader_chars": sum(map(len, printable.build("COMRADE.EXE")))}
 
 
 async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", directory: str = "",
@@ -254,27 +308,40 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
             if re.search(r"invalid|not found", out, re.I):
                 raise BootstrapError(f"can't change to {directory!r}: {out.strip()[:120]!r}")
 
-    # DEBUG first: it reads the serial console on every DOS. The COPY CON loader is for a DOS without DEBUG, and
-    # works only where COPY CON reads the serial console too (not real MS-DOS, where it reads the keyboard).
+    # 1. The printable loader through COPY COMn: about a minute and a half at 9600 baud, no DEBUG needed, and it
+    #    reads the port itself (on real MS-DOS, CTTY moves only the standard handles: COPY CON reads the keyboard).
+    # 2. DEBUG: reads the serial console on every DOS that has it; a few minutes at 9600.
+    # 3. The loader through COPY CON: only where COPY CON reads the serial console (it checks first).
     how = None
-    if method in ("auto", "debug"):
+    if method in ("auto", "loader"):
+        if len(exe) > printable.MAX_PAYLOAD:
+            raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
+        if await _send_loader_with_copy_com(cm, con, printable.build("COMRADE.EXE"), com, say):
+            try:
+                how = await _run_loader(cm, con, exe, say, ack_timeout)
+            except BootstrapError as exc:
+                if method == "loader":
+                    raise
+                say(f"the loader didn't work ({exc}); trying DEBUG")
+        else:
+            say(f"COPY COM{com} didn't work on this DOS; trying DEBUG")
+    if how is None and method in ("auto", "debug"):
         try:
             how = await _install_with_debug(cm, con, exe, say)
         except NoDebug:
             if method == "debug":
                 raise
-            say("no DEBUG on this DOS; trying the COPY CON loader")
+            say("no DEBUG on this DOS; trying COPY CON")
     if how is None:
-        how = await _install_with_loader(cm, con, exe, say, ack_timeout)
+        how = await _install_with_copy_con(cm, con, exe, say, ack_timeout)
     d = ""                                             # we're in the target directory now
 
-    # A batch file gives the console back to the keyboard and loads the agent on the same port.
+    # A batch file gives the console back to the keyboard and loads the agent on the same port. Written with ECHO:
+    # COPY CON would read the PC's keyboard on real MS-DOS.
     load = f"{d}COMRADE /COM{com}" + (f" {agent_args.strip()}" if agent_args.strip() else "")
     say("writing CGO.BAT")
-    await con.line(f"COPY CON {d}CGO.BAT", None)
-    await con.line("CTTY CON", None)
-    await con.line(load, None)
-    await con.line("\x1a", PROMPT, 15.0)                 # Ctrl-Z ends COPY CON
+    await con.command(f"ECHO CTTY CON>{d}CGO.BAT")
+    await con.command(f"ECHO {load}>>{d}CGO.BAT")
 
     say(f"starting it: {load}")
     await con._type_exact(f"{d}CGO")

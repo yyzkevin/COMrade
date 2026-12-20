@@ -218,14 +218,15 @@ No floppy, no network, no way to copy files over? COMRADE can install itself thr
    speed must match the bridge's `--baud` or `@BAUD`).
 3. `machines_list` now shows the machine in `console` mode. Ask the agent to run `bootstrap_agent`.
 
-The bridge types COMRADE.EXE in as a DEBUG script (DEBUG ships with MS-DOS 2-6.22, PC DOS, Windows 9x and
-FreeDOS; a few minutes at 9600 baud). Only on a DOS without DEBUG does it type a ~500-character loader in with
-`COPY CON CLOAD.COM` instead: 8086 machine code made only of printable characters (`comrade/printable.py`) that
-patches the rest of itself in memory, then receives COMRADE.EXE as text (two letters per byte) with an
-acknowledgement every 8 bytes, about a minute for 32 KB at 9600 baud. That needs a DOS whose COPY CON reads the
-serial console: on real MS-DOS, CTTY moves only the standard handles, so COPY CON still reads the PC's keyboard,
-and the bridge says so and stops. Every typed character is checked against DOS's echo, and a lost byte means the
-line or the transfer is sent again. Then a two-line `CGO.BAT` hands the console back to the
+The bridge sends a ~600-byte loader with `COPY COM1 CLOAD.COM`: DOS reads the port itself, raw, until a Ctrl-Z.
+It's 8086 machine code made only of printable characters (`comrade/printable.py`) that patches the rest of itself
+in memory, then receives COMRADE.EXE as text (two letters per byte) with an acknowledgement every 8 bytes, so the
+sender never overruns the UART. About a minute and a half for 36 KB at 9600 baud, and no DEBUG needed. Nothing is
+echoed while COPY reads the port, so the loader goes slowly (DOS reads it through the BIOS, one byte at a time) and
+DIR checks its size; a short file is sent again, slower. If COPY COM1 doesn't work, the bridge types the EXE in as a
+DEBUG script (a few minutes at 9600), and without DEBUG it tries `COPY CON`, which only works where COPY CON reads
+the serial console: on real MS-DOS, CTTY moves only the standard handles, so COPY CON still reads the PC's
+keyboard. Every typed character is checked against DOS's echo. Then a two-line `CGO.BAT`, written with ECHO, hands the console back to the
 keyboard (`CTTY CON`) and loads `COMRADE /COMn` on the same port. COMRADE says HELLO, and the bridge checks the
 installed file's CRC. The EXE it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the
 package.
