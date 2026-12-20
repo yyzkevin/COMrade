@@ -218,12 +218,14 @@ No floppy, no network, no way to copy files over? COMRADE can install itself thr
    speed must match the bridge's `--baud` or `@BAUD`).
 3. `machines_list` now shows the machine in `console` mode. Ask the agent to run `bootstrap_agent`.
 
-The bridge types a ~500-character loader in with `COPY CON CLOAD.COM`. It's 8086 machine code made only of
-printable characters (`comrade/printable.py`): it patches the rest of itself in memory, then receives
-COMRADE.EXE as text (two letters per byte) with an acknowledgement every 8 bytes, so the sender never overruns
-the UART, and writes it out. About a minute for 32 KB at 9600 baud. If that fails, it falls back to typing the
-EXE in as a DEBUG script (slower; needs DEBUG). Every typed character is checked against DOS's echo, and a lost
-byte means the line or the transfer is sent again. Then a two-line `CGO.BAT` hands the console back to the
+The bridge types COMRADE.EXE in as a DEBUG script (DEBUG ships with MS-DOS 2-6.22, PC DOS, Windows 9x and
+FreeDOS; a few minutes at 9600 baud). Only on a DOS without DEBUG does it type a ~500-character loader in with
+`COPY CON CLOAD.COM` instead: 8086 machine code made only of printable characters (`comrade/printable.py`) that
+patches the rest of itself in memory, then receives COMRADE.EXE as text (two letters per byte) with an
+acknowledgement every 8 bytes, about a minute for 32 KB at 9600 baud. That needs a DOS whose COPY CON reads the
+serial console: on real MS-DOS, CTTY moves only the standard handles, so COPY CON still reads the PC's keyboard,
+and the bridge says so and stops. Every typed character is checked against DOS's echo, and a lost byte means the
+line or the transfer is sent again. Then a two-line `CGO.BAT` hands the console back to the
 keyboard (`CTTY CON`) and loads `COMRADE /COMn` on the same port. COMRADE says HELLO, and the bridge checks the
 installed file's CRC. The EXE it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the
 package.

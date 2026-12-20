@@ -19,8 +19,10 @@ from x86mini import Cpu
 
 
 class MockConsoleDos(MockDos):
-    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), prompt: str = "C:\\>", **kw):
+    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), prompt: str = "C:\\>",
+                 copycon_reads_keyboard: bool = False, **kw):
         super().__init__(*a, **kw)
+        self.copycon_reads_keyboard = copycon_reads_keyboard   # real MS-DOS: CTTY doesn't reach COPY CON
         self.prompt_text = prompt        # "C:\\>" ($P$G) or a bare "A>" (older DOS with PROMPT unset)
         self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
         self.prog_in: asyncio.Queue | None = None
@@ -77,6 +79,8 @@ class MockConsoleDos(MockDos):
         self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else self.prompt_text))
 
     async def _key(self, b: int):
+        if self.mode == "copycon" and self.copycon_reads_keyboard:
+            return                                     # COPY CON is reading the keyboard: the serial line is ignored
         if b == 0x1B:                                  # ESC: drop the line
             self.line.clear()
             self._out("\\\r\n")
