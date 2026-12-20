@@ -21,10 +21,11 @@ import logging
 import re
 
 from . import printable
+from .connection import PROMPT_PATTERN, PROMPT_RE
 
 log = logging.getLogger("comrade.bootstrap")
 
-PROMPT = re.compile(rb"[A-Za-z]:\\[^\r\n>]{0,64}>\s*$")   # COMMAND.COM prompt at the end of the text
+PROMPT = PROMPT_RE                                         # COMMAND.COM prompt at the end of the text
 DEBUG_PROMPT = re.compile(rb"\n-$")                          # DEBUG's "-" prompt at the end of the text
 BYTES_PER_LINE = 24        # "E XXXX" + 24 x " HH" = 79 characters, well inside DOS's 127-char line
 
@@ -104,7 +105,7 @@ class Console:
 
 async def _install_with_debug(cm, con, exe: bytes, say):
     say("checking for DEBUG")
-    out = await con.line("DEBUG", re.compile(rb"(\n-$)|([A-Za-z]:\\[^\r\n>]{0,64}>\s*$)"), 15.0)
+    out = await con.line("DEBUG", re.compile(rb"(\n-$)|(" + PROMPT_PATTERN + rb")"), 15.0)
     if not out.rstrip().endswith("-"):
         raise BootstrapError("this DOS has no DEBUG command. "
                              f"DOS said: {out.strip()[:120]!r}")
@@ -153,7 +154,7 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
         await con._type_exact("CLOAD")
         start = cm.console_pos
         await cm.console_write(b"\r")
-        end, got = await cm.console_wait(re.compile(rb"\x06|[A-Za-z]:\\[^\r\n>]{0,64}>\s*$"), start, 20.0)
+        end, got = await cm.console_wait(re.compile(rb"\x06|" + PROMPT_PATTERN), start, 20.0)
         if got != "\x06":
             raise BootstrapError(f"the loader didn't start: {cm.console_text(start).strip()[:120]!r}")
         say(f"sending COMRADE.EXE ({len(exe)} bytes)")
