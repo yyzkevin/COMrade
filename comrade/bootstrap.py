@@ -134,6 +134,31 @@ async def _install_with_debug(cm, con, exe: bytes, say):
     return {"method": "debug", "lines_typed": total}
 
 
+async def _install_with_device_copy(cm, con, exe: bytes, com: int, say, baud: int = 9600):
+    """DOSBox-X: COPY straight from the serial port. Its CTTY only moves the standard handles, so COPY CON still
+    reads the DOSBox-X keyboard, not the serial line; but it reads COMn as a raw (binary) device and stops after
+    a second with nothing coming in. So the EXE goes across as-is, at full line speed, with no loader."""
+    say(f"DOSBox-X: copying COMRADE.EXE ({len(exe)} bytes) straight from COM{com}")
+    await con._type_exact(f"COPY COM{com} COMRADE.EXE")
+    pos = cm.console_pos
+    await cm.console_write(b"\r" + exe)            # the bytes wait in the line until COPY starts reading
+    secs = len(exe) * 10 / baud
+    try:
+        await cm.console_wait(PROMPT, pos, secs * 3 + 20)
+    except TimeoutError:
+        raise BootstrapError("COPY from the serial port didn't finish") from None
+    out = cm.console_text(pos)
+    if not re.search(r"1\s+file", out, re.I):
+        raise BootstrapError(f"COPY from COM{com} didn't save COMRADE.EXE: {out.strip()[-120:]!r}")
+    out = await con.command("DIR COMRADE.EXE")
+    m = re.search(r"COMRADE\s+EXE\s+([\d,.]+)", out, re.I)
+    size = int(re.sub(r"\D", "", m.group(1))) if m else -1
+    if size != len(exe):
+        raise BootstrapError(f"COMRADE.EXE came across as {size} bytes, not {len(exe)}: "
+                             "some bytes were lost or added on the serial line")
+    return {"method": "copy"}
+
+
 async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10.0):
     """Type the printable loader in with COPY CON, run it, and stream the EXE to it as letters,
     one ack per 8 bytes so the sender never gets ahead of DOS."""
@@ -218,7 +243,13 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
                 raise BootstrapError(f"can't change to {directory!r}: {out.strip()[:120]!r}")
 
     how = None
-    if method in ("auto", "loader"):
+    if method in ("auto", "copy"):
+        ver = await con.command("VER")
+        if "DOSBOX" in ver.upper():
+            how = await _install_with_device_copy(cm, con, exe, com, say)
+        elif method == "copy":
+            raise BootstrapError("method='copy' is only for DOSBox-X (VER doesn't say DOSBox here)")
+    if how is None and method in ("auto", "loader"):
         try:
             how = await _install_with_loader(cm, con, exe, say, ack_timeout)
         except BootstrapError as exc:
@@ -232,10 +263,9 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
     # A batch file gives the console back to the keyboard and loads the agent on the same port.
     load = f"{d}COMRADE /COM{com}" + (f" {agent_args.strip()}" if agent_args.strip() else "")
     say("writing CGO.BAT")
-    await con.line(f"COPY CON {d}CGO.BAT", None)
-    await con.line("CTTY CON", None)
-    await con.line(load, None)
-    await con.line("\x1a", PROMPT, 15.0)                 # Ctrl-Z ends COPY CON
+    # ECHO rather than COPY CON: on DOSBox-X, COPY CON reads its keyboard even after CTTY.
+    await con.command(f"ECHO CTTY CON>{d}CGO.BAT")
+    await con.command(f"ECHO {load}>>{d}CGO.BAT")
 
     say(f"starting it: {load}")
     await con._type_exact(f"{d}CGO")

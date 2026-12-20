@@ -93,6 +93,33 @@ async def test_loader_resends_after_a_lost_character():
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_on_dosbox_x_copies_from_the_port():
+    # DOSBox-X: COPY CON would read its keyboard, so the EXE is COPYed raw from COM2 instead.
+    cm, dos = await _console_link(has_debug=False, dosbox_x=True)
+    try:
+        res = await bootstrap.bootstrap(cm, EXE, com=2, window=8)
+        assert res["method"] == "copy"
+        assert dos.programs_run == []
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+        assert bytes(dos.fs["CGO.BAT"]) == b"CTTY CON\r\nCOMRADE /COM2\r\n"
+        assert dos.loaded_with == "COMRADE /COM2"
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_dosbox_x_copy_notices_a_lost_byte():
+    cm, dos = await _console_link(has_debug=False, dosbox_x=True, drop_at={400})
+    try:
+        with pytest.raises(bootstrap.BootstrapError, match="bytes, not"):
+            await bootstrap.bootstrap(cm, EXE, window=8)
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_with_debug():
     cm, dos = await _console_link()
     try:

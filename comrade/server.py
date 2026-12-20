@@ -547,8 +547,10 @@ async def link_release(machine: MachineArg = None) -> dict:
           description="Install and start COMRADE.EXE on a DOS machine that only has a plain DOS "
                       "prompt on its serial port -- no disk or network access needed. First, on "
                       "the DOS machine: MODE COM1:9600,N,8,1 then CTTY COM1 (your port and speed; "
-                      "the bridge's link must use the same speed). machines_list then shows the "
-                      "machine in 'console' mode. By default (method='auto') it types a ~500-character "
+                      "the bridge's link must use the same speed; DOSBox-X has no MODE and needs only "
+                      "CTTY COM1). machines_list then shows the machine in 'console' mode. On DOSBox-X "
+                      "(method='auto' checks VER) it simply COPYs the EXE from the serial port, since "
+                      "DOSBox-X reads COMn as a raw device. Elsewhere (method='auto') it types a ~500-character "
                       "printable loader in with COPY CON (works on any DOS), runs it, and sends the EXE "
                       "to it as text with an acknowledgement every 8 bytes (about a minute at 9600 "
                       "baud for 32 KB); if that fails it falls back to typing the EXE in with DEBUG "
@@ -568,8 +570,8 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
         exe = f.read()
     if not 1 <= com <= 4:
         raise ValueError("com is 1-4")
-    if method not in ("auto", "loader", "debug"):
-        raise ValueError("method is auto, loader or debug")
+    if method not in ("auto", "copy", "loader", "debug"):
+        raise ValueError("method is auto, copy, loader or debug")
     args = agent_args
     if m.spec["transport"] == "serial" and "/b" not in args.lower():
         args = f"{args} /B {m.spec['baud']}".strip()    # keep the speed the bridge is using

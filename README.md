@@ -228,6 +228,11 @@ keyboard (`CTTY CON`) and loads `COMRADE /COMn` on the same port. COMRADE says H
 installed file's CRC. The EXE it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the
 package.
 
+DOSBox-X is different: its `CTTY` only moves the standard handles, so `COPY CON` there still reads the DOSBox-X
+keyboard. But it reads `COMn` as a raw device and stops after a second of silence, so on DOSBox-X (`VER` says so)
+the bridge simply runs `COPY COM1 COMRADE.EXE`, sends the EXE as-is, and checks its size with `DIR`. `CGO.BAT` is
+written with `ECHO ... >` everywhere, for the same reason.
+
 While a bare DOS prompt is on the line, the bridge stops sending its PING probes (they would be typed at the
 prompt), and `dos_status` says so.
 

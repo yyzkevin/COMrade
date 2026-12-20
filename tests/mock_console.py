@@ -19,8 +19,15 @@ from x86mini import Cpu
 
 
 class MockConsoleDos(MockDos):
-    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), **kw):
+    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), dosbox_x: bool = False,
+                 copy_gap: float = 0.3, **kw):
         super().__init__(*a, **kw)
+        # DOSBox-X: VER says so; CTTY only moves the standard handles, so COPY CON reads its keyboard (here:
+        # nothing ever arrives); COPY COMn reads the port raw until it's been quiet a moment (1 s on DOSBox-X).
+        self.dosbox_x = dosbox_x
+        self.copy_gap = copy_gap
+        self.dev_buf = bytearray()
+        self.dev_timer = None
         self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
         self.prog_in: asyncio.Queue | None = None
         self.programs_run: list[str] = []
@@ -61,6 +68,12 @@ class MockConsoleDos(MockDos):
                     if self.mode == "program":
                         self.prog_in.put_nowait(b)          # a running .COM reads stdin itself (no echo)
                         continue
+                    if self.mode == "devcopy":
+                        self.dev_buf.append(b)
+                        self._arm_devcopy()
+                        continue
+                    if self.mode == "keyboard_copy":         # DOSBox-X COPY CON: waiting on its own keyboard
+                        continue
                     await self._key(b)
                     if self.mode == "agent":
                         break
@@ -73,7 +86,8 @@ class MockConsoleDos(MockDos):
         self._writer.write(text.encode("latin-1"))
 
     def _prompt(self):
-        self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else "C:\\>"))
+        self._out("-" if self.mode == "debug" else
+                  ("" if self.mode in ("copycon", "devcopy", "keyboard_copy") else "C:\\>"))
 
     async def _key(self, b: int):
         if b == 0x1B:                                  # ESC: drop the line
@@ -144,7 +158,36 @@ class MockConsoleDos(MockDos):
                 return
             self.fs[m.group(2)] = self.fs.pop(m.group(1))
             return
+        if up == "VER":
+            self._out("\r\nDOSBox-X version 2025.02.01 SDL2. Reported DOS version 7.10.\r\n" if self.dosbox_x
+                      else "\r\nMS-DOS Version 6.22\r\n")
+            return
+        m = re.fullmatch(r"ECHO (.*?)(>>?)(\S+)", cmd, re.I)
+        if m:
+            text, op, name = m.group(1).rstrip(), m.group(2), m.group(3).upper()
+            old = self.fs.get(name, bytearray()) if op == ">>" else bytearray()
+            self.fs[name] = bytearray(old) + (text + "\r\n").encode("latin-1")
+            return
+        m = re.fullmatch(r"DIR (\S+)", up)
+        if m:
+            f = self.fs.get(m.group(1))
+            if f is None:
+                self._out("File not found\r\n")
+            else:
+                base, _, ext = m.group(1).partition(".")
+                self._out(f"\r\n{base:<8} {ext:<3} {len(f):>10,} 12-20-26  3:00a\r\n        1 file(s)\r\n")
+            return
+        m = re.fullmatch(r"COPY (COM\d) (\S+)", up)
+        if m and self.dosbox_x:
+            self.mode = "devcopy"
+            self.copy_target = m.group(2)
+            self.dev_buf = bytearray()
+            self._arm_devcopy()
+            return
         m = re.fullmatch(r"COPY CON (\S+)", up)
+        if m and self.dosbox_x:
+            self.mode = "keyboard_copy"
+            return
         if m:
             self.mode = "copycon"
             self.copy_target = m.group(1)
@@ -174,6 +217,17 @@ class MockConsoleDos(MockDos):
                         self.cols, self.rows, self.chunk_max, self.machine))
             return
         self._out("Bad command or file name\r\n")
+
+    def _arm_devcopy(self):
+        if self.dev_timer:
+            self.dev_timer.cancel()
+        self.dev_timer = asyncio.get_running_loop().call_later(self.copy_gap, self._end_devcopy)
+
+    def _end_devcopy(self):
+        self.fs[self.copy_target] = bytearray(self.dev_buf)
+        self.mode = "command"
+        self._out("        1 File(s) copied.\r\n\r\n")
+        self._prompt()
 
     async def _run_program(self, image: bytes):
         async def getc():
