@@ -216,9 +216,18 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
         d += "\\"
 
     # A clean prompt: ESC cancels any half-typed line (e.g. bytes left in the UART), CR asks for a prompt.
-    start = cm.console_pos
-    await cm.console_write(b"\x1b\r")
-    await cm.console_wait(PROMPT, start, 10.0)
+    # An earlier attempt cut off midway can leave DOS inside COPY CON (Ctrl-Z ends it) or DEBUG (Q quits it).
+    for nudge in (b"\x1b\r", b"\x1b\x1a\r", b"\x1bQ\r"):
+        start = cm.console_pos
+        await cm.console_write(nudge)
+        try:
+            await cm.console_wait(PROMPT, start, 5.0)
+            break
+        except TimeoutError:
+            pass
+    else:
+        raise BootstrapError("no DOS prompt came back on the serial console: on the DOS machine check it's at a "
+                             "prompt after CTTY COMn")
 
     if d:
         drive, rest = (d[:2], d[2:]) if d[1:2] == ":" else ("", d)

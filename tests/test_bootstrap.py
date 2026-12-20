@@ -203,3 +203,18 @@ async def test_loader_survives_a_lost_character_while_typing_it_in():
     finally:
         await cm.stop()
         await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_recovers_a_box_left_inside_copy_con():
+    # An earlier attempt cut off while typing the loader leaves DOS inside COPY CON: Ctrl-Z gets the prompt back.
+    cm, dos = await _console_link(has_debug=False)
+    try:
+        await cm.console_write(b"COPY CON STUCK.TXT\r")
+        await asyncio.sleep(0.2)
+        res = await bootstrap.bootstrap(cm, EXE, window=8)
+        assert res["method"] == "loader"
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE
+    finally:
+        await cm.stop()
+        await dos.close()
