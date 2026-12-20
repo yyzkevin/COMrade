@@ -41,6 +41,13 @@
 #define OUTBUF_SZ 4300u            /* one max frame (80x25 screen + overhead) */
 
 static uint8_t  inbuf[ INBUF_SZ ];               /* the serial link's parse buffer */
+
+/* A serial frame cut off by a dropped link is discarded once the line has been
+   silent this long, so that the next request is not taken for the rest of it.
+   Shorter than the bridge's 8 s request timeout.  (TCP needs no such rule: a
+   new connection drops a half-received frame, see link_reset.) */
+#define FRAME_GAP_TICKS  91u                     /* 5 s of 18.2 Hz BIOS ticks */
+static unsigned lastRxTick = 0;                 /* BIOS tick count (low word) */
 static uint8_t  outbuf[ OUTBUF_SZ ];
 
 /* Per-link parse buffers.  The network one is placed by agent.cpp (it reuses
@@ -500,6 +507,13 @@ void resident_set_net_inbuf( uint8_t __far *p, unsigned size )
 static void serial_service( void )
 {
   linkbuf *lb = &g_lb[ LINK_SERIAL ];
+  if ( serial_rx_count( ) ) {
+    /* The BIOS's count at 40:6Ch, not core_ticks(): that one only runs in
+       network mode. */
+    unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
+    if ( lb->len && now - lastRxTick > FRAME_GAP_TICKS ) lb->len = 0;
+    lastRxTick = now;
+  }
   while ( serial_rx_count( ) ) {
     int c;
     while ( lb->len < lb->cap && ( c = serial_rx_get( ) ) >= 0 ) lb->buf[ lb->len++ ] = (uint8_t)c;

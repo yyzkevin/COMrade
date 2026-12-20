@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import socket
 
 from . import protocol
@@ -106,6 +107,12 @@ def _tune_socket(writer: asyncio.StreamWriter):
         log.debug("could not tune TCP socket: %s", exc)
 
 
+# A bare DOS prompt on the line ("C:\\>", "A:\\DOS>") means the box's console has been redirected
+# to the serial port with CTTY instead of COMRADE running there.
+PROMPT_RE = re.compile(rb"[A-Za-z]:\\[^\r\n>]{0,64}>\s*$")
+CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap reads its echoes from here)
+
+
 class ConnectionManager:
     def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX,
                  liveness_timeout: float = 4.0):
@@ -126,6 +133,14 @@ class ConnectionManager:
         self._reconnect_task: asyncio.Task | None = None
         self._liveness_task: asyncio.Task | None = None
         self.drops = 0             # links torn down because the agent went silent
+        # Console mode: the line carries a plain DOS console (CTTY COMx), not COMRADE. While it does,
+        # we stop sending PING probes (they'd be typed at the DOS prompt) and keep the raw text instead.
+        self.console_mode = False
+        self.console_prompt: str | None = None
+        self._raw = bytearray()          # recent non-frame bytes from the line (while not connected)
+        self._raw_base = 0               # stream offset of _raw[0]
+        self._raw_event = asyncio.Event()
+        self._poked = False              # sent one ESC+CR to make a silent console show its prompt
 
     # ------------------------------------------------------------- lifecycle
 
@@ -159,6 +174,8 @@ class ConnectionManager:
             self._tx_crc = None                      # re-detect the box's format on this link
             self._reader_task = asyncio.create_task(self._reader_loop())
             log.info("serial stream open; probing the DOS agent")
+        if self.console_mode:
+            return False                             # a DOS prompt is on the line: don't type PINGs into it
         try:
             await self.probe(timeout=max(self.op_timeout, 6.0))
         except Exception as exc:  # noqa: BLE001
@@ -190,10 +207,16 @@ class ConnectionManager:
                     await task
                 except (asyncio.CancelledError, Exception):  # cleanup: swallow either
                     pass
-        if self._writer:
+        writer, self._writer, self._reader = self._writer, None, None
+        if writer:
+            # Drop the writer first so any request still in flight fails at once
+            # ("serial stream not open") instead of waiting out op_timeout, then
+            # wait for the port to really close: whoever takes the link next
+            # opens it exclusive (TIOCEXCL) and would otherwise hit EBUSY.
             try:
-                self._writer.close()
-            except Exception:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+            except Exception:  # noqa: BLE001 — cleanup: a slow or failed close is not fatal
                 pass
 
     def _check_alive(self):
@@ -236,6 +259,8 @@ class ConnectionManager:
                 data = await self._reader.read(4096)
                 if not data:
                     break
+                if not self.connected.is_set():
+                    self._note_raw(data)
                 self._framer.feed(data)
                 try:
                     frames = self._framer.frames()
@@ -263,17 +288,90 @@ class ConnectionManager:
         finally:
             self.connected.clear()
             self.hello = None
+            self.console_mode = False        # a fresh stream is re-examined from scratch
+            self._poked = False
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError("serial stream closed"))
             self._pending.clear()
             self._schedule_reconnect()        # the link dropped -> try to bring it back
 
+    # ------------------------------------------------------------- console mode
+
+    def _note_raw(self, data: bytes):
+        """Keep bytes seen while COMRADE isn't connected, and spot a bare DOS prompt."""
+        self._raw += data
+        if len(self._raw) > CONSOLE_BUF_MAX:
+            cut = len(self._raw) - CONSOLE_BUF_MAX
+            del self._raw[:cut]
+            self._raw_base += cut
+        self._raw_event.set()
+        if not self.console_mode:
+            tail = bytes(self._raw[-200:])
+            m = PROMPT_RE.search(tail)
+            if m:
+                self.console_mode = True
+                self.console_prompt = m.group(0).decode("latin-1").strip()
+                log.info("plain DOS console on the line (prompt %r): CTTY mode, not probing",
+                         self.console_prompt)
+                for fut in self._pending.values():       # an outstanding PING won't be answered
+                    if not fut.done():
+                        fut.set_exception(ConnectionError("a plain DOS console is on the line"))
+            elif not self._poked and sum(32 <= b < 127 for b in data) >= 3:
+                # Text but no prompt yet (e.g. DOS echoing our probe): ESC cancels the line and CR
+                # asks for a fresh prompt. Harmless to COMRADE, which ignores bytes outside frames.
+                self._poked = True
+                if self._writer is not None:
+                    self._writer.write(b"\x1b\r")
+
+    @property
+    def console_pos(self) -> int:
+        """Stream offset just past the last raw byte received."""
+        return self._raw_base + len(self._raw)
+
+    def console_text(self, since: int = 0) -> str:
+        start = max(0, since - self._raw_base)
+        return bytes(self._raw[start:]).decode("latin-1")
+
+    async def console_write(self, data: bytes):
+        if self._writer is None:
+            raise ConnectionError("serial stream not open")
+        self._writer.write(data)
+        await self._writer.drain()
+
+    async def console_wait(self, pattern, since: int, timeout: float) -> tuple[int, str]:
+        """Wait until raw text after stream offset `since` matches `pattern` (bytes regex or
+        literal bytes). Returns (offset just past the match, matched text)."""
+        rx = re.compile(re.escape(pattern)) if isinstance(pattern, bytes) else pattern
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while True:
+            start = max(0, since - self._raw_base)
+            m = rx.search(bytes(self._raw), start)
+            if m:
+                return self._raw_base + m.end(), m.group(0).decode("latin-1")
+            left = deadline - loop.time()
+            if left <= 0:
+                tail = self.console_text(since)[-120:]
+                raise TimeoutError(f"no {pattern!r} from the DOS console (last: {tail!r})")
+            self._raw_event.clear()
+            try:
+                await asyncio.wait_for(self._raw_event.wait(), left)
+            except asyncio.TimeoutError:
+                pass
+
+    def leave_console_mode(self):
+        """COMRADE is about to load: go back to probing for its HELLO."""
+        self.console_mode = False
+        self._poked = True
+        self._schedule_reconnect()
+
     def _handle_event(self, op: int, payload: bytes):
         if op == Op.HELLO:
             self.hello = protocol.unpack_hello(payload)
             if self.hello.get("chunk_max"):
                 self.chunk_max = self.hello["chunk_max"]
+            self.console_mode = False
             self.connected.set()
             log.info("HELLO: %s", self.hello)
 
@@ -631,5 +729,11 @@ class ConnectionManager:
             raise DosError(Status.BAD_ARGS, f"io_out width {width} unsupported")
 
     def status(self) -> dict:
-        return {"connected": self.connected.is_set(), "dos": self.hello,
-                "chunk_max": self.chunk_max, "silent_drops": self.drops}
+        mode = "comrade" if self.connected.is_set() else ("console" if self.console_mode else "waiting")
+        out = {"connected": self.connected.is_set(), "mode": mode, "dos": self.hello,
+               "chunk_max": self.chunk_max, "silent_drops": self.drops}
+        if self.console_mode:
+            out["console_prompt"] = self.console_prompt
+            out["hint"] = ("A plain DOS prompt (CTTY) is on this line, not COMRADE: "
+                           "bootstrap_agent can install and start COMRADE over it.")
+        return out

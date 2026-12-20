@@ -43,6 +43,8 @@ Each frame on the wire:
   resyncs. CRC-16 replaced the old 8-bit additive sum, which was blind to byte
   transpositions and ~1/256 of random corruption — letting real-link errors pass
   as silently-wrong data (notably file_read losing its last byte).
+- The agent drops a partial frame when the next byte comes after more than 5 s
+  of silence, so a request cut off by a lost link doesn't swallow the next one.
 - `reqId` correlates a reply to its request. `reqId == 0` marks an **unsolicited
   DOS→host event** (only `HELLO` today).
 - **Reply opcode = request opcode `| 0x80`.**

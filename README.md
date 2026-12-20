@@ -9,7 +9,7 @@ It is two small pieces:
 - **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~60 KB resident on a serial line, ~72 KB over TCP/IP, ~15 KB less of either without compression) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
-Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **71/71**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
+Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **97/97**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
 
 ---
 
@@ -59,6 +59,14 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **Maintain** | `check_update` | is the box's agent up to date vs the host's `COMRADE.EXE`? |
 | | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
 | | `reboot` | warm-boot the box |
+| **Machines** | `machines_list` | every DOS box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link) |
+| | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT` or `serial:DEVICE[@BAUD]`) or let one go |
+| | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port |
+| **Link** | `link_status` | does THIS session own a machine's link? who holds it if not |
+| | `link_toggle` | take the link (if free, or `force=True` from its holder) / release it |
+| | `link_release` | release the link when you're done (idempotent) |
+
+Every tool takes an optional `machine`. With a single machine you can leave it out.
 
 > `mem_write` and `io_out` are deliberately unguarded — like `DEBUG`'s `E`/`O`. They can reprogram hardware or crash the box. That's the point of a bring-up tool, but there's no seatbelt.
 
@@ -96,9 +104,62 @@ python3 -m venv .venv
 . ./env.sh && ./build.sh                # -> dist/COMRADE.EXE
 
 # run the suites:
-.venv/bin/pytest tests/                 # 50 passing
+.venv/bin/pytest tests/                 # 78 passing
 DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 22 checks
 ```
+
+## One box, many sessions (the link toggle)
+
+Every MCP client — each Claude Code / Codex window, the IDE, the desktop app —
+launches its **own** `python -m comrade` process. Point several at the same DOS
+box and, left alone, they all open the one serial cable and drive it at once;
+their framed requests interleave on the wire and corrupt each other. (Symptom:
+"many processes, one tty," garbled replies, timeouts.)
+
+COMrade arbitrates this with a **whole-host advisory lock keyed to the transport
+target** (the serial device, or the relay `host:port`), so **only one session
+owns the cable at a time**. A parked session takes the link once the owner
+releases it, or takes it by force. On real serial the port is also opened
+`exclusive` (TIOCEXCL) as a hard backstop. The lock is released automatically if
+a session crashes.
+
+- **Pick the owner at launch** with `--link` (or `COMRADE_LINK`):
+  ```
+  # this window drives the box; extra windows come up parked
+  comrade --serial /dev/ttyUSB0 --link on   --label pc110-build
+  comrade --serial /dev/ttyUSB0 --link off  --label spare      # parked on purpose
+  ```
+  Default (`--link auto`) takes the link if it's free, otherwise starts parked —
+  so a lone session still Just Works with zero ceremony.
+- **Hand off live**, without restarting anything:
+  - `link_status` — am I the owner? if not, who is?
+  - `link_toggle` — parked → take the link (only if free); owner → release it.
+  - `link_toggle(force=True, grace=10)` — take it from the window that has it.
+  - `link_release` — release when you're done so another window can grab it.
+
+  A parked session's box tools (`run_command`, `file_read`, `mem_dump`, …) return
+  a clear "this session is PARKED — call link_toggle" instead of fighting for the
+  cable. To move the link from window A to window B: `link_release` in A, then
+  `link_toggle` in B.
+- **Take it by force** when the owner is busy elsewhere or forgotten:
+  `link_toggle(force=True)` in B posts a takeover request next to the lock. A's
+  bridge picks it up within a quarter second, lets its current tool call run for
+  up to `grace` seconds (default 10), then closes the cable and parks; B opens it.
+  Writes (`file_write`, `mem_write`, `update_agent`) always run to completion
+  first, so a takeover never leaves half a file on the box. A's interrupted call
+  and its later box tools report that the link was taken by force, and by whom.
+  If A doesn't let go within `grace` + 5 s (a long write, a hung bridge, or a
+  bridge from before this feature) B reports who still holds it and A keeps it.
+
+- **Several machines:** the lock is per machine (per endpoint), so one session
+  can own `pc110` while another owns `qemu`. `--link` applies to every machine
+  given at startup; `machine_add` takes the new machine's link if it's free and
+  adds it parked otherwise. The link tools take `machine` like the rest.
+
+> Coordination is **per host**: it covers all the bridges running on one control
+> machine (the normal case). For the remote-relay topology, keep the relay
+> single-client (`tools/pi-relay.py` and `ser2net` already accept one at a time),
+> which arbitrates the cable on the relay's side.
 
 ## Connecting to real hardware
 
@@ -147,12 +208,42 @@ Codex stores MCP server configuration in `~/.codex/config.toml` and shares it ac
 
 For first-boot guidance (start at 38400 baud, minimal DOS config, then step up to 115200), see **[STATUS.md](STATUS.md) → Hardware bring-up**.
 
+## Several machines
+
+One bridge can drive several DOS boxes at once. Name them on the command line, add more while it runs with
+`machine_add`, and pass `machine=NAME` to any tool:
+
+```
+python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:127.0.0.1:7777
+```
+
+`--serial` / `--tcp` / `--listen` still work as before; on their own they make one machine called `dos`. An agent that dials out (`COMRADE /connect`) is a machine too: `--machine lab=listen:2001`, or `machine_add("lab", "listen:2001")`.
+
+## Getting COMRADE onto a box with nothing but a serial cable
+
+No floppy, no network, no way to copy files over? If the box has DOS's `DEBUG` (MS-DOS 2-6.22, PC DOS,
+Windows 9x and FreeDOS all do), COMRADE can install itself through the DOS console:
+
+1. Connect the bridge to the box's serial port as usual.
+2. On the DOS box, send its console to that port: `MODE COM1:9600,N,8,1` then `CTTY COM1` (your port; the
+   speed must match the bridge's `--baud` or `@BAUD`).
+3. `machines_list` now shows the machine in `console` mode. Ask the agent to run `bootstrap_agent`.
+
+The bridge types the EXE in as a DEBUG script, checking DOS's echo of every character (a lost byte is noticed
+and its line retyped), renames it to `COMRADE.EXE`, then writes and runs a two-line `CGO.BAT` that hands the
+console back to the keyboard (`CTTY CON`) and loads `COMRADE /COMn` on the same port. COMRADE says HELLO and
+every tool works. A 32 KB EXE is about 100,000 typed characters, so allow a few minutes at 9600 baud. The EXE
+it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the package.
+
+While a bare DOS prompt is on the line, the bridge stops sending its PING probes (they would be typed at the
+prompt), and `dos_status` says so.
+
 ## Repository layout
 
 | Path | What |
 |---|---|
 | `src/` | the DOS agent (C++/asm, Open Watcom) |
-| `comrade/` | the Python MCP bridge |
+| `comrade/` | the Python MCP bridge (`bootstrap.py`: installing COMRADE over a CTTY console) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
 | `doc/PROTOCOL.md` | wire protocol spec |
