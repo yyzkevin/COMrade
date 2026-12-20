@@ -16,9 +16,13 @@ CP437, not UTF-8).
 
 ## Transport & framing
 
-The link is a **serial byte stream** (COM1 / 16550 UART on hardware; a TCP
-socket standing in for the COM port under QEMU). It is **not** TCP/IP — there is
-no network stack on the DOS side. The bridge is the client; it opens the stream.
+The link is a **byte stream**: a serial line (a 16550-family UART on
+hardware; a TCP socket standing in for the COM port under QEMU), or a TCP
+connection from the agent's own TCP/IP stack over a packet driver
+(`/listen PORT` or `/connect A.B.C.D:PORT`). The frames are the same on
+both, CRC and retries included. Over serial, and for `/listen`, the bridge
+opens the stream; for `/connect` the agent dials the bridge (`--listen`).
+On a new TCP connection the agent drops any half-received frame.
 
 Each frame on the wire:
 

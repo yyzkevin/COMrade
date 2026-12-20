@@ -9,14 +9,15 @@
    touches no DOS and no packet driver -- which is exactly what made mTCP-from-
    interrupt unworkable.
 
-   After servicing the hardware we call serial_on_rx() (in resident.cpp) to turn
-   complete frames into responses.  Heavy work (a screen snapshot) just fills
+   After servicing the hardware, whoever gets the core lock runs core_service()
+   (resident.cpp) to turn complete frames into responses.  Heavy work (a screen snapshot) just fills
    the TX ring; the bytes leave gradually under the transmit interrupt.
 */
 
 #include <dos.h>
 #include <conio.h>
 #include "serial.h"
+#include "resident.h"
 #include "tsr.h"
 
 #define RX_SZ  2048u
@@ -51,14 +52,11 @@ static INTVEC oldUartVec;
 #define IER_TX   0x02
 
 /* Implemented in resident.cpp. */
-extern void serial_on_rx( void );                /* process the RX ring */
-extern void resident_idle( void );               /* drain a deferred file op */
 extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waiting */
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
 static INTVEC oldInt28 = 0;
 static unsigned char idle_stack[ 3072 ];         /* private stack for the INT 28h stub */
-static volatile uint8_t idle_busy = 0;
 
 /* From isr.asm: the INT 28h stub switches to a private stack before any work
    (DOS issues INT 28h on a stack too small for Watcom's __interrupt prologue,
@@ -66,8 +64,6 @@ static volatile uint8_t idle_busy = 0;
 extern "C" void __far int28_stub( void );
 extern "C" void idle_set_stack( unsigned ss, unsigned sp );
 
-static unsigned get_ds_seg( void );
-#pragma aux get_ds_seg = "mov ax,ds" value [ax];
 
 /* A would-be "chain to the previous INT 28h handler" thunk -- retained but
    NOT invoked: idle_isr_c references it only as `(void)call_old28;` and
@@ -87,23 +83,31 @@ extern void call_old28( void );
 extern "C" void idle_isr_c( void )
 {
   keys_pump( );                                  /* drain deferred keystrokes safely */
-  if ( g_pend_op && !idle_busy ) {
-    idle_busy = 1;
-    resident_idle( );                            /* drain a deferred file op */
-    idle_busy = 0;
+  if ( g_pend_op ) {
+    _disable( );
+    if ( !g_core_busy ) {
+      g_core_busy = 1;
+      _enable( );
+      resident_idle( );                          /* drain a deferred file op */
+      core_service( );                           /* + whatever arrived meanwhile */
+    }
+    _enable( );
   }
   (void)call_old28;
 }
 
-/* The byte-level ISR is tiny, but serial_on_rx() parses frames, builds screen
+/* The byte-level ISR is tiny, but core_service() parses frames, builds screen
    snapshots, etc. -- far more stack than the random foreground code we may have
-   interrupted can spare.  So we run it on a private stack, guarded so a nested
-   serial interrupt only buffers bytes (it never re-enters the heavy path). */
+   interrupted can spare.  So it runs on a private stack, taken only with the
+   core lock, so a nested serial or timer interrupt only buffers bytes (it
+   never re-enters the heavy path). */
 static unsigned char priv_stack[ 4096 ];
 static void ( __far *g_fn )( void ) = 0;
 static unsigned g_new_sp = 0, g_sv_ss = 0, g_sv_sp = 0;
-static volatile uint8_t g_busy = 0;
 
+/* g_fn may return with any DS (Watcom's large model lets DS float: compiled
+   code reaches DGROUP through SS), so DS is reloaded from SS -- still DGROUP,
+   on the private stack -- before g_sv_ss/g_sv_sp are read back. */
 static void pump_priv( void );
 #pragma aux pump_priv =              \
     "cli"                            \
@@ -115,6 +119,8 @@ static void pump_priv( void );
     "sti"                            \
     "call dword ptr g_fn"            \
     "cli"                            \
+    "mov  ax, ss"                    \
+    "mov  ds, ax"                    \
     "mov  ss, word ptr g_sv_ss"      \
     "mov  sp, word ptr g_sv_sp"      \
     "sti"                            \
@@ -142,12 +148,70 @@ static void __interrupt __far uart_isr( void )
   outp( R_IER, ( txTail != txHead ) ? ( IER_RX | IER_TX ) : IER_RX );
   if ( uartSlave ) outp( 0xA0, 0x20 );           /* EOI to the slave PIC first, */
   outp( 0x20, 0x20 );                            /* then the master (cascade on IRQ2) */
-  if ( !g_busy ) {                               /* guard BEFORE the stack switch */
-    g_busy = 1;
-    g_fn = serial_on_rx;
+  if ( !g_core_busy ) {                          /* guard BEFORE the stack switch */
+    g_core_busy = 1;
+    g_fn = core_service;                         /* releases the lock itself */
     pump_priv( );                                /* MUST be called directly from an ISR */
-    g_busy = 0;
   }
+}
+
+/* ---------------------------------------------------------- timer (network)
+
+   In network mode the stack is driven from the timer: after the BIOS has had
+   its tick (and sent the EOI), take the core lock if it is free and run
+   core_service() -- retransmits, DHCP, and frames the packet driver handed
+   us.  Installed only in network mode. */
+static INTVEC oldInt08 = 0;
+static volatile uint32_t g_ticks = 0;
+
+/* Chain through a vector given by address: ES:BX comes from a segment fixup,
+   so this works before the __interrupt function has loaded DS (Watcom loads
+   it lazily, at the first C access -- an inline "call dword ptr oldInt08"
+   would go through the interrupted program's DS). */
+extern void call_vec( INTVEC __far *v );
+#pragma aux call_vec =        \
+    "pushf"                   \
+    "call dword ptr es:[bx]"  \
+    parm [es bx]              \
+    modify [ax bx cx dx si di es];
+
+static void __interrupt __far timer_isr( void )
+{
+  call_vec( &oldInt08 );                         /* BIOS tick + EOI */
+  g_ticks++;
+  if ( !g_core_busy ) {
+    g_core_busy = 1;
+    g_fn = core_service;
+    pump_priv( );
+  }
+}
+
+void timer_ctl_fill( tsr_ctl __far *c )
+{
+  c->isr08 = (TSRVEC)timer_isr;
+  c->old08 = oldInt08;
+}
+
+/* Leaves the interrupt flag as it found it: called with interrupts off too. */
+static unsigned flags_cli( void );
+#pragma aux flags_cli = "pushf" "pop ax" "cli" value [ax];
+static void flags_set( unsigned f );
+#pragma aux flags_set = "push ax" "popf" parm [ax];
+
+uint32_t core_ticks( void )
+{
+  uint32_t t;
+  unsigned f = flags_cli( );
+  t = g_ticks;
+  flags_set( f );
+  return t;
+}
+
+void core_timer_install( void )
+{
+  g_new_sp = (unsigned)( priv_stack + sizeof( priv_stack ) - 2 );
+  oldInt08 = _dos_getvect( 0x08 );
+  _dos_setvect( 0x08, (INTVEC)timer_isr );
 }
 
 /* INT 28h: DOS issues this while idle/waiting for console input -- the one safe
@@ -156,7 +220,8 @@ static void __interrupt __far uart_isr( void )
    handler (routing it through a normal function corrupts the stack switch). */
 void serial_hook_idle( void )
 {
-  idle_set_stack( get_ds_seg( ), (unsigned)( idle_stack + sizeof( idle_stack ) - 2 ) );
+  idle_set_stack( FP_SEG( (void __far *)idle_stack ),            /* DGROUP (DS floats) */
+                  FP_OFF( (void __far *)( idle_stack + sizeof( idle_stack ) - 2 ) ) );
   oldInt28 = _dos_getvect( 0x28 );
   _dos_setvect( 0x28, (INTVEC)int28_stub );
 }
@@ -213,6 +278,14 @@ void serial_uninstall( void )
   }
   _enable( );
   if ( oldUartVec ) _dos_setvect( uartVec, oldUartVec );
+}
+
+/* The transmit ring, for the network stack to use when there is no serial
+   link (TCP-only): it is idle then. */
+uint8_t __far *serial_tx_buffer( unsigned *size )
+{
+  *size = TX_SZ;
+  return (uint8_t __far *)txbuf;
 }
 
 unsigned serial_rx_count( void )

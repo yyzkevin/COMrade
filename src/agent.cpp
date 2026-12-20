@@ -1,10 +1,10 @@
 /*
-   agent.cpp - COMRADE (serial) installer / entry point.
+   agent.cpp - COMRADE installer / entry point.
 
-   Sets up a COM port, hooks its interrupt, and stays resident.  All the work
-   then happens in the serial ISR -> serial_on_rx() (resident.cpp).  No mTCP, no
-   packet driver: the agent is a small serial TSR that the modern host drives
-   over a null-modem cable (or USB-serial), exposed via the comrade MCP server.
+   Sets up the links -- a COM port, a TCP connection over a packet driver, or
+   both -- hooks their interrupts, and stays resident.  All the work then
+   happens in core_service() (resident.cpp), run by whichever interrupt holds
+   the core lock: the UART's, or the timer's in network mode.
 
    Usage:
      COMRADE [/com1|/com2|/com3|/com4] [/base HEX] [/irq N] [/baud N]
@@ -12,6 +12,13 @@
                                          is already resident, re-arm it
                                          instead (after a suspend), keeping
                                          its port and speed unless given
+     COMRADE /listen PORT                TCP: accept the bridge on PORT
+     COMRADE /connect A.B.C.D:PORT       TCP: connect out to the bridge
+       [/ip A.B.C.D [/mask M] [/gw G]]   static address (default: DHCP)
+       [/pkt HEX]                        packet driver interrupt (default:
+                                         search 60h-80h)
+       none of /ip /mask /gw /pkt:      from mTCP's configuration (the
+                                         MTCPCFG file), if there is one
      COMRADE ... /R                      replace the resident copy
      COMRADE /U                          unload the resident copy
      COMRADE ... /NOLZ                   no compression (~15 KB less memory)
@@ -19,13 +26,25 @@
      COMRADE /?                          help
    Defaults: COM1, 115200 baud, 8N1.  /comN picks the standard address + IRQ
    (COM1 3F8/4, COM2 2F8/3, COM3 3E8/4, COM4 2E8/3); /base and /irq override
-   either one, for cards mapped elsewhere (e.g. a PCMCIA serial card).
+   either one, for cards mapped elsewhere (e.g. a PCMCIA serial card).  With
+   /listen or /connect the serial link is off unless a port is also given.
+
+   Memory.  This module (with its strings, -zc) and the installer half of
+   tsr.cpp are built into INIT_TEXT, the network stack into NET_TEXT; the link
+   puts both after the startup stack (build.sh):
+
+     code | DGROUP (data, startup stack) | NET_PAD | NET_TEXT | INIT_TEXT
+
+   A copy keeps only what its links use: serial-only stops at the startup
+   stack; with TCP it keeps through NET_TEXT.  INIT_TEXT is never kept.  The
+   compressor's workspace goes right after what is kept, over the dropped
+   part -- harmless, as it is only written once resident.  The installer
+   prints with say() rather than printf, so the C library's stdio (and the
+   heap behind it) is not linked in at all.
 */
 
 #include <dos.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
+#include <stdarg.h>
 #include <conio.h>          /* inp/outp (UART probe) */
 
 #include "serial.h"
@@ -33,9 +52,13 @@
 #include "dossafe.h"
 #include "tsr.h"
 #include "lzss.h"
+#include "net.h"
 
-static unsigned get_ds( void );
-#pragma aux get_ds = "mov ax,ds" value [ax];
+/* DGROUP's segment.  Not DS: in the large model DS floats, and a call may
+   return with another (the network code loads its own), so this comes from a
+   segment fixup on a DGROUP variable instead. */
+static char dg_anchor;
+static unsigned dgroup( void ) { return FP_SEG( (void __far *)&dg_anchor ); }
 
 /* Lowest stack offset in DGROUP (Watcom startup): the startup stack sits
    above all static data. */
@@ -63,35 +86,174 @@ extern int dos_resize( unsigned seg, unsigned paras );
   modify [ax bx]            \
   value [ax];
 
+/* ------------------------------------------------------------ output */
+
+static void put_n( const char *p, unsigned n )
+{
+  unsigned done;
+  if ( n ) _dos_write( 1, (void __far *)p, n, &done );
+}
+
+static void put( const char *s )
+{
+  const char *e = s;
+  while ( *e ) e++;
+  put_n( s, (unsigned)( e - s ) );
+}
+
+/* printf for what the installer says: %s %c %d %u %X, an optional 0 and
+   width, and l for long.  '\n' goes out as CR LF. */
+static void say( const char *fmt, ... )
+{
+  char    buf[ 96 ];
+  unsigned n = 0;
+  va_list ap;
+  va_start( ap, fmt );
+  for ( ; *fmt; fmt++ ) {
+    if ( n > sizeof( buf ) - 16 ) { put_n( buf, n ); n = 0; }
+    if ( *fmt == '\n' ) { buf[ n++ ] = '\r'; buf[ n++ ] = '\n'; continue; }
+    if ( *fmt != '%' ) { buf[ n++ ] = *fmt; continue; }
+    {
+      char          t[ 12 ];
+      unsigned      k = 0, width = 0, radix = 10;
+      int           zero = 0, lng = 0;
+      unsigned long v;
+      fmt++;
+      if ( *fmt == '0' ) { zero = 1; fmt++; }
+      while ( *fmt >= '1' && *fmt <= '9' ) width = width * 10 + ( *fmt++ - '0' );
+      if ( *fmt == 'l' ) { lng = 1; fmt++; }
+      switch ( *fmt ) {
+        case 's':
+          put_n( buf, n ); n = 0;
+          put( va_arg( ap, const char * ) );
+          continue;
+        case 'c':
+          buf[ n++ ] = (char)va_arg( ap, int );
+          continue;
+        case 'd':
+          if ( !lng ) {
+            int d = va_arg( ap, int );
+            if ( d < 0 ) { buf[ n++ ] = '-'; d = -d; }
+            v = (unsigned)d;
+            break;
+          }                                       /* %ld: as %lu (unused) */
+        case 'u': case 'X':
+          if ( *fmt == 'X' ) radix = 16;
+          v = lng ? va_arg( ap, unsigned long ) : va_arg( ap, unsigned );
+          break;
+        default:
+          buf[ n++ ] = *fmt;
+          continue;
+      }
+      do { t[ k++ ] = "0123456789ABCDEF"[ (unsigned)( v % radix ) ]; v /= radix; } while ( v );
+      while ( k < width && k < sizeof( t ) ) t[ k++ ] = zero ? '0' : ' ';
+      while ( k ) buf[ n++ ] = t[ --k ];
+    }
+  }
+  put_n( buf, n );
+  va_end( ap );
+}
+
+static void say_ip( uint32_t ip )
+{
+  uint8_t *b = (uint8_t *)&ip;
+  say( "%u.%u.%u.%u", b[0], b[1], b[2], b[3] );
+}
+
+/* ------------------------------------------------------------ parsing */
+
+static char lower( char c ) { return ( c >= 'A' && c <= 'Z' ) ? (char)( c + 32 ) : c; }
+
+/* Case-insensitive: does s start with p (whole string, if exact)? */
+static int opt_is( const char *s, const char *p, int exact )
+{
+  while ( *p ) if ( lower( *s++ ) != *p++ ) return 0;
+  return !exact || !*s;
+}
+
+/* The number at s in the radix, up to the first non-digit, which *end is set
+   to.  Returns 0, and leaves *v alone, if there are no digits or it does not
+   fit in 32 bits. */
+static int num( const char *s, unsigned radix, unsigned long *v, const char **end )
+{
+  unsigned long r = 0;
+  int digits = 0;
+  for ( ;; s++ ) {
+    char     c = lower( *s );
+    unsigned d = ( c >= '0' && c <= '9' ) ? c - '0'
+               : ( c >= 'a' && c <= 'f' ) ? c - 'a' + 10 : 99;
+    if ( d >= radix ) break;
+    if ( r > ( 0xFFFFFFFFUL - d ) / radix ) return 0;
+    r = r * radix + d;
+    digits++;
+  }
+  if ( end ) *end = s;
+  if ( !digits ) return 0;
+  *v = r;
+  return 1;
+}
+
+/* A whole-argument number within [lo, hi].  *v is set only if it is one. */
+static int num_arg( const char *s, unsigned radix, unsigned long lo, unsigned long hi,
+                    unsigned long *v )
+{
+  const char   *e;
+  unsigned long n;
+  if ( !num( s, radix, &n, &e ) || *e || n < lo || n > hi ) return 0;
+  *v = n;
+  return 1;
+}
+
 /* "/b57600", "/b:57600", "/b=57600" and the same with /baud.  Returns 1 and
    sets *baud if arg is one of those. */
 static int baud_inline( const char *arg, unsigned long *baud )
 {
   const char *p;
-  if ( arg[0] != '/' || ( arg[1] != 'b' && arg[1] != 'B' ) ) return 0;
+  if ( arg[0] != '/' || lower( arg[1] ) != 'b' ) return 0;
   p = arg + 2;
-  if ( !strnicmp( p, "aud", 3 ) ) p += 3;
+  if ( opt_is( p, "aud", 0 ) ) p += 3;
   if ( *p == ':' || *p == '=' ) p++;
-  if ( *p < '0' || *p > '9' ) return 0;
-  *baud = strtoul( p, 0, 10 );
-  return 1;
+  return num_arg( p, 10, 1, 115200UL, baud );
+}
+
+/* "a.b.c.d" -> address in network byte order (as in a packet).  Stops at
+   ':' (for /connect).  Returns the char after it, or 0 if malformed. */
+static const char *parse_ip( const char *p, uint32_t *ip )
+{
+  uint8_t      *b = (uint8_t *)ip;
+  unsigned      i;
+  unsigned long v;
+  for ( i = 0; i < 4; i++ ) {
+    if ( !num( p, 10, &v, &p ) || v > 255 ) return 0;
+    b[ i ] = (uint8_t)v;
+    if ( i < 3 ) { if ( *p != '.' ) return 0; p++; }
+  }
+  return p;
 }
 
 static void usage( void )
 {
-  printf( "COMRADE - serial remote-control agent for MS-DOS\n"
-          "  COMRADE [/com1|/com2|/com3|/com4] [/base HEX] [/irq N] [/baud N]\n"
-          "  /comN    standard port: COM1 3F8 IRQ4, COM2 2F8 IRQ3,\n"
-          "                          COM3 3E8 IRQ4, COM4 2E8 IRQ3\n"
-          "  /base    UART I/O address in hex (overrides /comN), e.g. /base 2E8\n"
-          "  /irq     UART IRQ 2-15 (overrides /comN), e.g. /irq 5\n"
-          "  already resident: re-arm it, no new copy; port and speed stay\n"
-          "           as they were unless given\n"
-          "  /b N     short for /baud N; /b57600 and /b:57600 work too\n"
-          "  /NOLZ    no compression, ~15 KB less memory\n"
-          "  /R       replace the resident copy    /U  unload it\n"
-          "  defaults: COM1, 115200 baud, 8N1\n" );
+  put( "COMRADE - remote-control agent for MS-DOS\r\n"
+       "  COMRADE [/com1|/com2|/com3|/com4] [/base HEX] [/irq N] [/baud N]\r\n"
+       "  /comN    standard port: COM1 3F8 IRQ4, COM2 2F8 IRQ3,\r\n"
+       "                          COM3 3E8 IRQ4, COM4 2E8 IRQ3\r\n"
+       "  /base    UART I/O address in hex (overrides /comN), e.g. /base 2E8\r\n"
+       "  /irq     UART IRQ 2-15 (overrides /comN), e.g. /irq 5\r\n"
+       "  already resident: re-arm it, no new copy; port and speed stay\r\n"
+       "           as they were unless given\r\n"
+       "  /b N     short for /baud N; /b57600 and /b:57600 work too\r\n"
+       "  /NOLZ    no compression, ~15 KB less memory\r\n"
+       "  /R       replace the resident copy    /U  unload it\r\n"
+       "  defaults: COM1, 115200 baud, 8N1\r\n"
+       "  TCP over a packet driver (serial off unless a port is given):\r\n"
+       "  /listen PORT          accept the bridge on PORT\r\n"
+       "  /connect A.B.C.D:PORT connect out to the bridge\r\n"
+       "  /ip A.B.C.D [/mask M] [/gw G]   static address (default DHCP)\r\n"
+       "  /pkt HEX              packet driver interrupt (default: search)\r\n"
+       "  none of /ip /mask /gw /pkt: taken from mTCP's MTCPCFG file if set\r\n" );
 }
+
+/* ------------------------------------------------------------ ports */
 
 /* Standard PC COM port resources (the BIOS's usual assignment). */
 static const unsigned com_base[ 4 ] = { 0x3F8, 0x2F8, 0x3E8, 0x2E8 };
@@ -121,89 +283,281 @@ static int com_number( unsigned base )
 }
 
 /* "COM2" or "UART 2A0h", for messages about the resident copy. */
-static const char *port_name( unsigned base )
+static void say_port( unsigned base )
 {
-  static char name[ 12 ];
   int n = com_number( base );
-  if ( n ) sprintf( name, "COM%d", n );
-  else     sprintf( name, "UART %Xh", base );
-  return name;
+  if ( n ) say( "COM%d", n );
+  else     say( "UART %Xh", base );
 }
 
-int main( int argc, char **argv )
+static const char *net_error( int e )
 {
+  switch ( e ) {
+    case NETE_NODRIVER: return "no packet driver found (load one first, or give /pkt)";
+    case NETE_NOTETHER: return "the packet driver is not an Ethernet driver";
+    case NETE_ACCESS:   return "the packet driver refused IP/ARP (is another TCP/IP program loaded?)";
+  }
+  return "packet driver error";
+}
+
+/* ------------------------------------------------------------ main */
+
+/* Network buffers.  TCP-only: the serial link's buffers are idle, so the
+   receive and send rings share its 8 KB transmit ring and TCP parses in its
+   parse buffer -- nothing extra.  TCP + serial: both rings go right after
+   NET_TEXT, and TCP parses in the startup stack (dead once resident).  The
+   transmit frame is NET_PAD either way (dead once argv is parsed). */
+#define NET_RXRING   3072u
+#define NET_SNDRING  5120u
+#define NET_WS_BYTES ( NET_RXRING + NET_SNDRING )
+
+/* Split the command tail (PSP:80h) into words, in place in a copy.  main()
+   takes no argc/argv: the C startup would malloc an argv array for those,
+   which links the heap code into the resident part. */
+#define MAX_ARGS 24
+static int split_args( unsigned psp, char *buf, char **argv )
+{
+  const char __far *t = (const char __far *)MK_FP( psp, 0x81 );
+  unsigned n = *(const uint8_t __far *)MK_FP( psp, 0x80 ), i;
+  int argc = 0;
+  for ( i = 0; i < n && t[ i ] != '\r'; i++ ) buf[ i ] = t[ i ];
+  buf[ i ] = 0;
+  for ( i = 0; buf[ i ] && argc < MAX_ARGS; ) {
+    while ( buf[ i ] == ' ' || buf[ i ] == '\t' ) buf[ i++ ] = 0;
+    if ( !buf[ i ] ) break;
+    argv[ argc++ ] = buf + i;
+    while ( buf[ i ] && buf[ i ] != ' ' && buf[ i ] != '\t' ) i++;
+  }
+  return argc;
+}
+
+/* ------------------------------------------------------------ mTCP config */
+
+/* The environment variable `name` (lower case) into out, without spaces
+   around it; 1 if it is set and not blank. */
+static int env_get( unsigned psp, const char *name, char *out, unsigned size )
+{
+  unsigned          seg = PEEKW( psp, 0x2C );
+  const char __far *e   = (const char __far *)MK_FP( seg, 0 );
+  if ( !seg ) return 0;
+  while ( *e ) {
+    const char       *n = name;
+    const char __far *v = e;
+    while ( *n && lower( *v ) == *n ) { v++; n++; }
+    if ( !*n && *v == '=' ) {
+      unsigned i = 0;
+      for ( v++; *v == ' ' || *v == '\t'; v++ ) ;
+      while ( *v && i < size - 1 ) out[ i++ ] = *v++;
+      while ( i && ( out[ i - 1 ] == ' ' || out[ i - 1 ] == '\t' ) ) i--;
+      out[ i ] = 0;
+      return i > 0;
+    }
+    while ( *e ) e++;
+    e++;
+  }
+  return 0;
+}
+
+/* What COMRADE takes from an mTCP configuration file. */
+typedef struct {
+  uint32_t ip, mask, gw;
+  uint8_t  pkt;
+  uint8_t  dhcp;       /* mTCP's DHCP client wrote the address (a lease) */
+} mtcp_cfg;
+
+/* One "KEYWORD value" line of the file. */
+static void mtcp_line( char *k, mtcp_cfg *m )
+{
+  char         *v, *e;
+  const char   *q;
+  unsigned long x;
+  uint32_t      a;
+  while ( *k == ' ' || *k == '\t' ) k++;
+  for ( v = k; *v && *v != ' ' && *v != '\t'; v++ ) ;
+  if ( *v ) *v++ = 0;
+  while ( *v == ' ' || *v == '\t' ) v++;
+  for ( e = v; *e && *e != ' ' && *e != '\t'; e++ ) ;
+  *e = 0;
+  if ( opt_is( k, "packetint", 1 ) ) {
+    if ( v[0] == '0' && lower( v[1] ) == 'x' ) v += 2;
+    if ( num_arg( v, 16, 0x60, 0x80, &x ) ) m->pkt = (uint8_t)x;
+  }
+  else if ( opt_is( k, "ipaddr", 1 ) || opt_is( k, "netmask", 1 ) || opt_is( k, "gateway", 1 ) ) {
+    q = parse_ip( v, &a );
+    if ( !q || *q ) return;
+    if ( opt_is( k, "ipaddr", 1 ) ) m->ip = a;
+    else if ( opt_is( k, "netmask", 1 ) ) m->mask = a;
+    else m->gw = a;
+  }
+  else if ( opt_is( k, "dhcpver", 1 ) || opt_is( k, "lease_time", 1 ) ) m->dhcp = 1;
+}
+
+/* Read the file MTCPCFG names.  0 if the variable is not set; -1 (having
+   said so) if the file cannot be read. */
+static int mtcp_read( unsigned psp, mtcp_cfg *m, char *path, unsigned pathsize )
+{
+  char     buf[ 128 ], line[ 100 ];
+  int      h;
+  unsigned n, i, k = 0;
+  if ( !env_get( psp, "mtcpcfg", path, pathsize ) ) return 0;
+  if ( _dos_open( path, 0, &h ) ) {
+    say( "COMRADE: cannot read %s (MTCPCFG); not using it.\n", path );
+    return -1;
+  }
+  while ( !_dos_read( h, (void __far *)buf, sizeof( buf ), &n ) && n )
+    for ( i = 0; i < n; i++ ) {
+      if ( buf[ i ] == '\r' || buf[ i ] == '\n' ) { line[ k ] = 0; mtcp_line( line, m ); k = 0; }
+      else if ( k < sizeof( line ) - 1 ) line[ k++ ] = buf[ i ];
+    }
+  line[ k ] = 0;
+  mtcp_line( line, m );
+  _dos_close( h );
+  return 1;
+}
+
+static int fail( const char *what, const char *arg, const char *hint )
+{
+  say( "COMRADE: bad %s '%s' (%s)\n", what, arg, hint );
+  return 1;
+}
+
+int main( void )
+{
+  char          cmd[ 128 ];
+  char         *argv[ MAX_ARGS ];
+  int           argc;
   int           com  = 1;                          /* 1..4, or 0 = custom /base */
   unsigned      base = 0;                          /* 0 = from /comN */
   int           irq  = -1;                         /* -1 = from /comN */
   unsigned long baud = 115200UL;
   unsigned long v;
-  unsigned      psp, paras;
+  unsigned      psp, paras, top, keep;
   uint16_t      divisor;
-  char         *end;
-  int           i;
+  const char   *q;
+  int           i, e;
   int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 0;
+  int           serial = 1, net = 0, addrSet = 0;
   unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
   uint8_t       vec;
+  net_cfg       nc;
+  net_mem       nm;
 
-  /* Unbuffered stdout: a buffered one makes the C library allocate a DOS
-     block above us, which stays resident and splits off the memory the
-     smaller _dos_keep below gives back. */
-  setvbuf( stdout, 0, _IONBF, 0 );
+  /* The C startup shrinks our memory block to end at its stack, which leaves
+     NET_PAD, NET_TEXT and this code (INIT_TEXT) outside it, in memory DOS
+     counts as free, with DOS's header for that free block written over the
+     start of NET_PAD.  Take it all back before anything else: the free block
+     merges into ours again (its header becomes plain padding). */
+  psp = getCurrentPSP( );
+  if ( !dos_resize( psp, init_end_seg( ) - psp ) ) {
+    put( "COMRADE: not enough memory.\r\n" );
+    return 1;
+  }
+  { char *z = (char *)&nc; for ( i = 0; i < (int)sizeof( nc ); i++ ) z[ i ] = 0; }
 
-  for ( i = 1; i < argc; i++ ) {
+  argc = split_args( psp, cmd, argv );
+  for ( i = 0; i < argc; i++ ) {
     char *a = argv[i];
-    if ( ( a[0] == '/' || a[0] == '-' ) && !strnicmp( a + 1, "com", 3 )
+    char *next = ( i + 1 < argc ) ? argv[ i + 1 ] : 0;
+    if ( ( a[0] == '/' || a[0] == '-' ) && opt_is( a + 1, "com", 0 )
          && a[4] >= '1' && a[4] <= '4' && a[5] == 0 ) {
       com = a[4] - '0';
       portSet = 1;
     }
-    else if ( ( !stricmp( a, "/baud" ) || !stricmp( a, "/b" ) ) && i + 1 < argc ) {
-      baud = strtoul( argv[++i], 0, 10 );
-      baudSet = 1;
+    else if ( ( opt_is( a, "/baud", 1 ) || opt_is( a, "/b", 1 ) ) && next ) {
+      if ( !num_arg( next, 10, 1, 115200UL, &baud ) ) return fail( "/baud", next, "1-115200" );
+      baudSet = 1; i++;
     }
     else if ( baud_inline( a, &baud ) ) baudSet = 1;   /* /b57600, /baud:57600 */
-    else if ( !stricmp( a, "/base" ) && i + 1 < argc ) {
-      v = strtoul( argv[++i], &end, 16 );
-      if ( *end || v < 0x100 || v > 0xFFF8 ) {
-        printf( "COMRADE: bad /base '%s' (hex I/O address, e.g. 2E8)\n", argv[i] );
-        return 1;
-      }
-      base = (unsigned)v;
-      portSet = 1;
+    else if ( opt_is( a, "/base", 1 ) && next ) {
+      if ( !num_arg( next, 16, 0x100, 0xFFF8, &v ) )
+        return fail( "/base", next, "hex I/O address, e.g. 2E8" );
+      base = (unsigned)v; portSet = 1; i++;
     }
-    else if ( !stricmp( a, "/irq" ) && i + 1 < argc ) {
-      v = strtoul( argv[++i], &end, 10 );
-      if ( *end || v < 2 || v > 15 ) {
-        printf( "COMRADE: bad /irq '%s' (2-15)\n", argv[i] );
-        return 1;
-      }
-      irq = (int)v;
+    else if ( opt_is( a, "/irq", 1 ) && next ) {
+      if ( !num_arg( next, 10, 2, 15, &v ) ) return fail( "/irq", next, "2-15" );
+      irq = (int)v; portSet = 1; i++;
     }
-    else if ( !stricmp( a, "/u" ) ) unload = 1;
-    else if ( !stricmp( a, "/r" ) ) replace = 1;
-    else if ( !stricmp( a, "/nolz" ) ) nolz = 1;
-    else if ( !stricmp( a, "/?" ) || !stricmp( a, "-h" ) ) { usage( ); return 0; }
+    else if ( opt_is( a, "/listen", 1 ) && next ) {
+      if ( !num_arg( next, 10, 1, 65535UL, &v ) ) return fail( "/listen", next, "a TCP port, 1-65535" );
+      nc.port = (uint16_t)v; nc.peer = 0; net = 1; i++;
+    }
+    else if ( opt_is( a, "/connect", 1 ) && next ) {
+      q = parse_ip( next, &nc.peer );
+      if ( !q || *q != ':' || !num_arg( q + 1, 10, 1, 65535UL, &v ) || !nc.peer )
+        return fail( "/connect", next, "A.B.C.D:PORT" );
+      nc.port = (uint16_t)v; net = 1; i++;
+    }
+    else if ( ( opt_is( a, "/ip", 1 ) || opt_is( a, "/mask", 1 ) || opt_is( a, "/gw", 1 ) ) && next ) {
+      uint32_t *dst = opt_is( a, "/ip", 1 ) ? &nc.ip : opt_is( a, "/mask", 1 ) ? &nc.mask : &nc.gw;
+      q = parse_ip( next, dst );
+      if ( !q || *q ) return fail( a, next, "A.B.C.D" );
+      addrSet = 1; i++;
+    }
+    else if ( opt_is( a, "/pkt", 1 ) && next ) {
+      if ( !num_arg( next, 16, 0x60, 0x80, &v ) ) return fail( "/pkt", next, "hex interrupt, 60-80" );
+      nc.pktInt = (uint8_t)v; addrSet = 1; i++;
+    }
+    else if ( opt_is( a, "/u", 1 ) ) unload = 1;
+    else if ( opt_is( a, "/r", 1 ) ) replace = 1;
+    else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;
+    else if ( opt_is( a, "/?", 1 ) || opt_is( a, "-h", 1 ) ) { usage( ); return 0; }
     else {
-      printf( "COMRADE: unknown option '%s'\n", a );
+      say( "COMRADE: unknown option '%s'\n", a );
       usage( );
+      return 1;
+    }
+  }
+  if ( net && !addrSet ) {
+    /* No /ip, /mask, /gw or /pkt: take them from mTCP's configuration, if
+       there is one -- but not an address mTCP's DHCP client leased, which may
+       have run out: ask DHCP afresh instead. */
+    mtcp_cfg m;
+    char     path[ 80 ];
+    { char *z = (char *)&m; for ( i = 0; i < (int)sizeof( m ); i++ ) z[ i ] = 0; }
+    if ( mtcp_read( psp, &m, path, sizeof( path ) ) > 0 ) {
+      say( "COMRADE: mTCP settings from %s:", path );
+      if ( m.pkt ) { nc.pktInt = m.pkt; say( " packet driver INT %02Xh", m.pkt ); }
+      if ( m.ip && m.mask && !m.dhcp ) {
+        nc.ip = m.ip; nc.mask = m.mask; nc.gw = m.gw;
+        say( "%s address ", m.pkt ? "," : "" ); say_ip( m.ip );
+      }
+      else if ( m.ip ) say( "%s its address is a DHCP lease, so asking DHCP again", m.pkt ? "," : "" );
+      else if ( !m.pkt ) say( " nothing to use" );
+      say( ".\n" );
+    }
+  }
+  if ( net ) {
+    serial = portSet;                             /* serial too only if asked */
+    if ( nc.ip && !nc.mask ) nc.mask = 0x00FFFFFFUL;    /* 255.255.255.0 */
+    if ( !nc.ip && ( nc.mask || nc.gw ) ) {
+      say( "COMRADE: /mask and /gw need /ip (or leave all three out for DHCP)\n" );
       return 1;
     }
   }
 
   old = tsr_find( );
   if ( unload ) {
-    if ( !old ) { printf( "COMRADE is not resident.\n" ); return 1; }
+    if ( !old ) { say( "COMRADE is not resident.\n" ); return 1; }
     base = old->uartBase;
+    e = ( TSR_HAS_SERIAL( old ) ? 1 : 0 ) | ( TSR_HAS_NET( old ) ? 2 : 0 );
     if ( tsr_unload( old, &vec ) ) {
-      printf( "Cannot unload: INT %02Xh was hooked by another program "
-              "after COMRADE.\n", vec );
+      say( "Cannot unload: INT %02Xh was hooked by another program after COMRADE.\n", vec );
       return 1;
     }
-    printf( "COMRADE unloaded from %s.\n", port_name( base ) );
+    say( "COMRADE unloaded" );
+    if ( e & 1 ) { say( " from " ); say_port( base ); }
+    say( e == 3 ? " and the network.\n" : e == 2 ? " (network).\n" : ".\n" );
     return 0;
   }
-  if ( old && !portSet ) {                        /* keep what was not given */
+  if ( old && !net && !portSet && !replace && TSR_HAS_NET( old ) ) {
+    /* A network copy is resident and nothing new was asked for. */
+    if ( TSR_HAS_SERIAL( old ) ) (void)tsr_rearm( old, old->divisor );
+    say( "COMRADE already resident (network%s).\n",
+         TSR_HAS_SERIAL( old ) ? " + serial, serial re-armed" : "" );
+    return 0;
+  }
+  if ( old && !portSet && TSR_HAS_SERIAL( old ) ) {   /* keep what was not given */
     base = old->uartBase;
     com  = com_number( base );
     if ( !com ) com = 1;                          /* custom: cleared again below */
@@ -213,7 +567,6 @@ int main( int argc, char **argv )
   else if ( base != com_base[ com - 1 ] ) com = 0;   /* custom address: not a COMn */
   if ( irq < 0 ) irq = com_irq[ ( com ? com : 1 ) - 1 ];
   if ( irq == 2 ) irq = 9;                          /* AT: IRQ2 is cascaded, arrives as IRQ9 */
-  if ( baud == 0 ) baud = 115200UL;
   divisor = (uint16_t)( 115200UL / baud );
   if ( divisor == 0 ) divisor = 1;
   if ( old && !baudSet && old->divisor ) {
@@ -221,68 +574,145 @@ int main( int argc, char **argv )
     baud    = 115200UL / divisor;
   }
 
-  if ( !uart_present( base ) ) {
-    printf( "COMRADE: no UART found at %Xh -- check /com, /base (card enabled?)\n", base );
+  if ( serial && !uart_present( base ) ) {
+    say( "COMRADE: no UART found at %Xh -- check /com, /base (card enabled?)\n", base );
+    return 1;
+  }
+  if ( net && !net_code_ok( ) ) {                 /* see NET_PAD in netisr.asm */
+    say( "COMRADE: network code damaged at startup -- not installing.\n" );
     return 1;
   }
 
-  if ( old && !replace && old->uartBase == base && old->uartIrq == irq ) {
+  if ( old && !replace && !net && !TSR_HAS_NET( old ) && TSR_HAS_SERIAL( old )
+       && old->uartBase == base && old->uartIrq == irq ) {
     if ( tsr_rearm( old, divisor ) )
-      printf( "Warning: INT %02Xh was hooked by another program after "
-              "COMRADE.\n", old->uartVec );
-    printf( "COMRADE already resident: %s re-armed at %lu baud.\n",
-            port_name( base ), baud );
+      say( "Warning: INT %02Xh was hooked by another program after COMRADE.\n", old->uartVec );
+    say( "COMRADE already resident: " ); say_port( base );
+    say( " re-armed at %lu baud.\n", baud );
     return 0;
   }
-  if ( old ) {                                    /* /R, or another port or IRQ */
-    unsigned was = old->uartBase;
+  if ( old ) {                                    /* /R, or another configuration */
     if ( tsr_unload( old, &vec ) ) {
-      printf( "Cannot replace: INT %02Xh was hooked by another program "
-              "after COMRADE.\n", vec );
+      say( "Cannot replace: INT %02Xh was hooked by another program after COMRADE.\n", vec );
       return 1;
     }
-    printf( "Resident COMRADE on %s unloaded.\n", port_name( was ) );
+    say( "Resident COMRADE unloaded.\n" );
   }
 
-  if ( com ) printf( "COMRADE (serial) starting on COM%d (%Xh, IRQ %d), %lu baud...\n",
-                     com, base, irq, baud );
-  else       printf( "COMRADE (serial) starting on UART %Xh, IRQ %d, %lu baud...\n",
-                     base, irq, baud );
+  /* What this copy keeps: up to the startup stack, or with TCP through
+     NET_TEXT (and with TCP + serial the network buffers after it). */
+  top  = psp + PEEKW( psp - 1, 3 );               /* end of our memory block */
+  keep = !net ? dgroup( ) + ( _STACKLOW + 15u ) / 16u
+       : serial ? net_end_seg( ) + ( NET_WS_BYTES + 15u ) / 16u
+       : net_end_seg( );
 
-  psp = getCurrentPSP( );
-  serial_install( base, (uint8_t)irq, divisor );
+  if ( net ) {
+    nm.txf = (uint8_t __far *)MK_FP( net_pad_seg( ), 0 );
+    if ( serial ) {
+      /* The receive ring is live from now on (DHCP), but its place after
+         NET_TEXT is still this code, INIT_TEXT: it starts after INIT_TEXT and
+         moves down just before going resident. */
+      unsigned tmp = init_end_seg( );
+      unsigned need = tmp + ( NET_RXRING + 15u ) / 16u;
+      if ( need < keep ) need = keep;
+      if ( need > top && !dos_resize( psp, need - psp ) ) {
+        say( "COMRADE: not enough memory for the network buffers.\n" );
+        return 1;
+      }
+      nm.rxring  = (uint8_t __far *)MK_FP( tmp, 0 );
+      nm.sndring = (uint8_t __far *)MK_FP( net_end_seg( ), NET_RXRING );
+      nm.sndsize = NET_SNDRING;
+    } else {
+      unsigned n;
+      uint8_t __far *tx = serial_tx_buffer( &n );   /* 8 KB, idle without serial */
+      nm.rxring  = tx;
+      nm.sndring = tx + NET_RXRING;
+      nm.sndsize = n - NET_RXRING;
+    }
+    nm.rxsize = NET_RXRING;
+    e = net_open( &nc, &nm );
+    if ( e ) { say( "COMRADE: %s.\n", net_error( e ) ); return 1; }
+    say( "COMRADE: packet driver at INT %02Xh.\n", net_pkt_int( ) );
+  }
+
+  if ( serial ) {
+    say( "COMRADE (serial) starting on " ); say_port( base );
+    say( " (%Xh, IRQ %d), %lu baud...\n", base, irq, baud );
+    g_serial_on = 1;
+    serial_install( base, (uint8_t)irq, divisor );
+  }
   resident_setup( psp );
+
+  if ( net ) {
+    uint32_t t0, ip, mask, gw, lease;
+    g_net_on = 1;
+    core_timer_install( );                        /* the stack runs from here on */
+    if ( net_dhcp_state( ) == NETD_WAITING ) {
+      say( "COMRADE: waiting for DHCP..." );
+      t0 = core_ticks( );
+      while ( net_dhcp_state( ) == NETD_WAITING && core_ticks( ) - t0 < 15u * 18u ) ;
+      say( net_dhcp_state( ) == NETD_WAITING ? " no answer yet; going resident and still asking.\n"
+                                            : "\n" );
+    }
+    net_addr( &ip, &mask, &gw, &lease );
+    if ( ip ) {
+      say( "COMRADE: address " ); say_ip( ip );
+      say( ", mask " );           say_ip( mask );
+      if ( gw ) { say( ", gateway " ); say_ip( gw ); }
+      if ( net_dhcp_state( ) == NETD_BOUND ) say( " (DHCP, lease %lu s)", lease );
+      say( ".\n" );
+    }
+  }
   tsr_publish( psp, divisor );
 
-  /* Keep up to the start of the startup stack, not the whole block: the
-     startup code grows it towards 64K of DGROUP for a near heap that the
-     resident code never uses, and the interrupt handlers run on their own
-     stacks.  The compressor's workspace (tables + scratch) goes right above
-     that, in the same block, unless /NOLZ or the block is too small. */
-  lzseg   = get_ds( ) + ( _STACKLOW + 15u ) / 16u;
+  /* The compressor's workspace (tables + scratch) goes right after what is
+     kept, in the same block (grown if need be), unless /NOLZ. */
+  lzseg   = keep;
   lzparas = ( LZSS_TABLE_BYTES + RESIDENT_CBUF_BYTES + 15u ) / 16u;
-  fflush( stdout );
   tsr_free_install_blocks( psp );     /* first: they may sit right above us */
   if ( !nolz && lzseg + lzparas > psp + PEEKW( psp - 1, 3 ) )
     (void)dos_resize( psp, lzseg + lzparas - psp );   /* grow into free memory */
   if ( !nolz && lzseg + lzparas > psp + PEEKW( psp - 1, 3 ) ) {
-    printf( "Not enough memory for compression: running without it.\n" );
+    say( "Not enough memory for compression: running without it.\n" );
     nolz = 1;
   }
   paras = lzseg - psp + ( nolz ? 0 : lzparas );
-  printf( "COMRADE resident (~%u KB%s). Listening on %Xh IRQ %d.\n",
-          (unsigned)( ( paras + 63 ) / 64 ), nolz ? ", no compression" : "",
-          base, irq );
-  fflush( stdout );
-  tsr_free_install_blocks( psp );     /* again, in case printing allocated */
+  say( "COMRADE resident (~%u KB%s).", (unsigned)( ( paras + 63 ) / 64 ),
+       nolz ? ", no compression" : "" );
+  if ( serial ) say( " Listening on %Xh IRQ %d.", base, irq );
+  if ( net ) {
+    if ( nc.peer ) { say( " Connecting to " ); say_ip( nc.peer ); say( ":%u.", nc.port ); }
+    else say( " TCP port %u.", nc.port );
+  }
+  say( "\n" );
 
-  /* The workspace overlaps the startup stack we are still running on, so
-     hand it over with interrupts off and go resident at once: INT 21h
+  /* Close stdin/out/err/aux/prn: going resident closes no handles, so the
+     copy would hold their file-table entries -- a "> COM2" or "> LOG.TXT"
+     redirection's for good, and every reinstall another (FILES=8 runs out:
+     "Cannot execute").  Nothing resident writes to them.  No output after this. */
+  for ( i = 0; i < 5; i++ ) _dos_close( i );
+
+  /* Hand the dropped part over (it holds this code, and the startup stack we
+     are running on) with interrupts off, and go resident at once: INT 21h
      switches to DOS's own stack before it enables interrupts again. */
   _disable( );
   if ( !nolz ) {
     lzss_set_tables( MK_FP( lzseg, 0 ) );
     resident_set_cbuf( (uint8_t __far *)MK_FP( lzseg, LZSS_TABLE_BYTES ) );
+  }
+  if ( net ) {
+    if ( serial ) {
+      unsigned long st = (unsigned long)dgroup( ) * 16UL + _STACKLOW;
+      unsigned long pd = (unsigned long)net_pad_seg( ) * 16UL;
+      net_move_rx( (uint8_t __far *)MK_FP( net_end_seg( ), 0 ), NET_RXRING );
+      resident_set_net_inbuf( (uint8_t __far *)MK_FP( dgroup( ), _STACKLOW ),
+                              pd - st > 2048UL ? 2048u : (unsigned)( pd - st ) );
+    } else {
+      unsigned n;
+      uint8_t __far *p = resident_serial_inbuf( &n );   /* idle without serial */
+      resident_set_net_inbuf( p, n );
+    }
+    net_start( );
   }
   dos_keep( paras );
   return 0;   /* not reached */

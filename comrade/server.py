@@ -31,7 +31,7 @@ from mcp.server.fastmcp import FastMCP
 
 from . import console as console_mod
 from . import keymap, protocol, screen
-from .connection import ConnectionManager
+from .connection import ConnectionManager, Listener
 
 log = logging.getLogger("comrade.server")
 
@@ -54,6 +54,10 @@ def _cm() -> ConnectionManager:
 async def _open_stream():
     if CONFIG["transport"] == "tcp":
         return await asyncio.open_connection(CONFIG["host"], CONFIG["port"])
+    if CONFIG["transport"] == "listen":           # the agent connects to us
+        if _state.get("listener") is None:
+            _state["listener"] = Listener(CONFIG["host"], CONFIG["port"])
+        return await _state["listener"].open_stream()
     try:
         import serial_asyncio  # pyserial-asyncio, only needed for real hardware
     except ImportError as exc:
@@ -81,6 +85,9 @@ async def _lifespan(_server: FastMCP):
     finally:
         await cm.stop()
         _state["cm"] = None
+        if _state.get("listener") is not None:
+            await _state["listener"].close()
+            _state["listener"] = None
 
 
 mcp = FastMCP("comrade", lifespan=_lifespan)

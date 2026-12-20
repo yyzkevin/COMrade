@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-e2e_qemu.py - end-to-end test of the serial COMRADE in QEMU.
+e2e_qemu.py - end-to-end test of COMRADE in QEMU (serial, or TCP with --net).
 
 QEMU bridges the guest COM1 to a host TCP socket (the serial stream); we connect
 the bridge to it and drive the COMMAND.COM prompt: probe (HELLO), read the
@@ -13,7 +13,7 @@ import logging
 import sys
 
 from comrade import keymap, screen
-from comrade.connection import ConnectionManager
+from comrade.connection import ConnectionManager, Listener
 
 
 async def run(args):
@@ -25,7 +25,19 @@ async def run(args):
               file=sys.stderr, flush=True)
 
     sock = f"tcp:127.0.0.1:{args.port},server,nowait"
-    if args.data_uart:
+    listener = None
+    if args.net:
+        # TCP over an emulated NE2000 (QEMU user networking: DHCP gives the guest
+        # 10.0.2.15; the host is 10.0.2.2).  listen: QEMU forwards our port to
+        # the agent's port 2001.  connect: we listen, the agent connects out.
+        netdev = "user,id=n0"
+        if args.net == "listen":
+            netdev += f",hostfwd=tcp:127.0.0.1:{args.port}-:2001"
+        else:
+            listener = await Listener("127.0.0.1", args.port).start()   # the bridge's --listen
+        data = ["-serial", "null", "-serial", f"file:{args.serial}",
+                "-netdev", netdev, "-device", "ne2k_isa,netdev=n0,iobase=0x300,irq=10"]
+    elif args.data_uart:
         # Data port on a non-COM1 UART, e.g. "iobase=0x3e8,irq=5": COM1 unused.
         data = ["-serial", "null", "-serial", f"file:{args.serial}",
                 "-chardev", f"socket,id=data,host=127.0.0.1,port={args.port},server=on,wait=off",
@@ -41,6 +53,8 @@ async def run(args):
     cm = ConnectionManager(op_timeout=6, chunk_max=512)
 
     async def open_stream():
+        if listener is not None:
+            return await listener.open_stream()
         last = None
         for _ in range(int(args.boot_timeout)):
             try:
@@ -243,7 +257,7 @@ async def run(args):
               rb == b"\xDE\xAD\xBE\xEF", rb.hex())
         # The agent's own IRQ must be unmasked: on the master PIC (0x21) for IRQ
         # 2-7; for IRQ 8-15 on the slave PIC (0xA1) plus the cascade (IRQ2).
-        irq = 4
+        irq = 10 if args.net else 4                  # net: the NE2000's IRQ (driver's setup)
         for prop in args.data_uart.split(","):
             if prop.startswith("irq="):
                 irq = int(prop[4:])
@@ -297,6 +311,8 @@ async def run(args):
             except Exception:
                 pass
         await cm.stop()
+        if listener is not None:
+            await listener.close()
 
 
 def main():
@@ -308,6 +324,10 @@ def main():
     ap.add_argument("--data-uart", default="",
                     help="put the data port on an extra QEMU isa-serial with these "
                          "properties (e.g. iobase=0x3e8,irq=5) instead of COM1")
+    ap.add_argument("--net", default="", choices=["", "listen", "connect"],
+                    help="TCP over an emulated NE2000 instead of a serial port: "
+                         "the agent listens (QEMU forwards --port), or connects "
+                         "out to us on --port")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
@@ -315,7 +335,7 @@ def main():
     results = asyncio.run(run(args))
     passed = sum(1 for _n, ok, _d in results if ok)
     total = len(results)
-    print(f"\n==== serial COMRADE QEMU e2e: {passed}/{total} passed ====",
+    print(f"\n==== {args.net or 'serial'} COMRADE QEMU e2e: {passed}/{total} passed ====",
           file=sys.stderr, flush=True)
     return 0 if (total > 0 and passed == total) else 1
 
