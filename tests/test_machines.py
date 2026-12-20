@@ -70,3 +70,22 @@ async def test_two_machines_routed_by_name():
             server.MACHINES.clear()
             await a.close()
             await b.close()
+
+
+@pytest.mark.asyncio
+async def test_start_with_no_machines_then_add():
+    a = MockDos(machine="MOCK DOS A")
+    await a.start_server()
+    server.MACHINES.clear()
+    server.CONFIG["no_default"] = True
+    try:
+        async with server._lifespan(server.mcp):
+            assert (await server.machines_list())["machines"] == []
+            with pytest.raises((RuntimeError, ValueError), match="no machines"):
+                await server.dos_status()
+            await server.machine_add(name="a", endpoint=f"tcp:{a.host}:{a.port}")
+            await _wait_connected("a")
+            assert (await server.dos_status())["dos"]["machine"] == "MOCK DOS A"
+    finally:
+        server.CONFIG.pop("no_default", None)
+        await a.close()
