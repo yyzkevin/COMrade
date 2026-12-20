@@ -113,7 +113,9 @@ static void pump_priv( void );
     "mov  ss, ax"                    \
     "mov  sp, word ptr g_new_sp"     \
     "sti"                            \
+    "push ds"                        \
     "call dword ptr g_fn"            \
+    "pop  ds"                        \
     "cli"                            \
     "mov  ss, word ptr g_sv_ss"      \
     "mov  sp, word ptr g_sv_sp"      \

@@ -41,6 +41,12 @@
 
 static uint8_t  inbuf[ INBUF_SZ ];
 static unsigned inLen = 0;
+
+/* A frame cut off by a dropped link is discarded once the line has been silent
+   this long, so that the next request is not taken for the rest of it.  Shorter
+   than the bridge's 8 s request timeout. */
+#define FRAME_GAP_TICKS  91u                     /* 5 s of 18.2 Hz BIOS ticks */
+static unsigned lastRxTick = 0;
 static uint8_t  outbuf[ OUTBUF_SZ ];
 static uint8_t *cbuf = 0;                        /* LZSS output scratch, OUTBUF_SZ; 0 = off */
 static uint8_t far *inDosPtr = (uint8_t far *)0;
@@ -447,6 +453,11 @@ void serial_on_rx( void )
 {
   for ( ;; ) {
     int c;
+    if ( serial_rx_count( ) ) {
+      unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
+      if ( inLen && now - lastRxTick > FRAME_GAP_TICKS ) inLen = 0;
+      lastRxTick = now;
+    }
     while ( inLen < INBUF_SZ && ( c = serial_rx_get( ) ) >= 0 ) inbuf[ inLen++ ] = (uint8_t)c;
     parse_frames( );
     /* Do NOT drain deferred keys here: this runs from the serial ISR (incl. the
