@@ -34,6 +34,7 @@ BUF = 0x1000          # where stage 2 collects the payload (the .COM's own segme
 LINE = 100            # characters per COPY CON line (DOS takes up to 127)
 FILLER = ord("A")     # `inc cx`: harmless where it runs, and the imm byte after a line break
 VIDEO_ROW = 24        # the bottom row of an 80x25 colour text screen (segment B800h): stage 2's progress bar
+SAVED_ROW = 0x0F00    # where stage 2 keeps what that row showed, to put it back at the end (below BUF)
 S2_LINE = 125         # stage 2 bytes on its first line (after the filler); then 126 a line
 
 
@@ -114,6 +115,12 @@ def stage2(base: int, name: str) -> bytes:
     abs16(0xA3, target="base")                 # mov [base], ax
     call("rddiv")                              # the console's divisor, to fall back to
     abs16(0xA3, target="orig")                 # mov [orig], ax
+    # Keep the bottom row of the screen, which the progress bar draws over, to put it back at the end.
+    b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax,0B800h / mov ds,ax
+    b(0xBE, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov si, row
+    b(0xBF, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov di, SAVED_ROW   (es = our segment)
+    b(0xB9, 80, 0x00, 0xF3, 0xA5)              # mov cx,80 / rep movsw
+    b(0x1F, 0x89, 0xEF)                        # pop ds / mov di,bp
     b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # divisor: high nibble
     b(0xB1, 0x04, 0xD2, 0xE0, 0x88, 0xC3)      # mov cl,4 / shl al,cl / mov bl,al
     b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # low nibble
@@ -202,6 +209,11 @@ def stage2(base: int, name: str) -> bytes:
 
     # ---- "." : write the file
     label("done")
+    # Put the bottom row back as it was before the progress bar.
+    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
+    b(0xBE, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov si, SAVED_ROW
+    b(0xBF, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov di, row
+    b(0xB9, 80, 0x00, 0xF3, 0xA5, 0x07)        # mov cx,80 / rep movsw / pop es
     b(0xB4, 0x3C, 0x31, 0xC9)                  # mov ah,3Ch / xor cx,cx  (create, normal attributes)
     abs16(0xBA, target="name")                 # mov dx, name
     b(0xCD, 0x21)
@@ -474,7 +486,7 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
     cuts = [0] + [p_ + 2 for p_ in breaks]
     ends = breaks + [len(want)]
     s2_lines = [bytes([FILLER]) + s2[cuts[0]:ends[0]]] + [s2[c:e] for c, e in zip(cuts[1:], ends[1:])]
-    if 0x100 + sum(len(l) + 2 for l in [*lines, *s2_lines]) > BUF:
+    if 0x100 + sum(len(l) + 2 for l in [*lines, *s2_lines]) > SAVED_ROW:
         raise LoaderError("the loader runs into its own buffer")
     out = [bytes(l) for l in lines] + s2_lines
     for l in out:

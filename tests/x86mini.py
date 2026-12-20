@@ -22,7 +22,11 @@ class Cpu:
     def __init__(self, image: bytes, fs: dict):
         self.mem = bytearray(0x10000)
         self.ds = 0                    # 0 = the .COM's own segment; 0xB800 = the colour text screen
-        self.video = bytearray(4000)   # what the program wrote to the screen (80x25 cells)
+        self.es = 0
+        self.video = bytearray(b"\x20\x07" * 2000)   # the screen (80x25 cells), blank to start with
+        for i, ch in enumerate(b"C:\\>CTTY COM1"):    # the bottom row shows the last command typed
+            self.video[24 * 160 + 2 * i] = ch
+        self.bar_writes = 0            # blocks the program drew straight into it
         # One 8250 UART (COM1 at 3F8h, COM2 at 2F8h, as the BIOS data area says): the program can drive the port
         # itself. Received bytes come from `rx` (an asyncio.Queue, set by whoever runs the program); sent bytes go
         # to putc. The divisor starts at 2400 baud's.
@@ -241,11 +245,36 @@ class Cpu:
                 r["sp"] = (r["sp"] - 2) & 0xFFFF; self.mem[r["sp"]] = self.ds & 0xFF; self.mem[r["sp"] + 1] = self.ds >> 8
             elif op == 0x1F:                     # pop ds
                 self.ds = self.mem[r["sp"]] | (self.mem[r["sp"] + 1] << 8); r["sp"] = (r["sp"] + 2) & 0xFFFF
-            elif op == 0x8E:                     # mov ds, r16
+            elif op == 0x8E:                     # mov ds/es, r16
                 modrm = self.fetch()
-                if modrm & 0xF8 != 0xD8:
+                if modrm & 0xF8 == 0xD8:
+                    self.ds = r[self.REGS16[modrm & 7]]
+                elif modrm & 0xF8 == 0xC0:
+                    self.es = r[self.REGS16[modrm & 7]]
+                else:
                     raise Unsupported("8E")
-                self.ds = r[self.REGS16[modrm & 7]]
+            elif op == 0x06:                     # push es
+                r["sp"] = (r["sp"] - 2) & 0xFFFF; self.mem[r["sp"]] = self.es & 0xFF; self.mem[r["sp"] + 1] = self.es >> 8
+            elif op == 0x07:                     # pop es
+                self.es = self.mem[r["sp"]] | (self.mem[r["sp"] + 1] << 8); r["sp"] = (r["sp"] + 2) & 0xFFFF
+            elif op == 0xBE:                     # mov si, imm16
+                r["si"] = self.fetch16()
+            elif op == 0xB9:                     # mov cx, imm16
+                r["cx"] = self.fetch16()
+            elif op == 0xF3:                     # rep movsw (between our segment and the screen)
+                if self.fetch() != 0xA5:
+                    raise Unsupported("F3")
+                seg = lambda s_: self.video if s_ == 0xB800 else self.mem if s_ == 0 else None
+                src, dst = seg(self.ds), seg(self.es)
+                if src is None or dst is None:
+                    raise Unsupported("movsw segment")
+                while r["cx"]:
+                    for k in range(2):
+                        a, d = r["si"] + k, r["di"] + k
+                        v = src[a] if a < len(src) else 0
+                        if d < len(dst):
+                            dst[d] = v
+                    r["si"] = (r["si"] + 2) & 0xFFFF; r["di"] = (r["di"] + 2) & 0xFFFF; r["cx"] -= 1
             elif op == 0xC7:                     # mov word [bx+d16], imm16 (only into the screen)
                 modrm = self.fetch()
                 if modrm != 0x87 or self.ds != 0xB800:
@@ -253,6 +282,7 @@ class Cpu:
                 a = (r["bx"] + self.fetch16()) & 0xFFFF; v = self.fetch16()
                 if a + 1 < len(self.video):
                     self.video[a], self.video[a + 1] = v & 0xFF, v >> 8
+                self.bar_writes += 1
             elif op == 0xB0:                     # mov al, imm8
                 self.w8(0, self.fetch())
             elif op == 0xB5:                     # mov ch, imm8

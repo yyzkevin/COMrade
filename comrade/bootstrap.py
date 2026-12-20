@@ -357,8 +357,10 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
         if not lower:
             raise BootstrapError(f"blocks keep failing even at {cur} baud: check the cable")
         say(f"blocks keep failing at {cur} baud; stepping down")
-        for s_ in lower:                       # a failed change leaves us at the console's speed: try the next
-            if await change(s_):
+        for s_ in lower:
+            # The request itself may have been lost on the bad line: then we're back at the console's speed, and
+            # the same speed is asked for again from there before going lower.
+            if await change(s_) or (cur == baud and s_ != baud and await change(s_)):
                 break
     pos = cm.console_pos
     await cm.console_write(b".")
