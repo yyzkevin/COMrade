@@ -384,6 +384,14 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
     console's speed now; with `speed` and `set_speed` the loader's transfer (and COMRADE after it) goes faster
     (see _run_loader)."""
     say = progress or (lambda msg: None)
+    # A bridge that has only just connected may still be finding the prompt (its first probes are being echoed):
+    # give it a few seconds before calling the line not a DOS prompt.
+    for _ in range(40):
+        if cm.console_mode or cm.connected.is_set():
+            break
+        await asyncio.sleep(0.25)
+    if cm.connected.is_set():
+        raise BootstrapError("COMRADE is already running on this machine: nothing to install")
     if not cm.console_mode:
         raise BootstrapError("no plain DOS prompt on this line: on the DOS machine run "
                              "MODE COM1:9600,N,8,1 then CTTY COM1 (use your COM port), then try again")
