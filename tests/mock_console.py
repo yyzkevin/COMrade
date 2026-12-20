@@ -15,11 +15,15 @@ import re
 
 from comrade import protocol
 from mock_dos import MockDos
+from x86mini import Cpu
 
 
 class MockConsoleDos(MockDos):
-    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, **kw):
+    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), **kw):
         super().__init__(*a, **kw)
+        self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
+        self.prog_in: asyncio.Queue | None = None
+        self.programs_run: list[str] = []
         self.has_debug = has_debug
         self.drop_every = drop_every     # test hook: lose every Nth received byte (like a UART overrun)
         self.mode = "command"            # command | debug | copycon | agent
@@ -51,6 +55,11 @@ class MockConsoleDos(MockDos):
                 for b in data:
                     self.received += 1
                     if self.drop_every and self.received % self.drop_every == 0:
+                        continue
+                    if self.received in self.drop_at:
+                        continue
+                    if self.mode == "program":
+                        self.prog_in.put_nowait(b)          # a running .COM reads stdin itself (no echo)
                         continue
                     await self._key(b)
                     if self.mode == "agent":
@@ -141,6 +150,17 @@ class MockConsoleDos(MockDos):
             self.copy_target = m.group(1)
             self.copy_lines = []
             return
+        m = re.fullmatch(r"DEL (\S+)", up)
+        if m:
+            self.fs.pop(m.group(1), None)
+            return
+        if up + ".COM" in self.fs:                     # run a .COM: the test x86 runs it on our stdin/stdout
+            self.programs_run.append(up)
+            self.mode = "program"
+            self.prog_in = asyncio.Queue()
+            image = bytes(self.fs[up + ".COM"])
+            asyncio.ensure_future(self._run_program(image))
+            return
         bat = up + ".BAT"
         if bat in self.fs:
             for line in self.fs[bat].decode().splitlines():
@@ -154,6 +174,21 @@ class MockConsoleDos(MockDos):
                         self.cols, self.rows, self.chunk_max, self.machine))
             return
         self._out("Bad command or file name\r\n")
+
+    async def _run_program(self, image: bytes):
+        async def getc():
+            return await self.prog_in.get()
+
+        def putc(c):
+            self._writer.write(bytes([c]))
+        try:
+            await Cpu(image, self.fs).run(getc, putc)
+        except Exception as exc:  # noqa: BLE001 — a crash in the loader shows as DOS output, like a hang would
+            self._out(f"\r\n[program crashed: {exc}]\r\n")
+        self.mode = "command"
+        self._out("\r\n")
+        self._prompt()
+        await self._writer.drain()
 
     def _debug(self, text: str) -> bool:
         """Run one DEBUG command; False if DEBUG is now waiting for a register value."""

@@ -20,6 +20,8 @@ import asyncio
 import logging
 import re
 
+from . import printable
+
 log = logging.getLogger("comrade.bootstrap")
 
 PROMPT = re.compile(rb"[A-Za-z]:\\[^\r\n>]{0,64}>\s*$")   # COMMAND.COM prompt at the end of the text
@@ -100,31 +102,13 @@ class Console:
         return await self.line(text, PROMPT, timeout)
 
 
-async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", directory: str = "",
-                    window: int = 4, progress=None, connect_timeout: float = 30.0,
-                    char_timeout: float = 3.0) -> dict:
-    """Install COMRADE.EXE through a CTTY console and start it. `cm` must be in console mode."""
-    say = progress or (lambda msg: None)
-    if not cm.console_mode:
-        raise BootstrapError("no plain DOS prompt on this line: on the DOS machine run "
-                             "MODE COM1:9600,N,8,1 then CTTY COM1 (use your COM port), then try again")
-    con = Console(cm, window=window, char_timeout=char_timeout, progress=say)
-    d = directory.rstrip("\\")
-    if d:
-        d += "\\"
-
-    # A clean prompt: ESC cancels any half-typed line (e.g. bytes left in the UART), CR asks for a prompt.
-    start = cm.console_pos
-    await cm.console_write(b"\x1b\r")
-    await cm.console_wait(PROMPT, start, 10.0)
-
+async def _install_with_debug(cm, con, exe: bytes, say):
     say("checking for DEBUG")
     out = await con.line("DEBUG", re.compile(rb"(\n-$)|([A-Za-z]:\\[^\r\n>]{0,64}>\s*$)"), 15.0)
     if not out.rstrip().endswith("-"):
-        raise BootstrapError("this DOS has no DEBUG command (needed to type the EXE in). "
+        raise BootstrapError("this DOS has no DEBUG command. "
                              f"DOS said: {out.strip()[:120]!r}")
-
-    script = debug_script(exe, f"{d}COMRADE.BIN")
+    script = debug_script(exe, "COMRADE.BIN")
     total = len(script)
     say(f"typing COMRADE.EXE in with DEBUG ({len(exe)} bytes, {total} lines)")
     for n, cmd in enumerate(script, 1):
@@ -142,12 +126,108 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
                 raise BootstrapError(f"DEBUG rejected {cmd[:30]!r}: {out.strip()[:120]!r}")
         if n % 100 == 0:
             say(f"{n}/{total} lines typed")
-
     say("renaming to COMRADE.EXE")
-    await con.command(f"IF EXIST {d}COMRADE.EXE DEL {d}COMRADE.EXE")
-    out = await con.command(f"REN {d}COMRADE.BIN COMRADE.EXE")
+    await con.command("IF EXIST COMRADE.EXE DEL COMRADE.EXE")
+    out = await con.command("REN COMRADE.BIN COMRADE.EXE")
     if re.search(r"(not found|error|denied)", out, re.I):
         raise BootstrapError(f"couldn't rename COMRADE.BIN: {out.strip()[:120]!r}")
+    return {"method": "debug", "lines_typed": total}
+
+
+async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10.0):
+    """Type the printable loader in with COPY CON, run it, and stream the EXE to it as letters,
+    one ack per 8 bytes so the sender never gets ahead of DOS."""
+    if len(exe) > printable.MAX_PAYLOAD:
+        raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
+    lines = printable.build("COMRADE.EXE")
+    say(f"typing a {sum(map(len, lines))}-character loader in with COPY CON")
+    await con.line("COPY CON CLOAD.COM", None)
+    for text in lines:
+        await con.line(text, None)
+    out = await con.line("\x1a", PROMPT, 15.0)
+    if not re.search(r"1\s+file", out, re.I):
+        raise BootstrapError(f"COPY CON didn't save the loader: {out.strip()[:120]!r}")
+
+    data = printable.encode(exe)
+    for attempt in range(2):
+        await con._type_exact("CLOAD")
+        start = cm.console_pos
+        await cm.console_write(b"\r")
+        end, got = await cm.console_wait(re.compile(rb"\x06|[A-Za-z]:\\[^\r\n>]{0,64}>\s*$"), start, 20.0)
+        if got != "\x06":
+            raise BootstrapError(f"the loader didn't start: {cm.console_text(start).strip()[:120]!r}")
+        say(f"sending COMRADE.EXE ({len(exe)} bytes)")
+        try:
+            for i in range(0, len(data), 16):
+                chunk = data[i:i + 16]
+                pos = cm.console_pos
+                await cm.console_write(chunk.encode("ascii"))
+                if len(chunk) == 16:
+                    await cm.console_wait(b"+", pos, ack_timeout)
+                if i and i % (16 * 512) == 0:
+                    say(f"{i // 2} of {len(exe)} bytes sent")
+        except TimeoutError:
+            # A lost character: stage 2 is waiting for one more. End it, and try once more.
+            say("a character was lost on the line; sending again")
+            pos = cm.console_pos
+            await cm.console_write(b"A.")
+            try:
+                await cm.console_wait(PROMPT, pos, 20.0)
+            except TimeoutError:
+                pass
+            if attempt:
+                raise BootstrapError("characters keep getting lost on the serial line; try a lower "
+                                     "speed (MODE COM1:2400,N,8,1)") from None
+            continue
+        pos = cm.console_pos
+        await cm.console_write(b".")
+        end, got = await cm.console_wait(re.compile(rb"[!?]"), pos, 60.0)
+        if got == "?":
+            raise BootstrapError("DOS couldn't write COMRADE.EXE (disk full or write-protected? "
+                                 "pick a writable directory)")
+        await cm.console_wait(PROMPT, end, 20.0)
+        await con.command("DEL CLOAD.COM")
+        return {"method": "loader", "loader_chars": sum(map(len, lines))}
+
+
+async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", directory: str = "",
+                    window: int = 4, progress=None, connect_timeout: float = 30.0,
+                    char_timeout: float = 3.0, method: str = "auto", ack_timeout: float = 10.0) -> dict:
+    """Install COMRADE.EXE through a CTTY console and start it. `cm` must be in console mode."""
+    say = progress or (lambda msg: None)
+    if not cm.console_mode:
+        raise BootstrapError("no plain DOS prompt on this line: on the DOS machine run "
+                             "MODE COM1:9600,N,8,1 then CTTY COM1 (use your COM port), then try again")
+    con = Console(cm, window=window, char_timeout=char_timeout, progress=say)
+    d = directory.rstrip("\\")
+    if d:
+        d += "\\"
+
+    # A clean prompt: ESC cancels any half-typed line (e.g. bytes left in the UART), CR asks for a prompt.
+    start = cm.console_pos
+    await cm.console_write(b"\x1b\r")
+    await cm.console_wait(PROMPT, start, 10.0)
+
+    if d:
+        drive, rest = (d[:2], d[2:]) if d[1:2] == ":" else ("", d)
+        if drive:
+            await con.command(drive)
+        if rest.strip("\\"):
+            out = await con.command(f"CD {rest.rstrip(chr(92)) or chr(92)}")
+            if re.search(r"invalid|not found", out, re.I):
+                raise BootstrapError(f"can't change to {directory!r}: {out.strip()[:120]!r}")
+
+    how = None
+    if method in ("auto", "loader"):
+        try:
+            how = await _install_with_loader(cm, con, exe, say, ack_timeout)
+        except BootstrapError as exc:
+            if method == "loader":
+                raise
+            say(f"the COPY CON loader didn't work ({exc}); trying DEBUG")
+    if how is None:
+        how = await _install_with_debug(cm, con, exe, say)
+    d = ""                                             # we're in the target directory now
 
     # A batch file gives the console back to the keyboard and loads the agent on the same port.
     load = f"{d}COMRADE /COM{com}" + (f" {agent_args.strip()}" if agent_args.strip() else "")
@@ -166,5 +246,6 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
     except asyncio.TimeoutError:
         raise BootstrapError("COMRADE was started but didn't answer on the serial line; check the "
                              "DOS screen (wrong COM port, or another driver on that port?)") from None
-    return {"installed": f"{d or ''}COMRADE.EXE", "started_with": load, "lines_typed": total,
+    where = (directory.rstrip("\\") + "\\") if directory else ""
+    return {"installed": f"{where}COMRADE.EXE", "started_with": load, **how,
             "lines_retyped": con.retyped, "hello": cm.hello}
