@@ -26,61 +26,146 @@ import base64
 import logging
 import os
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from . import console as console_mod
+from . import bootstrap as bootstrap_mod
 from . import keymap, protocol, screen
 from .connection import ConnectionManager
 
 log = logging.getLogger("comrade.server")
 
-# Set by __main__ before mcp.run().
+# Set by __main__ before mcp.run(). CONFIG describes the single machine given with --serial/--tcp
+# (named "dos"); MACHINES holds any given with --machine NAME=ENDPOINT. One bridge can drive several
+# DOS boxes at once: every tool takes an optional `machine`.
 CONFIG = {"transport": "tcp", "host": "127.0.0.1", "port": 7777,
           "device": "/dev/ttyUSB0", "baud": 115200,
           "op_timeout": 8.0, "chunk_max": 1024}
+MACHINES: dict[str, dict] = {}
+DEFAULT_NAME = "dos"
 
-# Single shared connection manager (one DOS box per bridge).
-_state: dict = {"cm": None}
+
+class Machine:
+    def __init__(self, name: str, spec: dict):
+        self.name = name
+        self.spec = spec
+        self.cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+
+    def endpoint(self) -> str:
+        sp = self.spec
+        if sp["transport"] == "tcp":
+            return f"tcp:{sp['host']}:{sp['port']}"
+        return f"serial:{sp['device']}@{sp['baud']}"
+
+    async def open_stream(self):
+        sp = self.spec
+        if sp["transport"] == "tcp":
+            return await asyncio.open_connection(sp["host"], sp["port"])
+        try:
+            import serial_asyncio  # pyserial-asyncio, only needed for real hardware
+        except ImportError as exc:
+            raise RuntimeError(
+                "the serial transport needs pyserial-asyncio: "
+                "`pip install pyserial-asyncio` (or `pip install -e .`)") from exc
+        dev = sp["device"]
+        try:
+            return await serial_asyncio.open_serial_connection(url=dev, baudrate=sp["baud"])
+        except Exception as exc:  # noqa: BLE001 — surface a usable message, not a raw traceback
+            raise RuntimeError(
+                f"cannot open serial device {dev!r} at {sp['baud']} baud: {exc}. "
+                f"Check the node exists (`dmesg | grep tty`) and you are in the "
+                f"`dialout` group.") from exc
+
+    async def start(self):
+        await self.cm.start(self.open_stream)
+
+    async def stop(self):
+        await self.cm.stop()
 
 
-def _cm() -> ConnectionManager:
-    cm = _state["cm"]
-    if cm is None:
+_machines: dict[str, Machine] = {}
+_state: dict = {"started": False, "cm": None}   # "cm": a single injected link (tests, embedding)
+
+
+def parse_endpoint(text: str, baud: int = 115200) -> dict:
+    """'tcp:HOST:PORT', 'HOST:PORT', 'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3')."""
+    t = text.strip()
+    if t.startswith("tcp:"):
+        t = t[4:]
+    elif t.startswith("serial:") or t.startswith("/dev/") or t.upper().startswith("COM"):
+        dev = t[7:] if t.startswith("serial:") else t
+        if "@" in dev:
+            dev, b = dev.rsplit("@", 1)
+            baud = int(b)
+        return {"transport": "serial", "device": dev, "baud": baud}
+    host, _, port = t.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"can't read endpoint {text!r}: use tcp:HOST:PORT or serial:DEVICE[@BAUD]")
+    return {"transport": "tcp", "host": host.strip("[]"), "port": int(port)}
+
+
+def _cm(machine: str | None = None) -> ConnectionManager:
+    if machine is None and _state.get("cm") is not None:
+        return _state["cm"]
+    if not _state["started"]:
         raise RuntimeError("bridge not started")
-    return cm
+    if machine is None:
+        if len(_machines) == 1:
+            return next(iter(_machines.values())).cm
+        if not _machines:
+            raise RuntimeError("no machines: add one with machine_add")
+        raise ValueError("several machines are configured; say which with machine=… "
+                         f"(one of: {', '.join(sorted(_machines))})")
+    m = _machines.get(machine)
+    if m is None:
+        raise ValueError(f"no machine named {machine!r} (have: {', '.join(sorted(_machines)) or 'none'})")
+    return m.cm
 
 
-async def _open_stream():
-    if CONFIG["transport"] == "tcp":
-        return await asyncio.open_connection(CONFIG["host"], CONFIG["port"])
-    try:
-        import serial_asyncio  # pyserial-asyncio, only needed for real hardware
-    except ImportError as exc:
-        raise RuntimeError(
-            "the --serial transport needs pyserial-asyncio: "
-            "`pip install pyserial-asyncio` (or `pip install -e .`)") from exc
-    dev = CONFIG["device"]
-    try:
-        return await serial_asyncio.open_serial_connection(
-            url=dev, baudrate=CONFIG["baud"])
-    except Exception as exc:  # noqa: BLE001 — surface a usable message, not a raw traceback
-        raise RuntimeError(
-            f"cannot open serial device {dev!r} at {CONFIG['baud']} baud: {exc}. "
-            f"Check the node exists (`dmesg | grep tty`) and you are in the "
-            f"`dialout` group.") from exc
+async def _add_machine(name: str, spec: dict) -> Machine:
+    if name in _machines:
+        raise ValueError(f"there is already a machine named {name!r}")
+    m = Machine(name, spec)
+    _machines[name] = m
+    await m.start()
+    return m
+
+
+def bundled_exe() -> str | None:
+    """COMRADE.EXE that ships with this bridge: $COMRADE_EXE, else dist/ next to the package,
+    else dist/ in the working directory."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.environ.get("COMRADE_EXE"),
+                 os.path.join(os.path.dirname(here), "dist", "COMRADE.EXE"),
+                 os.path.join(here, "dist", "COMRADE.EXE"),
+                 os.path.join(os.getcwd(), "dist", "COMRADE.EXE")):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
 
 
 @asynccontextmanager
 async def _lifespan(_server: FastMCP):
-    cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
-    await cm.start(_open_stream)
-    _state["cm"] = cm
+    _state["started"] = True
+    specs = dict(MACHINES)
+    if not specs:
+        specs[DEFAULT_NAME] = {k: CONFIG[k] for k in ("transport", "host", "port", "device", "baud")}
+    for name, spec in specs.items():
+        await _add_machine(name, spec)
     try:
-        yield {"cm": cm}
+        yield {"machines": _machines}
     finally:
-        await cm.stop()
-        _state["cm"] = None
+        for m in list(_machines.values()):
+            await m.stop()
+        _machines.clear()
+        _state["started"] = False
+
+
+MachineArg = Annotated[str | None, Field(
+    description="Which machine (a name from machines_list). Leave out when only one is connected.")]
 
 
 mcp = FastMCP("comrade", lifespan=_lifespan)
@@ -90,8 +175,8 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
           description="Connection status to the DOS box plus its HELLO info "
                       "(screen size, protocol version, machine). Includes a "
                       "round-trip ping when connected.")
-async def dos_status() -> dict:
-    cm = _cm()
+async def dos_status(machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     st = cm.status()
     if st["connected"]:
         try:
@@ -102,13 +187,99 @@ async def dos_status() -> dict:
     return st
 
 
+@mcp.tool(name="machines_list",
+          description="List the DOS machines this bridge is connected to (or trying to reach): name, "
+                      "endpoint, and mode -- 'comrade' (COMRADE.EXE answering: every tool works), "
+                      "'console' (a plain DOS prompt is on the line after CTTY COMx: use "
+                      "bootstrap_agent to install and start COMRADE), or 'waiting' (nothing "
+                      "answering yet). Pass a name as `machine` to the other tools.")
+async def machines_list() -> dict:
+    if not _state["started"]:
+        raise RuntimeError("bridge not started")
+    out = []
+    for name, m in sorted(_machines.items()):
+        st = m.cm.status()
+        st.update(name=name, endpoint=m.endpoint())
+        out.append(st)
+    return {"machines": out}
+
+
+@mcp.tool(name="machine_add",
+          description="Connect to another DOS machine. endpoint is tcp:HOST:PORT (an emulator's COM "
+                      "port, a ser2net/Wi-Fi serial relay) or serial:DEVICE[@BAUD] (e.g. "
+                      "serial:/dev/ttyUSB0@115200). The link comes up in the background and "
+                      "reconnects by itself; check it with machines_list.")
+async def machine_add(name: str, endpoint: str) -> dict:
+    if not _state["started"]:
+        raise RuntimeError("bridge not started")
+    name = name.strip()
+    if not name or len(name) > 40:
+        raise ValueError("give the machine a short name")
+    spec = parse_endpoint(endpoint, CONFIG.get("baud", 115200))
+    m = await _add_machine(name, spec)
+    await asyncio.sleep(0.5)          # let a quick HELLO or DOS prompt arrive before reporting
+    st = m.cm.status()
+    st.update(name=name, endpoint=m.endpoint())
+    return st
+
+
+@mcp.tool(name="machine_remove",
+          description="Disconnect from a machine and forget it (nothing on the DOS side changes).")
+async def machine_remove(name: str) -> dict:
+    m = _machines.pop(name, None)
+    if m is None:
+        raise ValueError(f"no machine named {name!r}")
+    await m.stop()
+    return {"removed": name}
+
+
+@mcp.tool(name="bootstrap_agent",
+          description="Install and start COMRADE.EXE on a DOS machine that only has a plain DOS "
+                      "prompt on its serial port -- no disk or network access needed. First, on "
+                      "the DOS machine: MODE COM1:9600,N,8,1 then CTTY COM1 (your port and speed; "
+                      "the bridge's link must use the same speed). machines_list then shows the "
+                      "machine in 'console' mode. This types the EXE in with DEBUG (checking every "
+                      "echoed character), renames it to COMRADE.EXE, and runs a batch file that "
+                      "gives the console back to the keyboard (CTTY CON) and loads COMRADE on the "
+                      "same port. A 32 KB EXE is about 100,000 typed characters of hex, so it takes "
+                      "a few minutes at 9600 baud. Needs DEBUG on the DOS machine (MS-DOS, PC DOS, "
+                      "FreeDOS, Windows 9x all have it).")
+async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: str = "",
+                          agent_args: str = "", host_path: str | None = None,
+                          window: int = 4) -> dict:
+    cm = _cm(machine)
+    name = machine or next(iter(_machines))
+    m = _machines[name]
+    path = host_path or bundled_exe()
+    if not path:
+        raise RuntimeError("no COMRADE.EXE to install: build it (./build.sh) or set COMRADE_EXE")
+    with open(path, "rb") as f:
+        exe = f.read()
+    if not 1 <= com <= 4:
+        raise ValueError("com is 1-4")
+    args = agent_args
+    if m.spec["transport"] == "serial" and "/b" not in args.lower():
+        args = f"{args} /B {m.spec['baud']}".strip()    # keep the speed the bridge is using
+    steps: list[str] = []
+    result = await bootstrap_mod.bootstrap(cm, exe, com=com, agent_args=args, directory=directory,
+                                           window=window, progress=steps.append)
+    result["steps"] = steps
+    try:
+        h = await cm.file_hash(result["installed"])
+        import zlib
+        result["verified"] = (h.get("length") == len(exe) and h.get("crc32") == (zlib.crc32(exe) & 0xFFFFFFFF))
+    except Exception as exc:  # noqa: BLE001 — verification is a bonus, the agent is already running
+        result["verified"] = f"couldn't check ({exc})"
+    return result
+
+
 @mcp.tool(name="screen_read",
           description="Read the current DOS text screen (the painted 80x25 "
                       "window) and cursor. Use this for full-screen / TUI "
                       "programs (editors). For scrolling command output use "
                       "console_read instead.")
-async def screen_read(annotate_cursor: bool = False, include_cells: bool = False) -> dict:
-    cm = _cm()
+async def screen_read(annotate_cursor: bool = False, include_cells: bool = False, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     payload = await cm.get_screen()
     view = screen.render(payload)
     return view.to_dict(include_cells=include_cells, annotate_cursor=annotate_cursor)
@@ -120,8 +291,8 @@ async def screen_read(annotate_cursor: bool = False, include_cells: bool = False
                       "get only new output (start with since=0). This captures "
                       "fast-scrolling output (compilers, DIR, build logs) that "
                       "a screen snapshot would miss.")
-async def console_read(since: int = 0, max_bytes: int = 0) -> dict:
-    cm = _cm()
+async def console_read(since: int = 0, max_bytes: int = 0, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     max_len = max_bytes if max_bytes > 0 else (cm.chunk_max or 1024)
     chunk = await cm.read_console(since, max_len)
     return console_mod.format_chunk(chunk)
@@ -148,8 +319,8 @@ _KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
                       "Keys are paced at ~human speed in buffer-safe batches; pass "
                       "delay_ms to change the per-key rate (0 = send all at once).")
 async def keys_send(keys: str, method: str = "bios",
-                    delay_ms: float | None = None) -> dict:
-    cm = _cm()
+                    delay_ms: float | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     d = _KEY_DELAY_MS if delay_ms is None else float(delay_ms)
     if method == "hardware":
         key_seqs = keymap.to_scancode_keys(keys)
@@ -167,8 +338,8 @@ async def keys_send(keys: str, method: str = "bios",
                       "-- for games / held keys. key is a name like 'Up', 'Left', "
                       "'Space', 'Ctrl', or a single character. Release it with "
                       "key_up. (8042 controller; needs the box to accept cmd 0xD2.)")
-async def key_down(key: str) -> dict:
-    cm = _cm()
+async def key_down(key: str, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     n = await cm.send_keys_raw(keymap.key_make(key))
     return {"ok": True, "key": key, "event": "down", "scancodes_sent": n}
 
@@ -176,8 +347,8 @@ async def key_down(key: str) -> dict:
 @mcp.tool(name="key_up",
           description="Release a key previously held with key_down (hardware "
                       "injection). key as in key_down.")
-async def key_up(key: str) -> dict:
-    cm = _cm()
+async def key_up(key: str, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     n = await cm.send_keys_raw(keymap.key_break(key))
     return {"ok": True, "key": key, "event": "up", "scancodes_sent": n}
 
@@ -211,8 +382,8 @@ def _host_path(p: str, must_exist: bool = False) -> str:
                       "transfer is verified end-to-end (CRC-32) with retry; the "
                       "result is metadata only (size, crc32, sha256), no content.")
 async def file_read(path: str, offset: int = 0, length: int = -1,
-                    encoding: str = "text", dest_path: str | None = None) -> dict:
-    cm = _cm()
+                    encoding: str = "text", dest_path: str | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     if dest_path is not None:
         meta = await cm.read_file_to(path, _host_path(dest_path),
                                      offset, None if length < 0 else length)
@@ -235,8 +406,8 @@ async def file_read(path: str, offset: int = 0, length: int = -1,
                       "(overwrites; bytes bypass the model context; verified "
                       "end-to-end with CRC-32 + retry); data is then ignored.")
 async def file_write(path: str, data: str = "", mode: str = "overwrite",
-                     encoding: str = "text", src_path: str | None = None) -> dict:
-    cm = _cm()
+                     encoding: str = "text", src_path: str | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     if src_path is not None:
         meta = await cm.write_file_from(path, _host_path(src_path, must_exist=True))
         return {"ok": True, "mode": "direct", "path": path, **meta}
@@ -253,8 +424,8 @@ async def file_write(path: str, data: str = "", mode: str = "overwrite",
                       "hashed too and {match: bool} is returned, so you can confirm "
                       "a DOS file and a host file are byte-identical. The agent "
                       "reads the whole file in a DOS-safe window.")
-async def file_hash(path: str, host_path: str | None = None) -> dict:
-    cm = _cm()
+async def file_hash(path: str, host_path: str | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     h = await cm.file_hash(path)
     if h["status"] != protocol.Status.OK:
         raise protocol.DosError(h["status"], f"file_hash failed for {path}")
@@ -277,8 +448,8 @@ async def file_hash(path: str, host_path: str | None = None) -> dict:
                       "'A:\\\\*.*', 'C:\\\\DOS\\\\*.EXE', or a drive root 'C:\\\\'. "
                       "Returns entries with name, size, attributes and mtime. "
                       "Hidden, system and subdirectory entries are included.")
-async def dir_list(path: str) -> dict:
-    cm = _cm()
+async def dir_list(path: str, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     if path.endswith("\\") or path.endswith(":"):
         path = path + "*.*"                          # 'C:\' -> 'C:\*.*'
     entries = await cm.list_dir(path)
@@ -289,8 +460,8 @@ async def dir_list(path: str) -> dict:
           description="Stat a single file or directory on the DOS filesystem "
                       "out-of-band. Give an exact path (e.g. 'C:\\\\FOO.TXT'). "
                       "Returns {exists, entry:{name,size,attr,mtime,is_dir,...}}.")
-async def file_stat(path: str) -> dict:
-    cm = _cm()
+async def file_stat(path: str, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     entries = await cm.list_dir(path)
     match = entries[0] if entries else None
     return {"path": path, "exists": match is not None, "entry": match}
@@ -303,8 +474,8 @@ async def file_stat(path: str) -> dict:
                       "attributes.")
 async def file_setattr(path: str, hidden: bool | None = None,
                        system: bool | None = None, readonly: bool | None = None,
-                       archive: bool | None = None) -> dict:
-    cm = _cm()
+                       archive: bool | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     attr = await cm.file_attr(path, do_set=False)        # current, to preserve unset flags
 
     def apply(bit, val):
@@ -361,8 +532,8 @@ def _hexdump(data: bytes, base: int) -> str:
                       "hex string ('B800:0000'), or a hex string. Returns the bytes "
                       "as hex (or base64 if encoding='base64'). E.g. read the BIOS "
                       "data area, video RAM, or ROMs.")
-async def mem_read(address, length: int, encoding: str = "hex") -> dict:
-    cm = _cm()
+async def mem_read(address, length: int, encoding: str = "hex", machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     addr = _parse_addr(address)
     if not (0 < length <= 0x10000) or addr + length > 0x100000:
         raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
@@ -376,8 +547,8 @@ async def mem_read(address, length: int, encoding: str = "hex") -> dict:
                       "corrupt DOS/the agent or crash the box -- it is an unguarded "
                       "hardware/debug poke. address as in mem_read; data is hex "
                       "(or base64 if encoding='base64').")
-async def mem_write(address, data: str, encoding: str = "hex") -> dict:
-    cm = _cm()
+async def mem_write(address, data: str, encoding: str = "hex", machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     addr = _parse_addr(address)
     raw = bytes.fromhex(data) if encoding == "hex" else base64.b64decode(data)
     if addr + len(raw) > 0x100000:
@@ -390,8 +561,8 @@ async def mem_write(address, data: str, encoding: str = "hex") -> dict:
           description="Hex + ASCII dump of DOS memory, DEBUG 'D'-style (16 bytes "
                       "per row). address as in mem_read; length defaults to 128. "
                       "Returns {text} ready to read, plus the raw hex.")
-async def mem_dump(address, length: int = 128) -> dict:
-    cm = _cm()
+async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     addr = _parse_addr(address)
     if not (0 < length <= 0x10000) or addr + length > 0x100000:
         raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
@@ -404,8 +575,8 @@ async def mem_dump(address, length: int = 128) -> dict:
           description="Read an I/O port (IN instruction). width 1 (byte) or 2 "
                       "(word). Returns the value. Reading some ports has side "
                       "effects -- know the hardware.")
-async def io_in(port: int, width: int = 1) -> dict:
-    cm = _cm()
+async def io_in(port: int, width: int = 1, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     val = await cm.io_in(port, width)
     return {"port": port, "width": width, "value": val, "hex": f"0x{val:0{width * 2}x}"}
 
@@ -414,8 +585,8 @@ async def io_in(port: int, width: int = 1) -> dict:
           description="Write an I/O port (OUT instruction). width 1 (byte) or 2 "
                       "(word). DANGER: writing ports reprograms hardware (PIC, "
                       "PIT, disk, video, ...) and can hang/damage the box.")
-async def io_out(port: int, value: int, width: int = 1) -> dict:
-    cm = _cm()
+async def io_out(port: int, value: int, width: int = 1, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     await cm.io_out(port, value, width)
     return {"port": port, "value": value, "width": width, "ok": True}
 
@@ -424,8 +595,8 @@ async def io_out(port: int, value: int, width: int = 1) -> dict:
           description="Warm-boot the DOS box; it reloads COMRADE.EXE from "
                       "AUTOEXEC and the bridge auto-reconnects. Running programs "
                       "are lost.")
-async def reboot() -> dict:
-    cm = _cm()
+async def reboot(machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     await cm.reboot()
     return {"ok": True, "rebooting": True,
             "note": "box is restarting; the bridge will auto-reconnect"}
@@ -464,10 +635,11 @@ async def _wait_for_reboot(cm, timeout: float):
                       "agent to come back -- reporting old vs new version. DANGER: "
                       "a broken build leaves the box needing physical recovery "
                       "(the .BAK helps); test the build under QEMU first.")
-async def update_agent(host_path: str = "dist/COMRADE.EXE",
+async def update_agent(host_path: str | None = None,
                        dos_path: str = "C:\\COMRADE.EXE", backup: bool = True,
-                       timeout: float = 90.0) -> dict:
-    cm = _cm()
+                       timeout: float = 90.0, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
+    host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     with open(host_path, "rb") as f:
         new_bytes = f.read()
     old_version = (cm.hello or {}).get("machine")
@@ -513,8 +685,9 @@ def _exe_version(path: str):
                       "embedded in the binary on the bridge host (default "
                       "dist/COMRADE.EXE). Returns {running, available, "
                       "update_available}. Apply with update_agent.")
-async def check_update(host_path: str = "dist/COMRADE.EXE") -> dict:
-    cm = _cm()
+async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
+    host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     running = (cm.hello or {}).get("machine")
     available = _exe_version(host_path)
     return {"running": running, "available": available,
@@ -529,8 +702,8 @@ async def check_update(host_path: str = "dist/COMRADE.EXE") -> dict:
                       "goes idle or the timeout elapses. Requires a shell "
                       "prompt (COMMAND.COM) to be the foreground program.")
 async def run_command(command: str, timeout: float = 30.0,
-                      idle_ms: int = 700) -> dict:
-    cm = _cm()
+                      idle_ms: int = 700, machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
     loop = asyncio.get_event_loop()
     # Learn the current head of the capture stream (max_bytes=0 -> probe only).
     head = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
