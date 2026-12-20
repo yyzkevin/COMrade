@@ -1,0 +1,62 @@
+# Builds dist/COMRADE.EXE with Open Watcom whenever the DOS source changes.
+#  - Pull requests: builds it to check the source compiles, and attaches the EXE to the run (nothing is committed).
+#  - Merges to main: builds it and commits the new dist/COMRADE.EXE back to main, so the EXE in the repo always
+#    matches the source.
+name: Build COMRADE.EXE
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+  pull_request:
+    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-exe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: open-watcom/setup-watcom@v1
+        with:
+          version: "2.0-64"
+          target: "dos"
+
+      - name: Put the Linux tools on PATH
+        run: |
+          echo "$WATCOM/binl64" >> "$GITHUB_PATH"
+          echo "$WATCOM/binl" >> "$GITHUB_PATH"
+          echo "INCLUDE=$WATCOM/h" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          which wpp wasm wlink
+          sh ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: COMRADE.EXE
+          path: dist/COMRADE.EXE
+
+      - name: Commit the new EXE to main
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add dist/COMRADE.EXE
+          if git diff --cached --quiet; then echo "EXE unchanged"; exit 0; fi
+          git commit -m "Build COMRADE.EXE from ${GITHUB_SHA::8}"
+          # Another merge may have landed while this built: rebase onto it (only dist/ changes here) and push.
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1
