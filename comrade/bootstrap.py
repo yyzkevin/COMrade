@@ -150,13 +150,72 @@ async def _install_with_debug(cm, con, exe: bytes, say):
     return {"method": "debug", "lines_typed": total}
 
 
-async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10.0):
-    """Type the printable loader in with COPY CON, run it, and stream the EXE to it as letters,
-    one ack per 8 bytes so the sender never gets ahead of DOS."""
+async def _dir_size(con, name: str):
+    """The size DIR shows for `name`, or None if it can't be read."""
+    out = await con.command(f"DIR {name}")
+    base, _, ext = name.partition(".")
+    m = re.search(rf"{base}\s+{ext}\s+([\d,.]+)\s", out, re.I)
+    return int(re.sub(r"[,.]", "", m.group(1))) if m else None
+
+
+async def _send_loader_with_copy_com(cm, con, lines, com: int, say):
+    """COPY COMn CLOAD.COM reads the serial port itself, raw: it works on real MS-DOS, where COPY CON reads the
+    keyboard. Nothing is echoed, so DIR checks the size, and a short file is sent again with gaps between the
+    bytes (DOS reads the port through the BIOS, one byte at a time, with no buffer). False if this DOS can't."""
+    body = "".join(t + "\r\n" for t in lines).encode("latin-1")
+    # First at the line's own pace (DOS takes each byte as it arrives); if bytes go missing, again with gaps.
+    for attempt, gap in enumerate((0, 0.004, 0.012, 0.03)):
+        say(f"sending a {len(body)}-byte loader with COPY COM{com}" + (" (slower)" if attempt else ""))
+        await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
+        typed = cm.console_pos
+        await con.line(f"COPY COM{com} CLOAD.COM", None)
+        try:                                       # reading the port, COPY says nothing; DOS saying anything = no
+            await cm.console_wait(PROMPT, typed, 0.15)
+            return False
+        except TimeoutError:
+            pass
+        start = cm.console_pos
+        if gap:
+            for b in body:
+                await cm.console_write(bytes([b]))
+                await asyncio.sleep(gap)
+        else:
+            await cm.console_write(body)
+        await cm.console_write(b"\x1a")
+        try:
+            await cm.console_wait(PROMPT, start, 15.0)
+        except TimeoutError:
+            text = cm.console_text(start)
+            if re.search(r"abort|retry|fail", text, re.I):     # "Read fault error reading device COM1": give up
+                await cm.console_write(b"F")
+                await asyncio.sleep(0.5)
+                await cm.console_write(b"A")
+            await cm.console_write(b"\x1a\r")
+            try:
+                await cm.console_wait(PROMPT, start, 5.0)
+            except TimeoutError:
+                return False
+            continue
+        out = cm.console_text(start)
+        if not re.search(r"1\s+file", out, re.I):
+            if re.search(r"invalid|not found|bad command|cannot", out, re.I):
+                return False
+            continue
+        size = await _dir_size(con, "CLOAD.COM")
+        if size is None or size in (len(body), len(body) + 1):   # COPY may add a closing Ctrl-Z
+            return True
+        say(f"the loader arrived as {size} bytes, not {len(body)}: some were lost")
+    return False
+
+
+async def _install_with_copy_con(cm, con, exe: bytes, say, ack_timeout: float = 10.0, com: int = 1,
+                                 baud: int = 2400, speed: int = 0, set_speed=None):
+    """Type the printable loader in with COPY CON (only where COPY CON reads the serial console), then run it."""
     if len(exe) > printable.MAX_PAYLOAD:
         raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
-    lines = printable.build("COMRADE.EXE")
-    say(f"typing a {sum(map(len, lines))}-character loader in with COPY CON")
+    lines = printable.build("COMRADE.EXE", total=len(exe))
+    await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
+    say(f"typing the {sum(map(len, lines))}-character loader in with COPY CON")
     await con.line("COPY CON CLOAD.COM", None)
     # On real MS-DOS, CTTY moves the standard handles only: COPY CON still reads the PC's own keyboard, so nothing
     # typed here is echoed. Say so at once instead of retrying.
@@ -175,54 +234,164 @@ async def _install_with_loader(cm, con, exe: bytes, say, ack_timeout: float = 10
     out = await con.line("\x1a", PROMPT, 15.0, copycon=True)
     if not re.search(r"1\s+file", out, re.I):
         raise BootstrapError(f"COPY CON didn't save the loader: {out.strip()[:120]!r}")
+    return await _run_loader(cm, con, exe, say, ack_timeout, via="COPY CON", com=com, baud=baud, speed=speed,
+                             set_speed=set_speed)
 
-    data = printable.encode(exe)
-    for attempt in range(2):
-        await con._type_exact("CLOAD")
-        start = cm.console_pos
-        await cm.console_write(b"\r")
-        end, got = await cm.console_wait(re.compile(rb"\x06|" + PROMPT_PATTERN), start, 20.0)
-        if got != "\x06":
-            raise BootstrapError(f"the loader didn't start: {cm.console_text(start).strip()[:120]!r}")
-        say(f"sending COMRADE.EXE ({len(exe)} bytes)")
-        try:
-            for i in range(0, len(data), 16):
-                chunk = data[i:i + 16]
-                pos = cm.console_pos
-                await cm.console_write(chunk.encode("ascii"))
-                if len(chunk) == 16:
-                    await cm.console_wait(b"+", pos, ack_timeout)
-                if i and i % (16 * 512) == 0:
-                    say(f"{i // 2} of {len(exe)} bytes sent")
-        except TimeoutError:
-            # A lost character: stage 2 is waiting for one more. End it, and try once more.
-            say("a character was lost on the line; sending again")
+
+# Speeds the loader may switch to for the transfer, fastest first. If blocks keep failing at one, it steps down.
+LADDER = (115200, 57600, 38400, 19200, 9600, 4800, 2400, 1200)
+
+
+async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "COPY COM", com: int = 1,
+                      baud: int = 2400, speed: int = 0, set_speed=None):
+    """Run CLOAD.COM and send it COMRADE.EXE.
+
+    `baud` is the console's speed now (what DOS's MODE left, 2400 if it wasn't run). With `speed` above it and
+    `set_speed` (an async function that moves our end of the line to a new speed), the transfer goes at `speed`:
+    the loader switches the PC's port when we ask, and we follow. Blocks of printable.BLOCK bytes come back with
+    their sum and length; a bad one is sent again, and two in a row (or none at all) step one speed down. If the
+    line goes quiet after a change, the loader goes back to `baud`, and so do we. Returns the method and the
+    speed the line was left at (DOS's console keeps it)."""
+    if len(exe) > printable.MAX_PAYLOAD:
+        raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
+    loop = asyncio.get_running_loop()
+    port = chr(64 + com)
+    letters = lambda b_: chr(65 + (printable.divisor(b_) >> 4)) + chr(65 + (printable.divisor(b_) & 15))
+    cur = baud
+
+    await con._type_exact("CLOAD")
+    start = cm.console_pos
+    await cm.console_write(b"\r")
+    end, got = await cm.console_wait(re.compile(rb"\x06|" + PROMPT_PATTERN), start, 20.0)
+    if got != "\x06":
+        raise BootstrapError(f"the loader didn't start: {cm.console_text(start).strip()[:120]!r}")
+
+    async def sync(seconds: float) -> bool:
+        """Z until the loader answers = (it listens for Z after every speed change)."""
+        stop = loop.time() + seconds
+        while loop.time() < stop:
             pos = cm.console_pos
-            await cm.console_write(b"A.")
+            await cm.console_write(b"Z")
             try:
-                await cm.console_wait(PROMPT, pos, 20.0)
+                await cm.console_wait(b"=", pos, 0.4)
+                return True
             except TimeoutError:
                 pass
-            if attempt:
-                raise BootstrapError("characters keep getting lost on the serial line; try a lower "
-                                     "speed (MODE COM1:2400,N,8,1)") from None
-            continue
+        return False
+
+    async def back_to_console_speed():
+        """The line is lost: the loader goes back to the console's speed after ~5 s of quiet, and so do we."""
+        nonlocal cur
+        say(f"lost the line at {cur} baud; going back to {baud}")
+        await asyncio.sleep(printable.TICKS_IDLE / 18.2 + 1.0)
+        if cur != baud and set_speed:
+            await set_speed(baud)
+        cur = baud
+        if not await sync(8.0):
+            raise BootstrapError(f"lost the loader: it doesn't answer at {baud} baud any more")
+        await cm.console_write(b"n")
+
+    async def change(new: int) -> bool:
+        """Ask the loader for `new` baud and follow it. False: it's back at the console's speed."""
+        nonlocal cur
         pos = cm.console_pos
-        await cm.console_write(b".")
-        end, got = await cm.console_wait(re.compile(rb"[!?]"), pos, 60.0)
-        if got == "?":
-            raise BootstrapError("DOS couldn't write COMRADE.EXE (disk full or write-protected? "
-                                 "pick a writable directory)")
-        await cm.console_wait(PROMPT, end, 20.0)
-        await con.command("DEL CLOAD.COM")
-        return {"method": "loader", "loader_chars": sum(map(len, lines))}
+        await cm.console_write(("S" + port + letters(new)).encode())
+        try:
+            await cm.console_wait(b"=", pos, 5.0)
+        except TimeoutError:
+            await back_to_console_speed()
+            return False
+        if new != cur and set_speed:
+            await set_speed(new)
+        cur = new
+        if await sync(4.0):
+            return True
+        say(f"no answer at {new} baud")
+        if new != baud and set_speed:          # the loader goes back to the console's speed after ~3 s
+            await set_speed(baud)
+        cur = baud
+        if not await sync(8.0):
+            raise BootstrapError(f"lost the loader: it doesn't answer at {baud} baud any more")
+        return False
+
+    want = speed if (speed and set_speed) else baud
+    if want not in LADDER and want != baud:
+        raise BootstrapError(f"{want} baud isn't a speed the loader can use")
+    ladder = [b_ for b_ in LADDER if baud < b_ <= want] + [baud]
+    for s_ in ladder:
+        if s_ != baud:
+            say(f"switching to {s_} baud for the transfer")
+        if await change(s_):
+            break
+        ladder = [x for x in ladder if x < s_] or [baud]
+    say(f"sending COMRADE.EXE ({len(exe)} bytes) at {cur} baud")
+
+    pos_ = 0
+    fails = 0
+    while pos_ < len(exe):
+        blk = exe[pos_:pos_ + printable.BLOCK]
+        mark = cm.console_pos
+        await cm.console_write((printable.encode(blk) + "#").encode("ascii"))
+        good = False
+        try:
+            _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{8}"), mark, ack_timeout + len(blk) * 20 / cur)
+            v = [ord(c) - 65 for c in m[1:]]
+            total = (v[0] << 12) | (v[1] << 8) | (v[2] << 4) | v[3]
+            count = (v[4] << 12) | (v[5] << 8) | (v[6] << 4) | v[7]
+            good = total == sum(blk) & 0xFFFF and count == len(blk)
+        except TimeoutError:
+            pass
+        if good:
+            await cm.console_write(b"y")
+            pos_ += len(blk)
+            fails = 0
+            if pos_ % (printable.BLOCK * 16) == 0:
+                say(f"{pos_} of {len(exe)} bytes sent")
+            continue
+        await cm.console_write(b"n")
+        fails += 1
+        if fails < 2:
+            continue
+        fails = 0
+        lower = [b_ for b_ in LADDER if b_ < cur and b_ >= baud]
+        if not lower:
+            raise BootstrapError(f"blocks keep failing even at {cur} baud: check the cable")
+        say(f"blocks keep failing at {cur} baud; stepping down")
+        for s_ in lower:
+            # The request itself may have been lost on the bad line: then we're back at the console's speed, and
+            # the same speed is asked for again from there before going lower.
+            if await change(s_) or (cur == baud and s_ != baud and await change(s_)):
+                break
+    pos = cm.console_pos
+    await cm.console_write(b".")
+    end, got = await cm.console_wait(re.compile(rb"[!?]"), pos, 60.0)
+    if got == "?":
+        raise BootstrapError("DOS couldn't write COMRADE.EXE (disk full or write-protected? "
+                             "pick a writable directory)")
+    await cm.console_wait(PROMPT, end, 20.0)
+    if cur > baud:
+        con.window = 1                         # DOS reads the faster line through the BIOS: one key at a time
+    await con.command("DEL CLOAD.COM")
+    return {"method": "loader", "loader_via": via, "speed": cur,
+            "loader_chars": sum(map(len, printable.build("COMRADE.EXE", total=len(exe))))}
 
 
 async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", directory: str = "",
                     window: int = 4, progress=None, connect_timeout: float = 30.0,
-                    char_timeout: float = 3.0, method: str = "auto", ack_timeout: float = 10.0) -> dict:
-    """Install COMRADE.EXE through a CTTY console and start it. `cm` must be in console mode."""
+                    char_timeout: float = 3.0, method: str = "auto", ack_timeout: float = 10.0,
+                    baud: int = 2400, speed: int = 0, set_speed=None) -> dict:
+    """Install COMRADE.EXE through a CTTY console and start it. `cm` must be in console mode. `baud` is the
+    console's speed now; with `speed` and `set_speed` the loader's transfer (and COMRADE after it) goes faster
+    (see _run_loader)."""
     say = progress or (lambda msg: None)
+    # A bridge that has only just connected may still be finding the prompt (its first probes are being echoed):
+    # give it a few seconds before calling the line not a DOS prompt.
+    for _ in range(40):
+        if cm.console_mode or cm.connected.is_set():
+            break
+        await asyncio.sleep(0.25)
+    if cm.connected.is_set():
+        raise BootstrapError("COMRADE is already running on this machine: nothing to install")
     if not cm.console_mode:
         raise BootstrapError("no plain DOS prompt on this line: on the DOS machine run "
                              "MODE COM1:9600,N,8,1 then CTTY COM1 (use your COM port), then try again")
@@ -254,27 +423,48 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
             if re.search(r"invalid|not found", out, re.I):
                 raise BootstrapError(f"can't change to {directory!r}: {out.strip()[:120]!r}")
 
-    # DEBUG first: it reads the serial console on every DOS. The COPY CON loader is for a DOS without DEBUG, and
-    # works only where COPY CON reads the serial console too (not real MS-DOS, where it reads the keyboard).
+    # 1. The printable loader through COPY COMn: about a minute and a half at 9600 baud, no DEBUG needed, and it
+    #    reads the port itself (on real MS-DOS, CTTY moves only the standard handles: COPY CON reads the keyboard).
+    # 2. DEBUG: reads the serial console on every DOS that has it; a few minutes at 9600.
+    # 3. The loader through COPY CON: only where COPY CON reads the serial console (it checks first).
     how = None
-    if method in ("auto", "debug"):
+    if method in ("auto", "loader"):
+        if len(exe) > printable.MAX_PAYLOAD:
+            raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
+        if await _send_loader_with_copy_com(cm, con, printable.build("COMRADE.EXE", total=len(exe)), com, say):
+            try:
+                how = await _run_loader(cm, con, exe, say, ack_timeout, com=com, baud=baud, speed=speed,
+                                        set_speed=set_speed)
+            except BootstrapError as exc:
+                if method == "loader":
+                    raise
+                say(f"the loader didn't work ({exc}); trying DEBUG")
+        else:
+            say(f"COPY COM{com} didn't work on this DOS; trying DEBUG")
+    if how is None and method in ("auto", "debug"):
         try:
             how = await _install_with_debug(cm, con, exe, say)
         except NoDebug:
             if method == "debug":
                 raise
-            say("no DEBUG on this DOS; trying the COPY CON loader")
+            say("no DEBUG on this DOS; trying COPY CON")
     if how is None:
-        how = await _install_with_loader(cm, con, exe, say, ack_timeout)
+        how = await _install_with_copy_con(cm, con, exe, say, ack_timeout, com=com, baud=baud, speed=speed,
+                                           set_speed=set_speed)
     d = ""                                             # we're in the target directory now
 
-    # A batch file gives the console back to the keyboard and loads the agent on the same port.
-    load = f"{d}COMRADE /COM{com}" + (f" {agent_args.strip()}" if agent_args.strip() else "")
+    # A batch file gives the console back to the keyboard and loads the agent on the same port. Written with ECHO:
+    # COPY CON would read the PC's keyboard on real MS-DOS.
+    # COMRADE runs at the speed the line was left at (it starts at 115200 without /B).
+    args = agent_args.strip()
+    if how.get("speed"):
+        args = (re.sub(r"(?i)/B\s*\d+", "", args).strip() + f" /B {how['speed']}").strip()
+    elif not re.search(r"(?i)/B\s*\d", args):
+        args = f"{args} /B {baud}".strip()
+    load = f"{d}COMRADE /COM{com}" + (f" {args}" if args else "")
     say("writing CGO.BAT")
-    await con.line(f"COPY CON {d}CGO.BAT", None)
-    await con.line("CTTY CON", None)
-    await con.line(load, None)
-    await con.line("\x1a", PROMPT, 15.0)                 # Ctrl-Z ends COPY CON
+    await con.command(f"ECHO CTTY CON>{d}CGO.BAT")
+    await con.command(f"ECHO {load}>>{d}CGO.BAT")
 
     say(f"starting it: {load}")
     await con._type_exact(f"{d}CGO")

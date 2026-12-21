@@ -1,5 +1,5 @@
 """
-printable.py - a tiny DOS loader made only of printable characters, typed in with COPY CON.
+printable.py - a tiny DOS loader made only of printable characters, sent with COPY COMn (or typed in with COPY CON).
 
 Getting a binary onto a DOS box whose only link is its console on a serial port (CTTY COMx) needs
 some program on the box that can receive bytes. DEBUG can be scripted to do it, but not every DOS
@@ -30,9 +30,16 @@ from collections import deque
 
 PRINTABLE = list(range(0x20, 0x7F))
 READY = 0x06          # stage 2 says it's ready with an ASCII ACK (never part of a DOS prompt or message)
-BUF = 0x0400          # where stage 2 collects the payload (the .COM's own segment, past the code)
+BUF = 0x1000          # where stage 2 collects the payload (the .COM's own segment, past the code)
 LINE = 100            # characters per COPY CON line (DOS takes up to 127)
 FILLER = ord("A")     # `inc cx`: harmless where it runs, and the imm byte after a line break
+VIDEO_ROW = 24        # the bottom row of an 80x25 colour text screen (segment B800h): stage 2's progress bar
+SAVED_ROW = 0x0F00    # where stage 2 keeps what that row showed, to put it back at the end (below BUF)
+# The progress line on that row (white on blue): " Installing COMrade", then a 50-cell bar (2% a cell) and the
+# percentage. Column positions:
+BAR_COL, BAR_CELLS, PCT_COL = 21, 50, 73
+ROW_ATTR, TRACK_ATTR = 0x1F, 0x17
+S2_LINE = 125         # stage 2 bytes on its first line (after the filler); then 126 a line
 
 
 class LoaderError(RuntimeError):
@@ -41,8 +48,37 @@ class LoaderError(RuntimeError):
 
 # ----------------------------------------------------------------------------- stage 2
 
-def stage2(base: int, name: str) -> bytes:
-    """Stage 2 assembled for address `base` (in the .COM's segment). See the module docstring."""
+BLOCK = 512           # payload bytes per checked block in phase 2
+TICKS_SYNC = 55       # ~3 s (BIOS ticks, 18.2 a second): no "Z" after a speed change -> back to the first speed
+TICKS_IDLE = 91       # ~5 s of silence in the middle of the transfer -> the same
+
+
+def divisor(baud: int) -> int:
+    """The 8250's divisor for `baud` (115200 / baud)."""
+    d = 115200 // baud
+    if not 1 <= d <= 255 or 115200 % baud:
+        raise LoaderError(f"no divisor for {baud} baud")
+    return d
+
+
+def stage2(base: int, name: str, total: int = 0) -> bytes:
+    """Stage 2 assembled for address `base` (in the .COM's segment).
+
+    It says it's ready with ACK (06h) through DOS, at the speed of the CTTY console, then reads one command
+    through DOS: "S" + port letter (A-D = COM1-4) + divisor as two letters (A-P per nibble). From then on it drives
+    the 8250 itself (DOS reading the port through the BIOS can't keep up past a few thousand baud): it answers
+    "=", waits for the last bit of that to leave, sets the new divisor (8N1), and waits for "Z" at the new speed,
+    answering "=". If no "Z" comes within ~3 s it goes back to the speed the console had, and waits for "Z" there.
+
+    Then the payload, in blocks: letters A-P (two per byte, high nibble first), then "#". On "#" it sends "+" and
+    the block's 16-bit byte sum and length as four letters each, and waits: "y" keeps the block, "n" drops it (the
+    sender sends it again), "S..." changes the speed as above (the current block is dropped), "." writes the file
+    and ends ("!" when written, "?" if DOS refused it). ~5 s of silence mid-transfer also drops the block and goes
+    back to the console's speed. While it receives, the bottom row of the colour text screen is a progress line:
+    "Installing COMrade", a bar and the percentage of `total` bytes (the payload's size) kept so far.
+    """
+    total = max(1, total or MAX_PAYLOAD)
+    row = VIDEO_ROW * 160
     code = bytearray()
     labels: dict[str, int] = {}
     fix: list[tuple[int, str, str]] = []   # (position, label, kind)
@@ -56,54 +92,258 @@ def stage2(base: int, name: str) -> bytes:
     def rel8(op, target):
         b(op, 0); fix.append((len(code) - 1, target, "rel8"))
 
+    def jmp(target):
+        b(0xE9, 0, 0); fix.append((len(code) - 2, target, "rel16"))
+
     def call(target):
         b(0xE8, 0, 0); fix.append((len(code) - 2, target, "rel16"))
 
-    b(0xB2, READY, 0xB4, 0x06, 0xCD, 0x21)     # mov dl,ACK / mov ah,6 / int 21h: "ready, send"
+    def abs16(*prefix, target):
+        b(*prefix, 0, 0); fix.append((len(code) - 2, target, "abs16"))
+
+    def ldx(off=0):                            # mov dx,[base] / add dx,off
+        abs16(0x8B, 0x16, target="base")
+        if off:
+            b(0x83, 0xC2, off)
+
+    # ---- phase 1: through DOS, at the console's speed
+    b(0xB2, READY, 0xB4, 0x06, 0xCD, 0x21)     # mov dl,ACK / mov ah,6 / int 21h: "ready"
     b(0xBF, BUF & 0xFF, BUF >> 8)              # mov di, BUF
-    label("loop")
-    call("getn")                               # high nibble
-    rel8(0x72, "done")                         # jc done ('.')
-    b(0x88, 0xC3)                              # mov bl, al
-    b(0xD0, 0xE3, 0xD0, 0xE3, 0xD0, 0xE3, 0xD0, 0xE3)   # shl bl,1 (x4)
-    call("getn")                               # low nibble
-    rel8(0x72, "done")
-    b(0x08, 0xD8)                              # or al, bl
-    b(0xAA)                                    # stosb
-    b(0xF7, 0xC7, 0x07, 0x00)                  # test di, 7
-    rel8(0x75, "loop")                         # jnz loop
-    b(0xB2, ord("+"))                          # mov dl, '+'  (ack every 8 bytes)
-    b(0xB4, 0x06, 0xCD, 0x21)                  # mov ah,6 / int 21h (direct output, no ^C check)
-    rel8(0xEB, "loop")                         # jmp loop
-    label("getn")
-    b(0xB4, 0x07, 0xCD, 0x21)                  # mov ah,7 / int 21h (input, no echo, no ^C check)
-    b(0x3C, ord("."))                          # cmp al, '.'
-    rel8(0x74, "term")                         # je term
-    b(0x2C, ord("A"))                          # sub al, 'A'
-    b(0x3C, 0x0F)                              # cmp al, 15
-    rel8(0x77, "getn")                         # ja getn (skip anything that isn't A-P)
-    b(0xF8, 0xC3)                              # clc / ret
-    label("term")
-    b(0xF9, 0xC3)                              # stc / ret
+    b(0x89, 0xFD)                              # mov bp, di          (start of the block being received)
+    label("cmd")
+    b(0xB4, 0x07, 0xCD, 0x21)                  # mov ah,7 / int 21h  (input, no echo)
+    b(0x3C, ord("S"))                          # cmp al,'S'
+    rel8(0x75, "cmd")                          # jne cmd
+    b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # port letter -> 0..3
+    b(0x30, 0xE4, 0xD1, 0xE0)                  # xor ah,ah / shl ax,1
+    b(0x89, 0xC3)                              # mov bx, ax
+    b(0x1E, 0xB8, 0x40, 0x00, 0x8E, 0xD8)      # push ds / mov ax,40h / mov ds,ax
+    b(0x8B, 0x07, 0x1F)                        # mov ax,[bx] (BIOS data area: COMn's I/O address) / pop ds
+    abs16(0xA3, target="base")                 # mov [base], ax
+    call("rddiv")                              # the console's divisor, to fall back to
+    abs16(0xA3, target="orig")                 # mov [orig], ax
+    # Keep the bottom row of the screen, which the progress bar draws over, to put it back at the end.
+    b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax,0B800h / mov ds,ax
+    b(0xBE, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov si, row
+    b(0xBF, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov di, SAVED_ROW   (es = our segment)
+    b(0xB9, 80, 0x00, 0xF3, 0xA5)              # mov cx,80 / rep movsw
+    b(0x1F)                                    # pop ds
+    # Draw the progress line: the row in white on blue, the words, an empty bar and "0%".
+    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
+    b(0xBF, row & 0xFF, row >> 8)              # mov di, row
+    b(0xB8, 0x20, ROW_ATTR, 0xB9, 80, 0x00, 0xF3, 0xAB)   # mov ax,1F20h / mov cx,80 / rep stosw
+    b(0xBF, (row + 2) & 0xFF, (row + 2) >> 8)  # mov di, row+2
+    abs16(0xBE, target="words"); call("puts")  # mov si, words / call puts
+    bar0 = row + BAR_COL * 2
+    b(0xBF, bar0 & 0xFF, bar0 >> 8)            # mov di, the bar
+    b(0xB8, 0xB0, TRACK_ATTR, 0xB9, BAR_CELLS, 0x00, 0xF3, 0xAB)   # mov ax,17B0h ('░') / mov cx,50 / rep stosw
+    pct = row + PCT_COL * 2
+    b(0xBF, pct & 0xFF, pct >> 8)              # mov di, the percentage
+    abs16(0xBE, target="zero"); call("puts")   # " 0%"
+    b(0x07, 0x89, 0xEF)                        # pop es / mov di,bp
+    b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # divisor: high nibble
+    b(0xB1, 0x04, 0xD2, 0xE0, 0x88, 0xC3)      # mov cl,4 / shl al,cl / mov bl,al
+    b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # low nibble
+    b(0x08, 0xD8, 0x30, 0xE4)                  # or al,bl / xor ah,ah
+    call("speed")
+    jmp("sync")
+
+    # ---- the speed command in phase 2: "S" + port letter (ignored now) + divisor
+    label("scmd")
+    call("getc"); rel8(0x72, "lost")
+    call("getc"); rel8(0x72, "lost")
+    b(0x2C, ord("A"), 0xB1, 0x04, 0xD2, 0xE0, 0x88, 0xC3)    # sub al,'A' / mov cl,4 / shl al,cl / mov bl,al
+    call("getc"); rel8(0x72, "lost")
+    b(0x2C, ord("A"), 0x08, 0xD8, 0x30, 0xE4)  # sub al,'A' / or al,bl / xor ah,ah
+    call("speed")
+    jmp("sync")
+
+    label("lost")                              # silence: back to the console's speed
+    abs16(0xA1, target="orig")                 # mov ax,[orig]
+    call("setdiv")
+    label("sync")                              # wait for "Z" at the current speed (~3 s, then the console's)
+    b(0x89, 0xEF)                              # mov di, bp   (the unfinished block is dropped)
+    call("ticks"); abs16(0xA3, target="t0")
+    label("sy1")
+    ldx(5); b(0xEC, 0xA8, 0x01)                # in al,dx / test al,1
+    rel8(0x74, "sy2")                          # jz sy2
+    b(0x83, 0xEA, 0x05, 0xEC)                  # sub dx,5 / in al,dx
+    b(0x3C, ord("Z"))
+    rel8(0x74, "synced")
+    label("sy2")
+    call("ticks"); abs16(0x2B, 0x06, target="t0")   # sub ax,[t0]
+    b(0x3D, TICKS_SYNC, 0x00)                  # cmp ax, TICKS_SYNC
+    rel8(0x72, "sy1")                          # jb sy1
+    jmp("lost")
+    label("synced")
+    b(0xB0, ord("="))
+    call("putc")
+
+    # ---- phase 2: the payload, in checked blocks
+    label("blk")
+    b(0x31, 0xF6, 0xB5, 0x00)                  # xor si,si (sum) / mov ch,0 (no high nibble yet)
+    label("next")
+    call("getc")
+    rel8(0x72, "lost")                         # jc lost   (~5 s of silence)
+    b(0x3C, ord("A"))
+    rel8(0x72, "ctl")                          # below 'A': not a letter
+    b(0x3C, ord("P"))
+    rel8(0x77, "ctl")                          # above 'P': not a letter
+    b(0x2C, ord("A"))                          # sub al,'A'
+    b(0x84, 0xED)                              # test ch,ch
+    rel8(0x75, "lo")
+    b(0xB1, 0x04, 0xD2, 0xE0, 0x88, 0xC1)      # mov cl,4 / shl al,cl / mov cl,al  (high nibble kept in cl)
+    b(0xB5, 0x01)                              # mov ch,1
+    rel8(0xEB, "next")
+    label("lo")
+    b(0x08, 0xC8, 0xAA)                        # or al,cl / stosb
+    b(0x30, 0xE4, 0x01, 0xC6)                  # xor ah,ah / add si,ax
+    b(0xB5, 0x00)                              # mov ch,0
+    rel8(0xEB, "next")
+    label("ctl")
+    b(0x3C, ord("#")); rel8(0x74, "endb")
+    b(0x3C, ord("y")); rel8(0x74, "keep")
+    b(0x3C, ord("n")); rel8(0x74, "drop")
+    b(0x3C, ord("S")); rel8(0x74, "scmd2")
+    b(0x3C, ord(".")); rel8(0x74, "done2")
+    rel8(0xEB, "next")                         # anything else: ignored
+    label("scmd2"); jmp("scmd")
+    label("done2"); jmp("done")
+    label("drop")
+    b(0x89, 0xEF)                              # mov di, bp
+    rel8(0xEB, "blk")
+    label("endb")                              # "+" sum length
+    b(0xB0, ord("+")); call("putc")
+    b(0x89, 0xF0); call("putw")                # mov ax,si
+    b(0x89, 0xF8, 0x29, 0xE8); call("putw")    # mov ax,di / sub ax,bp
+    rel8(0xEB, "next")
+    label("keep")
+    b(0x89, 0xFD)                              # mov bp, di
+    # The progress line on the PC's own screen (under CTTY its screen is otherwise quiet): bar and percentage.
+    b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax,0B800h / mov ds,ax
+    b(0x89, 0xF8, 0x2D, BUF & 0xFF, BUF >> 8)  # mov ax,di / sub ax,BUF   (bytes kept)
+    b(0xB9, 100, 0x00, 0xF7, 0xE1)             # mov cx,100 / mul cx
+    b(0xB9, total & 0xFF, total >> 8, 0xF7, 0xF1)   # mov cx,total / div cx   (ax = percent)
+    b(0x3C, 99); rel8(0x76, "pb0"); b(0xB0, 99)     # cmp al,99 / jbe / mov al,99   (100% only shows as 99)
+    label("pb0")
+    b(0x50, 0xD0, 0xE8, 0x30, 0xED, 0x88, 0xC1)     # push ax / shr al,1 / xor ch,ch / mov cl,al  (cells)
+    b(0xBB, bar0 & 0xFF, bar0 >> 8)            # mov bx, the bar
+    rel8(0xE3, "pb2")                          # jcxz
+    label("pb1")
+    b(0xC7, 0x07, 0xDB, ROW_ATTR, 0x43, 0x43)  # mov word [bx],1FDBh ('█') / inc bx / inc bx
+    rel8(0xE2, "pb1")                          # loop
+    label("pb2")
+    b(0x58, 0xD4, 0x0A, 0x05, 0x30, 0x30)      # pop ax / aam / add ax,3030h   (ah tens, al ones)
+    b(0x80, 0xFC, 0x30); rel8(0x75, "pb3"); b(0xB4, 0x20)   # cmp ah,'0' / jne / mov ah,' '
+    label("pb3")
+    b(0x88, 0x26, pct & 0xFF, pct >> 8)        # mov [tens], ah
+    b(0xA2, (pct + 2) & 0xFF, (pct + 2) >> 8)  # mov [ones], al
+    b(0x1F)                                    # pop ds
+    jmp("blk")
+
+    # ---- "." : write the file
     label("done")
+    # Put the bottom row back as it was before the progress bar.
+    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
+    b(0xBE, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov si, SAVED_ROW
+    b(0xBF, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov di, row
+    b(0xB9, 80, 0x00, 0xF3, 0xA5, 0x07)        # mov cx,80 / rep movsw / pop es
     b(0xB4, 0x3C, 0x31, 0xC9)                  # mov ah,3Ch / xor cx,cx  (create, normal attributes)
-    b(0xBA, 0, 0); fix.append((len(code) - 2, "name", "abs16"))   # mov dx, name
+    abs16(0xBA, target="name")                 # mov dx, name
     b(0xCD, 0x21)
     rel8(0x72, "fail")
     b(0x89, 0xC3)                              # mov bx, ax (handle)
-    b(0x89, 0xF9)                              # mov cx, di
+    b(0x89, 0xE9)                              # mov cx, bp
     b(0x81, 0xE9, BUF & 0xFF, BUF >> 8)        # sub cx, BUF (length)
     b(0xBA, BUF & 0xFF, BUF >> 8)              # mov dx, BUF
     b(0xB4, 0x40, 0xCD, 0x21)                  # write
     rel8(0x72, "fail")
     b(0xB4, 0x3E, 0xCD, 0x21)                  # close
-    b(0xB2, ord("!"))                          # mov dl, '!'
+    b(0xB0, ord("!"))
     rel8(0xEB, "out")
     label("fail")
-    b(0xB2, ord("?"))                          # mov dl, '?'
+    b(0xB0, ord("?"))
     label("out")
-    b(0xB4, 0x06, 0xCD, 0x21)                  # report
+    call("putc")
+    ldx(5)                                     # let it leave before DOS takes the line back
+    label("drain")
+    b(0xEC, 0xA8, 0x40)                        # in al,dx / test al,40h
+    rel8(0x74, "drain")
     b(0xB8, 0x00, 0x4C, 0xCD, 0x21)            # mov ax,4C00h / int 21h
+
+    # ---- subroutines
+    label("getc")                              # al = next byte from the port; CF = ~5 s of nothing
+    call("ticks"); abs16(0xA3, target="t0")
+    label("gc1")
+    ldx(5); b(0xEC, 0xA8, 0x01)                # in al,dx / test al,1
+    rel8(0x75, "gc2")
+    call("ticks"); abs16(0x2B, 0x06, target="t0")
+    b(0x3D, TICKS_IDLE, 0x00)
+    rel8(0x72, "gc1")
+    b(0xF9, 0xC3)                              # stc / ret
+    label("gc2")
+    b(0x83, 0xEA, 0x05, 0xEC, 0xF8, 0xC3)      # sub dx,5 / in al,dx / clc / ret
+
+    label("putc")                              # send al
+    b(0x50)                                    # push ax
+    ldx(5)
+    label("pc1")
+    b(0xEC, 0xA8, 0x20)                        # in al,dx / test al,20h (room to send)
+    rel8(0x74, "pc1")
+    b(0x83, 0xEA, 0x05, 0x58, 0xEE, 0xC3)      # sub dx,5 / pop ax / out dx,al / ret
+
+    label("putw")                              # send ax as four letters, high nibble first
+    b(0x51, 0x89, 0xC3, 0xB5, 0x04)            # push cx / mov bx,ax / mov ch,4
+    label("pw1")
+    b(0xB1, 0x04, 0xD3, 0xC3)                  # mov cl,4 / rol bx,cl
+    b(0x88, 0xD8, 0x24, 0x0F, 0x04, ord("A"))  # mov al,bl / and al,0Fh / add al,'A'
+    b(0x53); call("putc"); b(0x5B)             # push bx / call putc / pop bx
+    b(0xFE, 0xCD)                              # dec ch
+    rel8(0x75, "pw1")
+    b(0x59, 0xC3)                              # pop cx / ret
+
+    label("puts")                              # write the 0-ended string at ds:si to es:di, white on blue
+    b(0xB4, ROW_ATTR)                          # mov ah,1Fh
+    label("pu1")
+    b(0xAC, 0x08, 0xC0)                        # lodsb / or al,al
+    rel8(0x74, "pu2")
+    b(0xAB)                                    # stosw
+    rel8(0xEB, "pu1")
+    label("pu2")
+    b(0xC3)
+
+    label("ticks")                             # ax = the BIOS tick count (0040:006C)
+    b(0x1E, 0xB8, 0x40, 0x00, 0x8E, 0xD8)      # push ds / mov ax,40h / mov ds,ax
+    b(0xA1, 0x6C, 0x00, 0x1F, 0xC3)            # mov ax,[6Ch] / pop ds / ret
+
+    label("speed")                             # "=" at the old speed, then the new divisor (ax)
+    b(0x50, 0xB0, ord("="))                    # push ax / mov al,'='
+    call("putc")
+    ldx(5)
+    label("sp1")
+    b(0xEC, 0xA8, 0x40)                        # in al,dx / test al,40h (all sent)
+    rel8(0x74, "sp1")
+    b(0x58)                                    # pop ax
+    label("setdiv")                            # divisor ax, 8N1
+    b(0x89, 0xC3)                              # mov bx, ax
+    ldx(3); b(0xB0, 0x83, 0xEE)                # LCR: DLAB on
+    b(0x83, 0xEA, 0x03, 0x88, 0xD8, 0xEE)      # sub dx,3 / mov al,bl / out dx,al
+    b(0x42, 0x88, 0xF8, 0xEE)                  # inc dx / mov al,bh / out dx,al
+    b(0x83, 0xC2, 0x02, 0xB0, 0x03, 0xEE)      # add dx,2 / mov al,3 / out dx,al  (8N1, DLAB off)
+    b(0xC3)
+
+    label("rddiv")                             # ax = the divisor the port has now
+    ldx(3); b(0xB0, 0x83, 0xEE)                # DLAB on
+    b(0x83, 0xEA, 0x03, 0xEC, 0x88, 0xC3)      # sub dx,3 / in al,dx / mov bl,al
+    b(0x42, 0xEC, 0x88, 0xC7)                  # inc dx / in al,dx / mov bh,al
+    b(0x83, 0xC2, 0x02, 0xB0, 0x03, 0xEE)      # add dx,2 / mov al,3 / out dx,al
+    b(0x89, 0xD8, 0xC3)                        # mov ax,bx / ret
+
+    label("base"); b(0, 0)
+    label("orig"); b(0, 0)
+    label("t0"); b(0, 0)
+    label("words"); code.extend(b"Installing COMrade\x00")
+    label("zero"); code.extend(b" 0%\x00")
     label("name")
     code.extend(name.encode("ascii") + b"\x00")
 
@@ -112,7 +352,7 @@ def stage2(base: int, name: str) -> bytes:
         if kind == "rel8":
             d = t - (base + pos + 1)
             if not -128 <= d <= 127:
-                raise LoaderError("stage 2 jump out of range")
+                raise LoaderError(f"stage 2 jump to {target} out of range")
             code[pos] = d & 0xFF
         elif kind == "rel16":
             d = (t - (base + pos + 2)) & 0xFFFF
@@ -165,30 +405,33 @@ def _path(a: int, b: int) -> list[tuple[int, int]]:
 
 
 def _ax_to(target: int) -> bytes | None:
-    """From AX=0, two printable-immediate ops reaching `target`: `xor ax,A` then `xor ax,B` or
+    """From AX=0, two printable-immediate ops reaching `target`: `xor ax,A` or `sub ax,A`, then `xor ax,B` or
     `sub ax,B`."""
     ok = lambda w: 0x20 <= (w & 0xFF) <= 0x7E and 0x20 <= (w >> 8) <= 0x7E
-    for hi in range(0x20, 0x7F):
-        for lo in range(0x20, 0x7F):
-            a = (hi << 8) | lo
-            bx = a ^ target
-            if ok(bx):
-                return bytes([0x35, lo, hi, 0x35, bx & 0xFF, bx >> 8])
-            bs = (a - target) & 0xFFFF
-            if ok(bs):
-                return bytes([0x35, lo, hi, 0x2D, bs & 0xFF, bs >> 8])
+    for first in (0x35, 0x2D):
+        for hi in range(0x20, 0x7F):
+            for lo in range(0x20, 0x7F):
+                a = (hi << 8) | lo
+                ax = a if first == 0x35 else (-a) & 0xFFFF
+                bx = ax ^ target
+                if ok(bx):
+                    return bytes([first, lo, hi, 0x35, bx & 0xFF, bx >> 8])
+                bs = (ax - target) & 0xFFFF
+                if ok(bs):
+                    return bytes([first, lo, hi, 0x2D, bs & 0xFF, bs >> 8])
     return None
 
 
 # ----------------------------------------------------------------------------- the whole loader
 
-def build(name: str = "COMRADE.EXE", line: int = LINE) -> list[str]:
-    """The loader as COPY CON lines (printable text only). Run it as a .COM."""
+def build(name: str = "COMRADE.EXE", line: int = LINE, total: int = 0) -> list[str]:
+    """The loader as COPY CON lines (printable text only). Run it as a .COM. `total`: the payload's size in bytes,
+    for the percentage the loader shows on the PC's screen."""
     # Stage 1 needs room; lay it out with a generous budget, then place stage 2 at the start of the
     # next line (after one filler byte), padding stage 1 to exactly fill its lines.
-    for budget_lines in range(2, 12):
+    for budget_lines in range(2, 40):
         try:
-            return _build(name, line, budget_lines)
+            return _build(name, line, budget_lines, total)
         except _TooBig:
             continue
     raise LoaderError("loader doesn't fit")
@@ -198,16 +441,23 @@ class _TooBig(Exception):
     pass
 
 
-def _build(name: str, line: int, s1_lines: int) -> list[str]:
+def _build(name: str, line: int, s1_lines: int, total: int = 0) -> list[str]:
     # File layout: stage 1 fills lines 0..s1_lines-1 (each followed by CR LF). Stage 2 is the next
     # line on its own: one filler byte (the immediate of the `or ax` that the line break becomes),
     # then stage 2's bytes, stored in printable form.
     a2 = 0x100 + s1_lines * (line + 2) + 1
-    want = stage2(a2, name)
-    if len(want) + 1 > 126:
-        raise LoaderError("stage 2 doesn't fit on one COPY CON line")
-    stored = {o: v for o, v in enumerate(want) if 0x20 <= v <= 0x7E}
-    todo = [(o, v) for o, v in enumerate(want) if not 0x20 <= v <= 0x7E]
+    want = stage2(a2, name, total)
+    # Stage 2 longer than one line goes on two: the line break between them puts CR LF into stage 2's bytes, so those
+    # two bytes are fixed (0Dh 0Ah) and get patched like any other.
+    # Stage 2 runs over several lines: each line break puts CR LF into stage 2's bytes, so those bytes are fixed
+    # (0Dh 0Ah) and get patched like any other.
+    breaks = list(range(S2_LINE, len(want), 128))      # where each CR LF falls (126 stored bytes between them)
+    forced = {}
+    for p_ in breaks:
+        forced[p_], forced[p_ + 1] = 0x0D, 0x0A
+    stored = {o: v for o, v in enumerate(want) if 0x20 <= v <= 0x7E and o not in forced}
+    stored.update({o: v for o, v in forced.items() if want[o] == v})
+    todo = [(o, v) for o, v in enumerate(want) if (o in forced and want[o] != forced[o]) or (o not in forced and not 0x20 <= v <= 0x7E)]
 
     lines: list[bytearray] = [bytearray()]
     al = None            # AL's value, once known
@@ -254,7 +504,7 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
         best = None
         for _attempt in range(2):
             best = None
-            for s_ in PRINTABLE:
+            for s_ in ([forced[o]] if o in forced else PRINTABLE):
                 for op, need in ((0x30, s_ ^ v), (0x28, (s_ - v) & 0xFF)):
                     path = _path(al, need)
                     cost = 2 * len(path)
@@ -279,8 +529,13 @@ def _build(name: str, line: int, s1_lines: int) -> list[str]:
         raise _TooBig()
     lines[-1].extend(bytes([FILLER]) * (line - len(lines[-1])))
 
-    s2 = bytearray([FILLER]) + bytes(stored[i] for i in range(len(want)))
-    out = [bytes(l) for l in lines] + [bytes(s2)]
+    s2 = bytes(stored[i] for i in range(len(want)))
+    cuts = [0] + [p_ + 2 for p_ in breaks]
+    ends = breaks + [len(want)]
+    s2_lines = [bytes([FILLER]) + s2[cuts[0]:ends[0]]] + [s2[c:e] for c, e in zip(cuts[1:], ends[1:])]
+    if 0x100 + sum(len(l) + 2 for l in [*lines, *s2_lines]) > SAVED_ROW:
+        raise LoaderError("the loader runs into its own buffer")
+    out = [bytes(l) for l in lines] + s2_lines
     for l in out:
         if any(not 0x20 <= c <= 0x7E for c in l):
             raise LoaderError("non-printable byte in the loader")
