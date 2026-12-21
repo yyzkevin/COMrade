@@ -166,6 +166,15 @@ class MockConsoleDos(MockDos):
                 return
             self.fs[m.group(2)] = self.fs.pop(m.group(1))
             return
+        m = re.fullmatch(r"COPY /B (\S+) (\S+)", up)       # COPY /B A+B C: join files
+        if m:
+            parts = m.group(1).split("+")
+            if any(x not in self.fs for x in parts):
+                self._out("File not found\r\n")
+                return
+            self.fs[m.group(2)] = bytearray(b"".join(bytes(self.fs[x]) for x in parts))
+            self._out("        1 file(s) copied\r\n")
+            return
         m = re.fullmatch(r"COPY CON (\S+)", up)
         if m:
             self.mode = "copycon"

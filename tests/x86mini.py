@@ -241,11 +241,25 @@ class Cpu:
                     r["ax"], r["dx"] = n // s, n % s
             elif op == 0xF7:                     # test r/m16, imm16 (register form)
                 modrm = self.fetch(); v = r[self.REGS16[modrm & 7]] & self.fetch16(); self.cf = False; self.zf = v == 0
-            elif op == 0x81:                     # sub r/m16, imm16 (register form, /5)
+            elif op == 0x81:                     # sub / cmp r/m16, imm16 (register form, /5 and /7)
                 modrm = self.fetch()
-                if (modrm >> 3) & 7 != 5 or modrm >> 6 != 3:
+                if (modrm >> 3) & 7 not in (5, 7) or modrm >> 6 != 3:
                     raise Unsupported("81")
-                n = self.REGS16[modrm & 7]; b = self.fetch16(); self.cf = r[n] < b; r[n] = (r[n] - b) & 0xFFFF
+                n = self.REGS16[modrm & 7]; b = self.fetch16(); self.cf = r[n] < b; v = (r[n] - b) & 0xFFFF
+                self.zf = v == 0
+                if (modrm >> 3) & 7 == 5:
+                    r[n] = v
+            elif op == 0x39:                     # cmp r/m16, r16 (register form)
+                modrm = self.fetch()
+                if modrm >> 6 != 3:
+                    raise Unsupported("39 mem")
+                a_, b_ = r[self.REGS16[modrm & 7]], r[self.REGS16[(modrm >> 3) & 7]]; self.cf = a_ < b_; self.zf = a_ == b_
+            elif op == 0x73:                     # jnc rel8
+                d = self.fetch(); d = d - 256 if d & 0x80 else d
+                if not self.cf:
+                    self.ip = (self.ip + d) & 0xFFFF
+            elif op == 0xFF and self.mem[self.ip] == 0x06:   # inc word [d16]
+                self.fetch(); a_ = self.fetch16(); v = (self.rd16(a_) + 1) & 0xFFFF; self.wr16(a_, v); self.zf = v == 0
             elif op == 0xB1:                     # mov cl, imm8
                 self.w8(1, self.fetch())
             elif op == 0xD3:                     # shr / rol r16, cl (register form, /5 and /0)
@@ -476,8 +490,12 @@ class Cpu:
             self.mem[r["dx"]:r["dx"] + len(chunk)] = chunk
             r["ax"] = len(chunk); self.cf = False
         elif ah == 0x40:
-            self.fs[self.handles[r["bx"]]].extend(self.mem[r["dx"]:r["dx"] + r["cx"]])
-            r["ax"] = r["cx"]; self.cf = False
+            f = self.fs[self.handles[r["bx"]]]
+            room = getattr(self, "disk_room", None)
+            n = r["cx"] if room is None else max(0, min(r["cx"], room - len(f)))
+            f.extend(self.mem[r["dx"]:r["dx"] + n])
+            self.writes = getattr(self, "writes", []) + [r["cx"]]
+            r["ax"] = n; self.cf = False
         elif ah == 0x3E:
             self.handles.pop(r["bx"], None); self.cf = False
         elif ah == 0x4C:

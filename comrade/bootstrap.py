@@ -38,7 +38,19 @@ class NoDebug(BootstrapError):
     """This DOS has no DEBUG command (nothing was typed into it, the prompt is back)."""
 
 
-def debug_script(data: bytes, name: str = "COMRADE.BIN", base: int = 0x100) -> list[str]:
+DEBUG_PART = 0xF000        # bytes per file DEBUG writes (one segment from CS:100); bigger files go in parts
+
+
+def debug_parts(data: bytes, name: str = "COMRADE.BIN") -> list[tuple[str, bytes]]:
+    """`data` cut into pieces DEBUG can write: one file `name` if it fits a segment, else COMRADE.B1, .B2, ...
+    (joined with COPY /B afterwards)."""
+    if len(data) <= DEBUG_PART:
+        return [(name, data)]
+    stem = name.rsplit(".", 1)[0]
+    return [(f"{stem}.B{i + 1}", data[o:o + DEBUG_PART]) for i, o in enumerate(range(0, len(data), DEBUG_PART))]
+
+
+def debug_script(data: bytes, name: str = "COMRADE.BIN", base: int = 0x100, quit: bool = True) -> list[str]:
     """DEBUG commands that recreate `data` as file `name` (DEBUG writes CX bytes from CS:100).
     Memory is zero-filled first, so all-zero lines are skipped."""
     if base + len(data) > 0xFFF0:
@@ -48,7 +60,7 @@ def debug_script(data: bytes, name: str = "COMRADE.BIN", base: int = 0x100) -> l
         chunk = data[off:off + BYTES_PER_LINE]
         if any(chunk):
             lines.append(f"E {base + off:X} " + " ".join(f"{b:02X}" for b in chunk))
-    lines += ["RBX", "0", "RCX", f"{len(data):X}", f"N {name}", "W", "Q"]
+    lines += ["RBX", "0", "RCX", f"{len(data):X}", f"N {name}", "W"] + (["Q"] if quit else [])
     return lines
 
 
@@ -124,17 +136,21 @@ async def _install_with_debug(cm, con, exe: bytes, say):
     if not out.rstrip().endswith("-"):
         raise NoDebug("this DOS has no DEBUG command. "
                              f"DOS said: {out.strip()[:120]!r}")
-    script = debug_script(exe, "COMRADE.BIN")
+    parts = debug_parts(exe, "COMRADE.BIN")
+    script = []
+    for i, (pname, pdata) in enumerate(parts):
+        script += [(cmd, len(pdata)) for cmd in debug_script(pdata, pname, quit=i == len(parts) - 1)]
     total = len(script)
-    say(f"typing COMRADE.EXE in with DEBUG ({len(exe)} bytes, {total} lines)")
-    for n, cmd in enumerate(script, 1):
+    say(f"typing COMRADE.EXE in with DEBUG ({len(exe)} bytes, {total} lines"
+        + (f", in {len(parts)} parts" if len(parts) > 1 else "") + ")")
+    for n, (cmd, plen) in enumerate(script, 1):
         if cmd == "Q":
             await con.line(cmd, PROMPT, 15.0)
         elif cmd in ("RBX", "RCX"):
             await con.line(cmd, re.compile(rb":$"), 10.0)
         elif cmd == "W":
             out = await con.line(cmd, DEBUG_PROMPT, 60.0)
-            if not re.search(rf"Writing\s+0*{len(exe):X}\s+bytes".encode(), out.encode("latin-1"), re.I):
+            if not re.search(rf"Writing\s+0*{plen:X}\s+bytes".encode(), out.encode("latin-1"), re.I):
                 raise BootstrapError(f"DEBUG didn't write the file: {out.strip()[:160]!r}")
         else:
             out = await con.line(cmd, DEBUG_PROMPT, 15.0)
@@ -142,11 +158,19 @@ async def _install_with_debug(cm, con, exe: bytes, say):
                 raise BootstrapError(f"DEBUG rejected {cmd[:30]!r}: {out.strip()[:120]!r}")
         if n % 100 == 0:
             say(f"{n}/{total} lines typed")
-    say("renaming to COMRADE.EXE")
     await con.command("IF EXIST COMRADE.EXE DEL COMRADE.EXE")
-    out = await con.command("REN COMRADE.BIN COMRADE.EXE")
-    if re.search(r"(not found|error|denied)", out, re.I):
-        raise BootstrapError(f"couldn't rename COMRADE.BIN: {out.strip()[:120]!r}")
+    if len(parts) == 1:
+        say("renaming to COMRADE.EXE")
+        out = await con.command("REN COMRADE.BIN COMRADE.EXE")
+        if re.search(r"(not found|error|denied)", out, re.I):
+            raise BootstrapError(f"couldn't rename COMRADE.BIN: {out.strip()[:120]!r}")
+    else:
+        say("joining the parts into COMRADE.EXE")
+        out = await con.command("COPY /B " + "+".join(p for p, _ in parts) + " COMRADE.EXE", 60.0)
+        if not re.search(r"1\s+file", out, re.I):
+            raise BootstrapError(f"couldn't join the parts: {out.strip()[:120]!r}")
+        for p, _ in parts:
+            await con.command(f"DEL {p}")
     return {"method": "debug", "lines_typed": total}
 
 
@@ -211,8 +235,6 @@ async def _send_loader_with_copy_com(cm, con, lines, com: int, say):
 async def _install_with_copy_con(cm, con, exe: bytes, say, ack_timeout: float = 10.0, com: int = 1,
                                  baud: int = 2400, speed: int = 0, set_speed=None):
     """Type the printable loader in with COPY CON (only where COPY CON reads the serial console), then run it."""
-    if len(exe) > printable.MAX_PAYLOAD:
-        raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
     lines = printable.build("COMRADE.EXE", total=len(exe))
     await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
     say(f"typing the {sum(map(len, lines))}-character loader in with COPY CON")
@@ -252,8 +274,6 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
     their sum and length; a bad one is sent again, and two in a row (or none at all) step one speed down. If the
     line goes quiet after a change, the loader goes back to `baud`, and so do we. Returns the method and the
     speed the line was left at (DOS's console keeps it)."""
-    if len(exe) > printable.MAX_PAYLOAD:
-        raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
     loop = asyncio.get_running_loop()
     port = chr(64 + com)
     letters = lambda b_: chr(65 + (printable.divisor(b_) >> 4)) + chr(65 + (printable.divisor(b_) & 15))
@@ -269,11 +289,13 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
     # (a user typing CTTY COM1 again, say) isn't sent again.
     have = False
     try:
-        _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{8}|-"), end, 10.0)
+        # Reading a 70 KB file off a floppy takes a few seconds.
+        _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{12}|-"), end, 30.0)
         if m.startswith("+"):
-            v = [ord(c) - 65 for c in m[1:]]
-            have = ((v[0] << 12) | (v[1] << 8) | (v[2] << 4) | v[3]) == sum(exe) & 0xFFFF and \
-                ((v[4] << 12) | (v[5] << 8) | (v[6] << 4) | v[7]) == len(exe) & 0xFFFF
+            v = 0
+            for c in m[1:]:
+                v = (v << 4) | (ord(c) - 65)
+            have = (v >> 32) == sum(exe) & 0xFFFF and (v & 0xFFFFFFFF) == len(exe)
     except TimeoutError:
         pass                                   # an older loader says nothing: send it
 
@@ -356,7 +378,10 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
         await cm.console_write((printable.encode(blk) + "#").encode("ascii"))
         good = False
         try:
-            _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{8}"), mark, ack_timeout + len(blk) * 20 / cur)
+            _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{8}|\?"), mark, ack_timeout + len(blk) * 20 / cur)
+            if m == "?":
+                raise BootstrapError("DOS couldn't write COMRADE.EXE (disk full or write-protected? "
+                                     "pick a writable directory)")
             v = [ord(c) - 65 for c in m[1:]]
             total = (v[0] << 12) | (v[1] << 8) | (v[2] << 4) | v[3]
             count = (v[4] << 12) | (v[5] << 8) | (v[6] << 4) | v[7]
@@ -364,9 +389,16 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
         except TimeoutError:
             pass
         if good:
+            mark = cm.console_pos
             await cm.console_write(b"y")
             pos_ += len(blk)
             fails = 0
+            if pos_ % printable.FLUSH == 0:
+                # The loader writes the file every FLUSH bytes and doesn't read the port meanwhile: wait for "w".
+                _e, m = await cm.console_wait(re.compile(rb"[w?]"), mark, 60.0)
+                if m == "?":
+                    raise BootstrapError("DOS couldn't write COMRADE.EXE (disk full or write-protected? "
+                                         "pick a writable directory)")
             if pos_ % (printable.BLOCK * 16) == 0:
                 say(f"{pos_} of {len(exe)} bytes sent")
             continue
@@ -451,8 +483,6 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
     # 3. The loader through COPY CON: only where COPY CON reads the serial console (it checks first).
     how = None
     if method in ("auto", "loader"):
-        if len(exe) > printable.MAX_PAYLOAD:
-            raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
         if await _send_loader_with_copy_com(cm, con, printable.build("COMRADE.EXE", total=len(exe)), com, say):
             try:
                 how = await _run_loader(cm, con, exe, say, ack_timeout, com=com, baud=baud, speed=speed,

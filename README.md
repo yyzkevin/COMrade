@@ -2,14 +2,14 @@
 
 **Agentic control of a real, vintage MS-DOS machine — from Codex, Claude Code, or any MCP-capable agent, over a serial cable.**
 
-COMrade lets a modern AI coding agent drive an actual DOS PC the way a person would, but programmatically and losslessly: watch its screen and console output, type commands and run programs, read and write files, list directories, and even poke raw memory and I/O ports — all over a single RS-232 serial line, with no network stack on the DOS side and no screen-scraping guesswork.
+COMrade lets a modern AI coding agent drive an actual DOS PC the way a person would, but programmatically and losslessly: watch its screen and console output, type commands and run programs, read and write files, list directories, and even poke raw memory and I/O ports — all over a single RS-232 serial line, or over Ethernet through the machine's packet driver, with no screen-scraping guesswork.
 
 It is two small pieces:
 
-- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~30 KB on disk, ~76 KB resident, or ~61 KB without compression) that services the serial link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~60 KB resident on a serial line, ~73 KB over TCP/IP, ~15 KB less of either without compression) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
-Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **19/19**, Python unit suite **99/99**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it. GitHub Actions rebuilds it with Open Watcom whenever the DOS source (`src/`, `build.sh`) changes on main and commits it back, so it always matches the source; pull requests get a test build.
+Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **118/118**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it. GitHub Actions rebuilds it with Open Watcom whenever the DOS source (`src/`, `build.sh`) changes on main and commits it back, so it always matches the source; pull requests get a test build.
 
 ---
 
@@ -171,6 +171,16 @@ Running `COMRADE` again doesn't load a second copy. It re-arms the resident one:
 
 The speed has a short form: `/b 57600` or `/b57600` is the same as `/baud 57600`. `/NOLZ` turns off compression of the replies, which saves about 15 KB of memory. COMRADE also does this by itself when there isn't enough memory for the compressor, for example when loaded into a small UMB with `LH`.
 
+### Over Ethernet (TCP/IP)
+
+COMRADE has its own small TCP/IP stack (ARP, IPv4, ICMP echo, DHCP and one TCP connection) that runs on a DOS **packet driver** for the network card: load the card's packet driver first (e.g. `NE2000 0x60 10 0x300`), then COMRADE in one of two ways:
+
+- **`COMRADE /listen 2001`** — the agent waits for the bridge on TCP port 2001; connect with `--tcp <dos-ip>:2001`. It accepts a new connection whenever the old one is gone, so a restarted bridge just reconnects.
+- **`COMRADE /connect 192.168.1.10:2001`** — the agent dials out to the bridge, which listens with `--listen 2001` (or `--listen 0.0.0.0:2001`). It keeps redialling while the bridge is away, and reconnects within a few seconds of its return. This works from behind NAT, and the bridge doesn't need to know the DOS machine's address.
+- **`COMRADE /connect syslop.ai:2323 /id K7P2QX`** — a host name instead of an address is looked up with DNS (the name server DHCP gives, mTCP's `NAMESERVER`, or `/dns A.B.C.D`); the address found is kept for redials. `/id CODE` is the pairing code shown by [Syslop](https://syslop.ai)'s gateway: the agent sends `SYSLOP CODE LINK comrade` first on every connection, then the ordinary COMrade stream. If the gateway hangs up right after (a wrong or expired code), the agent waits a minute before dialling again.
+
+The address comes from DHCP unless you give one: `/ip 192.168.1.50 [/mask 255.255.255.0] [/gw 192.168.1.1]`. COMRADE finds the packet driver by searching interrupts 60h–80h; `/pkt 61` names one. If you give none of `/ip`, `/mask`, `/gw` and `/pkt` and the machine is set up for [mTCP](http://www.brutman.com/mTCP/), COMRADE takes `PACKETINT`, `IPADDR`, `NETMASK` and `GATEWAY` from the file `MTCPCFG` names — except an address mTCP's `DHCP` wrote there, which may have expired, so it asks DHCP afresh then. Any of those four options means the file is ignored. It prints the address it got. With `/listen` or `/connect` the serial link is off unless you also name a port (`COMRADE /com1 /listen 2001` runs both, ~80 KB); a serial-only COMRADE leaves the network code out of memory altogether. `/U` and `/R` work as for serial; running `COMRADE` again with no options leaves a network copy as it is.
+
 Common topologies:
 
 - **Linux / macOS control host (simplest):** plug a USB-serial adapter in, null-modem it to the DOS box's COM1, and run the bridge directly:
@@ -186,6 +196,7 @@ Common topologies:
   claude mcp add comrade -- /path/.venv/bin/python -m comrade --tcp <relay-ip>:2001
   ```
 - **A network-attached UART (e.g. a Wi-Fi serial card acting as a terminal server):** the agent sees an ordinary UART at the card's address and IRQ, and the card carries the byte stream over TCP. Have the card listen on a port and point the bridge at it with `--tcp <card-ip>:<port>`, as for a relay. The card must pass raw 8-bit bytes (no telnet negotiation or line-ending translation).
+- **Ethernet:** see above — `--tcp <dos-ip>:2001` for an agent started with `/listen 2001`, or `--listen 2001` for one started with `/connect <bridge-ip>:2001`.
 - **No hardware yet (development):** QEMU bridges the guest COM1 to a host socket:
   ```
   qemu-system-i386 ... -serial tcp:127.0.0.1:7777,server,nowait
@@ -207,7 +218,9 @@ One bridge can drive several DOS boxes at once. Name them on the command line, a
 python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:127.0.0.1:7777
 ```
 
-`--serial` / `--tcp` still work as before; on their own they make one machine called `dos`.
+`--serial` / `--tcp` / `--listen` still work as before; on their own they make one machine called `dos`. An agent that dials out (`COMRADE /connect`) is a machine too: `--machine lab=listen:2001`, or `machine_add("lab", "listen:2001")`.
+
+**One machine, two routes.** A PC on both its network card and its serial cable (`COMRADE /com1 /connect 192.168.1.10:2001`; it answers each request on the link it came in on) is one machine with both endpoints joined by `+`: `--machine pc=listen:2001+serial:/dev/ttyUSB0@115200`. Requests go over the network while it answers. A request that gets no answer there is sent again on the serial line; after two misses in a row the network is left alone for 30 s, then tried again. `dos_status` shows the route in use and both routes' state. The link lock is the serial line's.
 
 ## Getting COMRADE onto a box with nothing but a serial cable
 

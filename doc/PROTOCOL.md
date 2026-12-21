@@ -16,9 +16,13 @@ CP437, not UTF-8).
 
 ## Transport & framing
 
-The link is a **serial byte stream** (COM1 / 16550 UART on hardware; a TCP
-socket standing in for the COM port under QEMU). It is **not** TCP/IP — there is
-no network stack on the DOS side. The bridge is the client; it opens the stream.
+The link is a **byte stream**: a serial line (a 16550-family UART on
+hardware; a TCP socket standing in for the COM port under QEMU), or a TCP
+connection from the agent's own TCP/IP stack over a packet driver
+(`/listen PORT` or `/connect A.B.C.D:PORT`). The frames are the same on
+both, CRC and retries included. Over serial, and for `/listen`, the bridge
+opens the stream; for `/connect` the agent dials the bridge (`--listen`).
+On a new TCP connection the agent drops any half-received frame.
 
 Each frame on the wire:
 
@@ -110,6 +114,13 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   the build tag `COMRADE/<git-hash>[-dirty].<UTC>` (stamped by `build.sh`); the
   host's `check_update` extracts the same string from a `COMRADE.EXE` on disk to
   decide whether the running agent is up to date.
+  Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
+  bridges stop reading at `machine`; an older agent ends there). flags: 1 the
+  network code is in this build, 2 the network link is on, 4 the serial link is
+  on, 8 TCP connected, 16 a pairing code (`/ID`) set. `ip` is ours, `peer` the
+  address `/connect` dials (0 while listening, or before a host name is looked
+  up), `port` ours (`/listen`) or the peer's. The bridge shows them as
+  `hello["network"]` and `hello["serial"]`.
 - **SCREEN_GET** → *(empty)*.
 - **SCREEN_DATA** `mode:1 | cols:1 | rows:1 | curCol:1 | curRow:1 | curVis:1 |
   cells[cols*rows × (char:1, attr:1)]` — a B800 snapshot of the live screen.

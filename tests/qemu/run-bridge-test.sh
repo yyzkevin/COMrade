@@ -11,6 +11,12 @@
 # To test a non-COM1 data port, give the agent's options and the matching QEMU
 # UART (COM1 is then left unused):
 #   COMRADE_ARGS="/com3 /irq 5" DATA_UART="iobase=0x3e8,irq=5" ./run-bridge-test.sh
+#
+# TCP instead of serial, over an emulated NE2000 and the Crynwr packet driver
+# (fetched once into cache/):
+#   NET=listen  ./run-bridge-test.sh    agent: /listen 2001 (DHCP); QEMU forwards
+#   NET=connect ./run-bridge-test.sh    agent: /connect 10.0.2.2:PORT (DHCP)
+# COMRADE_ARGS replaces the agent's options in either mode (e.g. a static /ip).
 set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -24,9 +30,26 @@ export MTOOLS_SKIP_CHECK=1
 
 [ -f "$EXE" ] || { echo "Build first: (cd $ROOT && . ./env.sh && ./build.sh)"; exit 1; }
 [ -x "$PY" ] || PY="python3"
-COMRADE_ARGS="${COMRADE_ARGS:-/com1}"
+NET="${NET:-}"
+case "$NET" in
+  "")      DEFARGS="/com1" ;;
+  listen)  DEFARGS="/listen 2001" ;;
+  connect) DEFARGS="/connect 10.0.2.2:$PORT" ;;
+  *) echo "NET must be listen or connect"; exit 1 ;;
+esac
+COMRADE_ARGS="${COMRADE_ARGS:-$DEFARGS}"
 DATA_UART="${DATA_UART:-}"
 mkdir -p "$CACHE"
+
+# --- packet driver for NET= (Crynwr NE2000, GPL, loaded as a separate TSR) ---
+if [ -n "$NET" ] && [ ! -f "$CACHE/NE2000.COM" ]; then
+  echo "Fetching the Crynwr packet driver collection..."
+  curl -fsSL -o "$CACHE/pktd11.zip" "http://crynwr.com/drivers/pktd11.zip"
+  echo "5dbf0d465c612c0750ad41368dc1d66876edc66f8471c9981a375779622b240c  $CACHE/pktd11.zip" \
+    | sha256sum -c - >/dev/null || { echo "pktd11.zip: checksum mismatch"; exit 1; }
+  "$PY" -I -c "import sys, zipfile; open(sys.argv[2], 'wb').write(zipfile.ZipFile(sys.argv[1]).read('NE2000.COM'))" \
+    "$CACHE/pktd11.zip" "$CACHE/NE2000.COM"
+fi
 
 # --- pick a bootable base floppy --------------------------------------------
 if [ "$DOS" = "msdos" ]; then
@@ -48,10 +71,13 @@ fi
 # --- build the test floppy (keep the base's boot files; swap AUTOEXEC) ------
 IMG="$HERE/test.img"
 cp "$BASE" "$IMG"
-sed -e "s|/com1|$COMRADE_ARGS|" -e 's/$/\r/' "$HERE/autoexec.bat" \
-  > "$HERE/autoexec.crlf"                                     # DOS needs CRLF
+NETDRV="REM"
+[ -n "$NET" ] && NETDRV="NE2000 0x60 10 0x300 > COM2"
+sed -e "s|/com1|$COMRADE_ARGS|" -e "s|^REM NETDRV|$NETDRV|" -e 's/$/\r/' \
+  "$HERE/autoexec.bat" > "$HERE/autoexec.crlf"               # DOS needs CRLF
 mcopy -o -i "$IMG" "$HERE/autoexec.crlf" ::AUTOEXEC.BAT
 mcopy -o -i "$IMG" "$EXE"                ::COMRADE.EXE
+[ -n "$NET" ] && mcopy -o -i "$IMG" "$CACHE/NE2000.COM" ::NE2000.COM
 
 # Seed a small tree of files so the `dir /s` scroll test spans several pages.
 printf x > "$HERE/.seed"
@@ -75,10 +101,10 @@ mcopy -o -i "$IMG" "$HERE/big40.com" ::BIG40.COM
 rm -f "$HERE/big40.com"
 
 rm -f "$HERE/serial.txt"
-echo "Running serial bridge e2e (QEMU, DOS=$DOS) COMRADE $COMRADE_ARGS <-> tcp:$PORT ..."
+echo "Running ${NET:-serial} bridge e2e (QEMU, DOS=$DOS) COMRADE $COMRADE_ARGS <-> tcp:$PORT ..."
 cd "$ROOT"
 PYTHONPATH="$ROOT" "$PY" "$HERE/e2e_qemu.py" --img "$IMG" --port "$PORT" --serial "$HERE/serial.txt" \
-  --data-uart "$DATA_UART"
+  --data-uart "$DATA_UART" --net "$NET"
 rc=$?
 
 echo

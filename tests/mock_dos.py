@@ -91,6 +91,12 @@ class MockDos:
         """Coroutine factory for ConnectionManager.start()."""
         return asyncio.open_connection(self.host, self.port)
 
+    async def dial(self, host, port):
+        """Connect out to the bridge, like COMRADE /connect.  Returns the
+        session task (it ends when the bridge closes the connection)."""
+        reader, writer = await asyncio.open_connection(host, port)
+        return asyncio.create_task(self._on_client(reader, writer))
+
     async def close(self):
         if self._writer:
             try:

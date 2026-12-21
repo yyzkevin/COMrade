@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from comrade import keymap, protocol, screen, server
-from comrade.connection import ConnectionManager
+from comrade.connection import ConnectionManager, Listener
 from mock_dos import MockDos
 
 
@@ -229,6 +229,34 @@ async def test_silent_link_is_dropped_and_reconnected():
         assert (await cm.get_screen())
     finally:
         await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_listen_mode_agent_dials_in_and_redials():
+    # COMRADE /connect: the agent dials the bridge.  A later connection (the
+    # agent redialling after giving a dead link up) replaces the current one.
+    lst = await Listener("127.0.0.1", 0).start()
+    dos = MockDos(chunk_max=512)
+    cm = ConnectionManager(op_timeout=3, chunk_max=512)
+    await cm.start(lst.open_stream)
+    try:
+        first = await dos.dial("127.0.0.1", lst.port)
+        await asyncio.wait_for(cm.connected.wait(), 5)
+        assert cm.hello["machine"].startswith("MOCK DOS")
+        assert await cm.ping(timeout=3) >= 0
+
+        second = await dos.dial("127.0.0.1", lst.port)    # redial
+        await asyncio.wait_for(first, 5)                  # the old one is closed
+        for _ in range(50):
+            if cm.connected.is_set() and dos.connections == 2:
+                break
+            await asyncio.sleep(0.1)
+        assert await cm.ping(timeout=3) >= 0              # on the new connection
+        assert not second.done()
+    finally:
+        await cm.stop()
+        await lst.close()
         await dos.close()
 
 

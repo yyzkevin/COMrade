@@ -35,18 +35,38 @@ echo "  version: $VER"
 OPTS="-0 -ml -bt=dos -oh -ok -ot -s -zp2 -zpw -we -ob -ol+ -oi+ ${CEXTRA:-}"
 INC="-i=$SRC"
 
-APP="screen keys capture fileops dirlist hwaccess lzss serial resident tsr agent"
-for f in $APP; do
+RES="screen keys capture fileops dirlist hwaccess lzss serial resident"
+for f in $RES; do
   echo "  wpp  src/$f.cpp"
   wpp "$SRC/$f.cpp" $OPTS $INC -fo="$BUILD/$f.obj"
 done
 
+# The installer (agent.cpp, and the install half of tsr.cpp) goes in its own
+# code segment, INIT_TEXT, with its strings (-zc), which the link places last:
+# no copy keeps it.
+INIT="tsr agent"
+for f in $INIT; do
+  echo "  wpp  src/$f.cpp (INIT_TEXT)"
+  wpp "$SRC/$f.cpp" $OPTS $INC -zc -nt=INIT_TEXT -nc=INITCODE -fo="$BUILD/$f.obj"
+  # -zc's strings segment comes out as class CODE whatever -nc says: move it.
+  python3 "$ROOT/tools/omfclass.py" "$BUILD/$f.obj" INIT_TEXT CODE INITCODE
+done
+APP="$RES $INIT"
+
 echo "  wasm src/isr.asm"
 wasm -0 -ml "$SRC/isr.asm" -fo="$BUILD/isr.obj"
 
+# The network stack goes in its own code segment, NET_TEXT, which the link
+# below places after the startup stack: a serial-only COMRADE goes resident
+# without it.  netisr.asm comes first (its signature opens NET_TEXT).
+echo "  wasm src/netisr.asm"
+wasm -0 -ml "$SRC/netisr.asm" -fo="$BUILD/netisr.obj"
+echo "  wpp  src/net.cpp (NET_TEXT)"
+wpp "$SRC/net.cpp" $OPTS $INC -nt=NET_TEXT -nc=NETCODE -fo="$BUILD/net.obj"
+
 echo "  wlink -> dist/COMRADE.EXE"
 FILES=""
-for o in $APP isr; do
+for o in $APP isr netisr net; do
   if [ -z "$FILES" ]; then FILES="$BUILD/$o.obj"; else FILES="$FILES,$BUILD/$o.obj"; fi
 done
 wlink system dos \
@@ -54,7 +74,11 @@ wlink system dos \
   option eliminate \
   option stack=2048 \
   name "$DIST/COMRADE.EXE" \
-  file "$FILES"
+  file "$FILES" \
+  order clname CODE clname FAR_CONST clname FAR_DATA clname BEGDATA \
+        clname DATA clname BSS clname STACK \
+        clname NETPAD clname NETCODE clname NETEND \
+        clname INITCODE clname INITEND
 
 echo
 echo "Built: $DIST/COMRADE.EXE"

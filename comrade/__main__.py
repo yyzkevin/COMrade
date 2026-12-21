@@ -1,10 +1,13 @@
 """
-comrade entry point - MCP stdio server bridged to a DOS serial agent.
+comrade entry point - MCP stdio server bridged to the DOS agent.
 
 Real hardware (DOS box on a serial cable / USB-serial):
     python3 -m comrade --serial /dev/ttyUSB0 --baud 115200
-QEMU (guest COM port bridged to a host socket):
+QEMU (guest COM port bridged to a host socket), a serial terminal server, or
+the agent on the network with COMRADE /listen PORT:
     python3 -m comrade --tcp 127.0.0.1:7777
+The agent on the network with COMRADE /connect A.B.C.D:PORT (it dials us):
+    python3 -m comrade --listen 2001
 Several machines at once (every tool then takes machine=NAME):
     python3 -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:127.0.0.1:7777
 
@@ -23,15 +26,21 @@ from . import server
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="MCP bridge to a serial MS-DOS agent")
+    ap = argparse.ArgumentParser(description="MCP bridge to the COMRADE MS-DOS agent")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--serial", metavar="DEVICE",
                    help="serial device to the DOS box, e.g. /dev/ttyUSB0 or COM3")
     g.add_argument("--tcp", metavar="HOST:PORT",
-                   help="TCP socket carrying the serial stream (QEMU -serial tcp:...)")
+                   help="connect to the agent over TCP: QEMU -serial tcp:..., a "
+                        "serial terminal server, or COMRADE /listen PORT")
+    g.add_argument("--listen", metavar="[HOST:]PORT",
+                   help="wait for the agent to connect (COMRADE /connect A.B.C.D:PORT); "
+                        "HOST defaults to all interfaces")
     ap.add_argument("--machine", action="append", default=[], metavar="NAME=ENDPOINT",
-                    help="add a named machine (repeatable): NAME=tcp:HOST:PORT or "
-                         "NAME=serial:DEVICE[@BAUD]. More can be added at run time with machine_add.")
+                    help="add a named machine (repeatable): NAME=tcp:HOST:PORT, "
+                         "NAME=listen:[HOST:]PORT, NAME=rfc2217:HOST:PORT or NAME=serial:DEVICE[@BAUD]; a network endpoint and a "
+                         "serial line joined with + are one machine with two routes (NAME=listen:2001+serial:/dev/ttyUSB0). "
+                         "More can be added at run time with machine_add.")
     ap.add_argument("--no-default-machine", action="store_true",
                     help="start with no machines (instead of a default 'dos' machine on "
                          "/dev/ttyUSB0); add them later with machine_add. For hosts where "
@@ -64,20 +73,27 @@ def main() -> int:
             server.MACHINES[name.strip()] = server.parse_endpoint(endpoint, args.baud)
         except ValueError as exc:
             ap.error(str(exc))
-    if args.machine and (args.tcp or args.serial):
-        # --tcp/--serial alongside --machine: keep it as the machine named "dos".
+    if args.machine and (args.tcp or args.serial or args.listen):
+        # --tcp/--serial/--listen alongside --machine: keep it as the machine named "dos".
         server.MACHINES.setdefault(server.DEFAULT_NAME, server.parse_endpoint(
-            f"tcp:{args.tcp}" if args.tcp else f"serial:{args.serial}@{args.baud}", args.baud))
+            f"tcp:{args.tcp}" if args.tcp else f"listen:{args.listen}" if args.listen
+            else f"serial:{args.serial}@{args.baud}", args.baud))
 
     if args.tcp:
         host, port = args.tcp.rsplit(":", 1)
         server.CONFIG.update(transport="tcp", host=host, port=int(port))
+    elif args.listen:
+        try:
+            spec = server.parse_endpoint(f"listen:{args.listen}")
+        except ValueError as exc:
+            ap.error(str(exc))
+        server.CONFIG.update(transport="listen", host=spec["host"], port=spec["port"])
     else:
         server.CONFIG.update(transport="serial",
                              device=args.serial or "/dev/ttyUSB0", baud=args.baud)
     server.CONFIG.update(op_timeout=args.op_timeout, chunk_max=args.chunk_max)
     server.CONFIG.update(link=args.link, label=args.label)
-    server.CONFIG["no_default"] = bool(args.no_default_machine and not (args.tcp or args.serial))
+    server.CONFIG["no_default"] = bool(args.no_default_machine and not (args.tcp or args.serial or args.listen))
 
     server.mcp.run(transport="stdio")
     return 0

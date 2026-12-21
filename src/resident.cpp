@@ -1,11 +1,11 @@
 /*
-   resident.cpp - serial-driven control core.
+   resident.cpp - control core, shared by the serial and network links.
 
-   The serial ISR (serial.cpp) calls serial_on_rx() after buffering received
-   bytes.  We assemble framed commands from the RX ring, dispatch each one
-   (screen / keystroke / console / file), and queue the response back over the
-   serial TX ring.  No mTCP, no packet driver, no cooperative polling -- so this
-   coexists with command execution.
+   Whoever holds the core lock (the serial ISR, the timer ISR in network mode,
+   or the DOS idle hook) calls core_service(): received bytes are assembled
+   into framed commands per link, each is dispatched (screen / keystroke /
+   console / file), and the response is queued on the link the request came
+   in on -- the serial TX ring, or the TCP send ring (net.cpp).
 
    Wire frame (so we can resync after line noise):
      [0xAB][type:1][reqId:2 LE][len:2 LE][payload:len][crc16:2 LE]
@@ -33,21 +33,30 @@
 #include "hwaccess.h"
 #include "dossafe.h"
 #include "lzss.h"
+#include "net.h"
 
 #define SYNC      0xAB            /* CRC-16 framing (0xAA was the additive-checksum era) */
 #define CHUNK_MAX 1024u
 #define INBUF_SZ  2048u
 #define OUTBUF_SZ 4300u            /* one max frame (80x25 screen + overhead) */
 
-static uint8_t  inbuf[ INBUF_SZ ];
-static unsigned inLen = 0;
+static uint8_t  inbuf[ INBUF_SZ ];               /* the serial link's parse buffer */
 
-/* A frame cut off by a dropped link is discarded once the line has been silent
-   this long, so that the next request is not taken for the rest of it.  Shorter
-   than the bridge's 8 s request timeout. */
+/* A serial frame cut off by a dropped link is discarded once the line has been
+   silent this long, so that the next request is not taken for the rest of it.
+   Shorter than the bridge's 8 s request timeout.  (TCP needs no such rule: a
+   new connection drops a half-received frame, see link_reset.) */
 #define FRAME_GAP_TICKS  91u                     /* 5 s of 18.2 Hz BIOS ticks */
-static unsigned lastRxTick = 0;
+static unsigned lastRxTick = 0;                 /* BIOS tick count (low word) */
 static uint8_t  outbuf[ OUTBUF_SZ ];
+
+/* Per-link parse buffers.  The network one is placed by agent.cpp (it reuses
+   the startup stack, dead once resident). */
+typedef struct { uint8_t __far *buf; unsigned len, cap; } linkbuf;
+static linkbuf  g_lb[ 2 ] = { { 0, 0, INBUF_SZ }, { 0, 0, 0 } };
+static uint8_t  g_link = LINK_SERIAL;            /* where the current reply goes */
+uint8_t         g_serial_on = 0, g_net_on = 0;
+volatile uint8_t g_core_busy = 0;
 static uint8_t *cbuf = 0;                        /* LZSS output scratch, OUTBUF_SZ; 0 = off */
 static uint8_t far *inDosPtr = (uint8_t far *)0;
 
@@ -60,6 +69,7 @@ static uint8_t far *inDosPtr = (uint8_t far *)0;
 static uint8_t  g_pend_buf[ 1300 ];
 static unsigned g_pend_len = 0;
 static unsigned g_pend_req = 0;
+static uint8_t  g_pend_link = LINK_SERIAL;
 volatile uint8_t g_pend_op = 0;                  /* read by the INT 28h hook (serial.cpp) */
 
 /* ---------------------------------------------------------- LE accessors */
@@ -119,7 +129,8 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   crc = crc16( outbuf + 1, 5 + plen );             /* op..payload */
   outbuf[ 6 + plen ] = (uint8_t)( crc & 0xFF );    /* CRC-16 LE trailer */
   outbuf[ 7 + plen ] = (uint8_t)( crc >> 8 );
-  serial_tx( outbuf, 8 + plen );
+  if ( g_link == LINK_NET ) net_tx( outbuf, 8 + plen );
+  else if ( g_serial_on ) serial_tx( outbuf, 8 + plen );
 }
 
 static void send_frame( uint8_t op, unsigned reqId, const uint8_t *pay, unsigned plen )
@@ -149,7 +160,24 @@ static void send_hello( unsigned reqId )
   wr16( p + 3, CHUNK_MAX );
   wr16( p + 5, ml );
   memcpy( p + 7, m, ml );
-  send_payload( OP_HELLO, reqId, 7 + ml );
+  /* After the name (older bridges stop reading there): what this copy has.
+     flags: 1 network code in this build, 2 network link on, 4 serial link on,
+     8 TCP connected, 16 a pairing code (/ID) set; then our IPv4 address, the
+     peer's (0 = listening, or a host name not looked up yet) and the port
+     (listen: ours; connect: the peer's). */
+  p += 7 + ml;
+  p[0] = (uint8_t)( 1 | ( g_net_on ? 2 : 0 ) | ( g_serial_on ? 4 : 0 ) );
+  memset( p + 1, 0, 10 );
+  if ( g_net_on ) {
+    uint32_t ip, mask, gw, lease;
+    net_addr( &ip, &mask, &gw, &lease );
+    *(uint32_t *)( p + 1 ) = ip;
+    *(uint32_t *)( p + 5 ) = net_peer( );
+    wr16( p + 9, net_port( ) );
+    if ( net_connected( ) ) p[0] |= 8;
+    if ( net_paired( ) )    p[0] |= 16;
+  }
+  send_payload( OP_HELLO, reqId, 7 + ml + 11 );
 }
 
 /* ---------------------------------------------------------- dispatch */
@@ -343,6 +371,7 @@ static void defer_file( uint8_t op, unsigned reqId, const uint8_t *p, unsigned p
   memcpy( g_pend_buf, p, plen );
   g_pend_len = plen;
   g_pend_req = reqId;
+  g_pend_link = g_link;
   g_pend_op  = op;                               /* set last: arms the idle hook */
 }
 
@@ -406,6 +435,7 @@ void resident_idle( void )
 {
   uint8_t op = g_pend_op;
   if ( !op ) return;
+  g_link = g_pend_link;
   if ( op == OP_FILE_READ )  emit_file_read( g_pend_req, g_pend_buf );
   else if ( op == OP_FILE_WRITE ) emit_file_write( g_pend_req, g_pend_buf );
   else if ( op == OP_DIR_LIST ) emit_dir_list( g_pend_req, g_pend_buf );
@@ -416,56 +446,111 @@ void resident_idle( void )
 
 /* ---------------------------------------------------------- frame parse */
 
-static void parse_frames( void )
+static void parse_frames( uint8_t link )
 {
+  linkbuf *lb = &g_lb[ link ];
+  uint8_t __far *b = lb->buf;
   unsigned i = 0;
-  while ( i < inLen ) {
+  g_link = link;
+  while ( i < lb->len ) {
     unsigned plen, framelen;
     uint8_t  op;
     unsigned reqId;
     uint16_t crc, got;
 
-    if ( inbuf[i] != SYNC ) { i++; continue; }    /* hunt for sync */
-    if ( inLen - i < 8 ) break;                   /* need header + crc16 */
-    plen = rd16( inbuf + i + 4 );
-    if ( plen > INBUF_SZ - 8 ) { i++; continue; } /* bogus length: skip sync */
+    if ( b[i] != SYNC ) { i++; continue; }        /* hunt for sync */
+    if ( lb->len - i < 8 ) break;                 /* need header + crc16 */
+    plen = rd16( b + i + 4 );
+    if ( plen > lb->cap - 8 ) { i++; continue; }  /* bogus length: skip sync */
     framelen = 8 + plen;
-    if ( inLen - i < framelen ) break;            /* wait for the rest */
+    if ( lb->len - i < framelen ) break;          /* wait for the rest */
 
-    crc = crc16( inbuf + i + 1, 5 + plen );       /* op..payload */
-    got = (uint16_t)inbuf[ i + 6 + plen ] | ( (uint16_t)inbuf[ i + 7 + plen ] << 8 );
+    crc = crc16( b + i + 1, 5 + plen );           /* op..payload */
+    got = (uint16_t)b[ i + 6 + plen ] | ( (uint16_t)b[ i + 7 + plen ] << 8 );
     if ( crc != got ) { i++; continue; }          /* bad CRC: resync */
 
-    op    = inbuf[ i + 1 ];
-    reqId = rd16( inbuf + i + 2 );
-    dispatch( op, reqId, inbuf + i + 6, plen );
+    op    = b[ i + 1 ];
+    reqId = rd16( b + i + 2 );
+    dispatch( op, reqId, b + i + 6, plen );
     i += framelen;
   }
   /* drop everything we consumed / skipped past */
   if ( i > 0 ) {
-    inLen -= i;
-    if ( inLen ) memmove( inbuf, inbuf + i, inLen );
+    lb->len -= i;
+    if ( lb->len ) _fmemmove( b, b + i, lb->len );
   }
 }
 
-/* Called by the serial ISR (on a private stack, guarded against re-entry). */
-void serial_on_rx( void )
+unsigned link_room( uint8_t link )
+{
+  return g_lb[ link ].cap - g_lb[ link ].len;
+}
+
+void link_feed( uint8_t link, const uint8_t __far *p, unsigned n )
+{
+  linkbuf *lb = &g_lb[ link ];
+  if ( n > lb->cap - lb->len ) n = lb->cap - lb->len;
+  _fmemcpy( lb->buf + lb->len, p, n );
+  lb->len += n;
+  parse_frames( link );
+}
+
+void link_reset( uint8_t link )
+{
+  g_lb[ link ].len = 0;
+}
+
+/* The serial link's parse buffer, for TCP to parse in when there is no
+   serial link. */
+uint8_t __far *resident_serial_inbuf( unsigned *size )
+{
+  *size = INBUF_SZ;
+  return inbuf;
+}
+
+void resident_set_net_inbuf( uint8_t __far *p, unsigned size )
+{
+  g_lb[ LINK_NET ].buf = p;
+  g_lb[ LINK_NET ].cap = size;
+  g_lb[ LINK_NET ].len = 0;
+}
+
+/* Drain the serial RX ring into the serial parse buffer and dispatch.
+   Do NOT drain deferred keys here: this runs from interrupts (incl. the
+   UART's TX-complete one), which can fire while the foreground is mid-read of
+   the BIOS type-ahead buffer -> racing pointer updates corrupt it and the box
+   jumps to ~null and #UDs.  Deferred keys are drained from the INT 28h idle
+   hook instead (DOS idle = the foreground is not mid-read). */
+static void serial_service( void )
+{
+  linkbuf *lb = &g_lb[ LINK_SERIAL ];
+  if ( serial_rx_count( ) ) {
+    /* The BIOS's count at 40:6Ch, not core_ticks(): that one only runs in
+       network mode. */
+    unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
+    if ( lb->len && now - lastRxTick > FRAME_GAP_TICKS ) lb->len = 0;
+    lastRxTick = now;
+  }
+  while ( serial_rx_count( ) ) {
+    int c;
+    while ( lb->len < lb->cap && ( c = serial_rx_get( ) ) >= 0 ) lb->buf[ lb->len++ ] = (uint8_t)c;
+    parse_frames( LINK_SERIAL );
+    if ( lb->len == lb->cap ) lb->len = 0;        /* full of garbage: start over */
+  }
+}
+
+/* Called with the core lock held, from any of its holders. */
+void core_service( void )
 {
   for ( ;; ) {
-    int c;
-    if ( serial_rx_count( ) ) {
-      unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
-      if ( inLen && now - lastRxTick > FRAME_GAP_TICKS ) inLen = 0;
-      lastRxTick = now;
+    if ( g_serial_on ) serial_service( );
+    if ( g_net_on ) net_poll( );
+    _disable( );
+    if ( !( g_serial_on && serial_rx_count( ) ) && !( g_net_on && net_rx_pending( ) ) ) {
+      g_core_busy = 0;
+      return;                                     /* interrupts stay off */
     }
-    while ( inLen < INBUF_SZ && ( c = serial_rx_get( ) ) >= 0 ) inbuf[ inLen++ ] = (uint8_t)c;
-    parse_frames( );
-    /* Do NOT drain deferred keys here: this runs from the serial ISR (incl. the
-       TX-complete interrupt), which can fire while the foreground is mid-read of
-       the BIOS type-ahead buffer -> racing pointer updates corrupt it and the
-       box jumps to ~null and #UDs.  Deferred keys are drained from the INT 28h
-       idle hook instead (DOS idle = the foreground is not mid-read). */
-    if ( serial_rx_count( ) == 0 ) break;         /* nothing new arrived meanwhile */
+    _enable( );
   }
 }
 
@@ -477,9 +562,16 @@ void resident_set_cbuf( uint8_t __far *p )
 
 void resident_setup( unsigned psp )
 {
+  g_lb[ LINK_SERIAL ].buf = inbuf;
   inDosPtr = getInDosPtr( );
   fileops_set_psp( psp );
   capture_install( );                             /* INT 29h console-stream capture */
   serial_hook_idle( );                            /* INT 28h hook for deferred file I/O */
-  send_hello( 0 );                                /* announce ourselves */
+}
+
+/* Announce ourselves on the serial line (once the network side, if any, has
+   its address: HELLO carries it). */
+void resident_announce( void )
+{
+  if ( g_serial_on ) send_hello( 0 );
 }

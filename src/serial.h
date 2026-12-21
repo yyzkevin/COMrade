@@ -12,6 +12,7 @@ void serial_uninstall( void );
 
 /* Consumer side (called from frame processing). */
 unsigned serial_rx_count( void );     /* bytes available in the RX ring */
+uint8_t __far *serial_tx_buffer( unsigned *size );   /* idle without serial: lent to TCP */
 int      serial_rx_get( void );       /* next byte, or -1 if empty */
 
 /* Queue bytes for transmission (drained by the TX interrupt).

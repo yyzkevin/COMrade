@@ -13,10 +13,13 @@
 #include <string.h>
 #include "tsr.h"
 #include "dossafe.h"
+#include "resident.h"
+#include "net.h"
 
 extern "C" void tsr_set_ctl( unsigned seg, unsigned off );   /* isr.asm */
 extern void serial_ctl_fill( tsr_ctl __far *c );            /* serial.cpp */
 extern void capture_ctl_fill( tsr_ctl __far *c );           /* capture.cpp */
+extern void timer_ctl_fill( tsr_ctl __far *c );             /* serial.cpp */
 
 static tsr_ctl g_ctl;
 
@@ -70,6 +73,13 @@ void tsr_publish( unsigned psp, uint16_t divisor )
   c->divisor = divisor;
   serial_ctl_fill( c );
   capture_ctl_fill( c );
+  c->serial  = g_serial_on;
+  c->net     = g_net_on;
+  if ( g_net_on ) {
+    c->pktInt = net_pkt_int( );
+    net_handles( &c->hIp, &c->hArp );
+    timer_ctl_fill( c );
+  }
   tsr_set_ctl( FP_SEG( c ), FP_OFF( c ) );
 }
 
@@ -81,7 +91,7 @@ static tsr_ctl __far *probe( TSRVEC v )
   if ( _fmemcmp( MK_FP( seg, off - 12 ), TSR_SIG, 8 ) ) return 0;
   c = *(tsr_ctl __far * __far *)MK_FP( seg, off - 4 );
   if ( !c ) return 0;
-  if ( _fmemcmp( c->sig, TSR_SIG, 8 ) || c->ver != TSR_CTL_VER ) return 0;
+  if ( _fmemcmp( c->sig, TSR_SIG, 8 ) || c->ver < 1 || c->ver > TSR_CTL_VER ) return 0;
   return c;
 }
 
@@ -114,6 +124,7 @@ static void pic_mask( uint8_t irq, int on )
 int tsr_rearm( tsr_ctl __far *c, uint16_t divisor )
 {
   unsigned b = c->uartBase;
+  if ( !TSR_HAS_SERIAL( c ) ) return 0;          /* nothing to re-arm */
   _disable( );
   outp( b + 1, 0x00 );                           /* IER off while we set up */
   outp( b + 3, 0x80 );                           /* DLAB=1 */
@@ -133,8 +144,10 @@ int tsr_rearm( tsr_ctl __far *c, uint16_t divisor )
   return vec_is( c->uartVec, c->isrUart ) ? 0 : 1;
 }
 
-/* Close the handles the resident copy left open (file transfers aborted by a
-   link drop leak them: "DOS error 4").  0-4 are the standard handles. */
+/* Close the handles the resident copy left open: file transfers aborted by a
+   link drop leak them ("DOS error 4"), and a copy installed before the
+   installer closed its standard ones still holds those (and with them the
+   file-table entries of any redirection it was started with). */
 static void close_handles( unsigned psp )
 {
   uint8_t __far *jft = *(uint8_t __far * __far *)MK_FP( psp, 0x34 );
@@ -142,7 +155,7 @@ static void close_handles( unsigned psp )
   unsigned me = getCurrentPSP( );
   unsigned h;
   setCurrentPSP( psp );
-  for ( h = 5; h < n; h++ )
+  for ( h = 0; h < n; h++ )
     if ( jft[ h ] != 0xFF ) dos_close( h );
   setCurrentPSP( me );
 }
@@ -198,16 +211,29 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
   uint8_t  irq = c->uartIrq, uv = c->uartVec;
   TSRVEC   oU = c->oldUart, o28 = c->old28, o29 = c->old29;
 
-  if ( !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
+  int      ser = TSR_HAS_SERIAL( c ), net = TSR_HAS_NET( c );
+
+  if ( ser && !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
+  if ( net && !vec_is( 0x08, c->isr08 ) ) { *vec = 0x08; return 1; }
   if ( !vec_is( 0x28, c->isr28 ) ) { *vec = 0x28; return 1; }
   if ( !vec_is( 0x29, c->isr29 ) ) { *vec = 0x29; return 1; }
 
-  _disable( );
-  outp( b + 1, 0x00 );                           /* UART interrupts off */
-  outp( b + 4, 0x00 );                           /* OUT2 off: IRQ line released */
-  pic_mask( irq, 1 );                            /* mask its IRQ */
-  _enable( );
-  if ( oU )  _dos_setvect( uv, oU );
+  if ( net ) {
+    /* Stop its timer first (so it no longer drives the packet driver), then
+       give its packet types back (so no more frames are handed to it). */
+    _disable( );
+    _dos_setvect( 0x08, c->old08 );
+    _enable( );
+    net_release_handles( c->pktInt, c->hIp, c->hArp );
+  }
+  if ( ser ) {
+    _disable( );
+    outp( b + 1, 0x00 );                         /* UART interrupts off */
+    outp( b + 4, 0x00 );                         /* OUT2 off: IRQ line released */
+    pic_mask( irq, 1 );                          /* mask its IRQ */
+    _enable( );
+    if ( oU ) _dos_setvect( uv, oU );
+  }
   if ( o28 ) _dos_setvect( 0x28, o28 );
   if ( o29 ) _dos_setvect( 0x29, o29 );
 

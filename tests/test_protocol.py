@@ -258,3 +258,18 @@ def test_crc_frame_rejects_corruption():
     frame[8] ^= 0x01                       # flip a payload bit
     fr = SerialFramer(); fr.feed(bytes(frame))
     assert fr.frames() == []               # corrupt frame dropped, nothing delivered
+
+
+def test_hello_network_block():
+    """Newer agents add what the copy has after the name; older ones (and the mock) end at the name."""
+    import struct
+    from comrade import protocol
+    base = protocol.pack_hello(80, 25, 1024, "COMRADE/x")
+    assert "network" not in protocol.unpack_hello(base)
+    blk = bytes([1 | 2 | 4 | 8 | 16]) + bytes([10, 0, 2, 15]) + bytes([10, 0, 2, 2]) + struct.pack("<H", 2001)
+    h = protocol.unpack_hello(base + blk)
+    assert h["machine"] == "COMRADE/x" and h["serial"] is True
+    assert h["network"] == {"built_in": True, "on": True, "address": "10.0.2.15", "connected": True,
+                            "peer": "10.0.2.2", "port": 2001, "paired": True}
+    h = protocol.unpack_hello(base + bytes([1 | 4]) + bytes(10))
+    assert h["network"] == {"built_in": True, "on": False} and h["serial"] is True

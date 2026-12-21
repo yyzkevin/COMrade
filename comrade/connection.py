@@ -1,9 +1,10 @@
 """
 connection.py - serial transport to the DOS resident agent.
 
-The DOS agent is a serial TSR; we open a byte stream to it (a TCP socket when
-the guest runs under QEMU with its COM port bridged to a host socket, or a real
-serial port via pyserial on hardware) and speak the framed protocol.  Requests
+The DOS agent is a TSR; we open a byte stream to it (a real serial port via
+pyserial; a TCP socket to QEMU's COM-port bridge, a serial terminal server, or
+the agent's own TCP stack in /listen mode; or, with the agent in /connect mode,
+a TCP connection it makes to us -- see Listener) and speak the framed protocol.  Requests
 are correlated to replies by reqId.  Unsolicited frames (reqId 0: HELLO) go to
 an event cache.  A PING elicits a HELLO from the agent, which we use to probe.
 
@@ -27,6 +28,59 @@ from . import protocol
 from .protocol import Op, Status, DosError
 
 log = logging.getLogger("comrade.connection")
+
+
+class Listener:
+    """Accept the agent's own connection (COMRADE /connect HOST:PORT).
+
+    open_stream() is the ConnectionManager's opener: the first call starts
+    listening, every call returns the newest connection.  A newer connection
+    replaces the current one -- the agent only dials again once it has given
+    the old link up (or rebooted), so that is the live one -- by closing the
+    current stream, which makes the manager reconnect and pick it up.
+    """
+
+    def __init__(self, host: str = "0.0.0.0", port: int = 2001):
+        self.host, self.port = host, port
+        self._server = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._current = None
+
+    async def start(self):
+        if self._server is None:
+            self._server = await asyncio.start_server(self._on_conn, self.host, self.port)
+            self.port = self._server.sockets[0].getsockname()[1]
+            log.info("listening for the DOS agent on %s:%d", self.host, self.port)
+        return self
+
+    async def _on_conn(self, reader, writer):
+        log.info("DOS agent connected from %s", writer.get_extra_info("peername"))
+        await self._queue.put((reader, writer))
+        cur, self._current = self._current, None
+        if cur is not None:                       # the agent gave that one up
+            cur.close()
+
+    async def open_stream(self):
+        await self.start()
+        reader, writer = await self._queue.get()
+        while not self._queue.empty():            # several waiting: newest wins
+            writer.close()
+            reader, writer = self._queue.get_nowait()
+        self._current = writer
+        return reader, writer
+
+    async def close(self):
+        if self._current is not None:
+            self._current.close()
+        while not self._queue.empty():
+            self._queue.get_nowait()[1].close()
+        if self._server is not None:
+            self._server.close()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), 1.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._server = None
 
 
 # TCP keepalive: start probing after 10 s idle, every 5 s, give up after 3 misses
@@ -86,6 +140,7 @@ class ConnectionManager:
         # we stop sending PING probes (they'd be typed at the DOS prompt) and keep the raw text instead.
         self.console_mode = False
         self.console_prompt: str | None = None
+        self.hellos = 0                  # unsolicited HELLOs seen: an agent that (re)started (COMRADE /R, say)
         self._raw = bytearray()          # recent non-frame bytes from the line (while not connected)
         self._raw_base = 0               # stream offset of _raw[0]
         self._raw_event = asyncio.Event()
@@ -286,7 +341,8 @@ class ConnectionManager:
                 for fut in self._pending.values():       # an outstanding PING won't be answered
                     if not fut.done():
                         fut.set_exception(ConnectionError("a plain DOS console is on the line"))
-            elif not self._poked and sum(32 <= b < 127 for b in data) >= 3:
+            elif not self._poked and sum(32 <= b < 127 for b in tail[-64:]) >= 3:
+                # (counted over what's come lately: a real PC echoes a byte or two at a time)
                 # Text but no prompt yet (e.g. DOS echoing our probe): ESC cancels the line and CR
                 # asks for a fresh prompt. Harmless to COMRADE, which ignores bytes outside frames.
                 self._poked = True
@@ -337,6 +393,7 @@ class ConnectionManager:
 
     def _handle_event(self, op: int, payload: bytes):
         if op == Op.HELLO:
+            self.hellos += 1                      # an agent announcing itself: (re)started on this line
             self.hello = protocol.unpack_hello(payload)
             if self.hello.get("chunk_max"):
                 self.chunk_max = self.hello["chunk_max"]

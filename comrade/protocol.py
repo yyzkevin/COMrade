@@ -554,9 +554,21 @@ def pack_error(code: int, msg: str = "") -> bytes:
 
 def unpack_hello(p: bytes):
     ver, cols, rows, chunk_max = struct.unpack_from("<BBBH", p, 0)
-    machine, _ = _unpack_str(p, 5)
-    return {"proto_ver": ver, "cols": cols, "rows": rows,
-            "chunk_max": chunk_max, "machine": machine}
+    machine, off = _unpack_str(p, 5)
+    out = {"proto_ver": ver, "cols": cols, "rows": rows,
+           "chunk_max": chunk_max, "machine": machine}
+    if len(p) >= off + 11:
+        # Newer agents: what the copy has (older ones end at the name: no "network" key then).
+        flags = p[off]
+        ip, peer = p[off + 1:off + 5], p[off + 5:off + 9]
+        port = struct.unpack_from("<H", p, off + 9)[0]
+        net = {"built_in": bool(flags & 1), "on": bool(flags & 2)}
+        if flags & 2:
+            net.update(address=".".join(map(str, ip)) if any(ip) else None, connected=bool(flags & 8),
+                       peer=".".join(map(str, peer)) if any(peer) else None, port=port, paired=bool(flags & 16))
+        out["network"] = net
+        out["serial"] = bool(flags & 4)
+    return out
 
 
 def unpack_pong(p: bytes):
