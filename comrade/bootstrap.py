@@ -265,6 +265,17 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
     end, got = await cm.console_wait(re.compile(rb"\x06|" + PROMPT_PATTERN), start, 20.0)
     if got != "\x06":
         raise BootstrapError(f"the loader didn't start: {cm.console_text(start).strip()[:120]!r}")
+    # The loader says whether COMRADE.EXE is already there: "+" its byte sum and length, or "-". The same file
+    # (a user typing CTTY COM1 again, say) isn't sent again.
+    have = False
+    try:
+        _e, m = await cm.console_wait(re.compile(rb"\+[A-P]{8}|-"), end, 10.0)
+        if m.startswith("+"):
+            v = [ord(c) - 65 for c in m[1:]]
+            have = ((v[0] << 12) | (v[1] << 8) | (v[2] << 4) | v[3]) == sum(exe) & 0xFFFF and \
+                ((v[4] << 12) | (v[5] << 8) | (v[6] << 4) | v[7]) == len(exe) & 0xFFFF
+    except TimeoutError:
+        pass                                   # an older loader says nothing: send it
 
     async def sync(seconds: float) -> bool:
         """Z until the loader answers = (it listens for Z after every speed change)."""
@@ -324,6 +335,17 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
         if await change(s_):
             break
         ladder = [x for x in ladder if x < s_] or [baud]
+    if have:
+        say("COMRADE.EXE is already on the PC, the same as this one: not sending it again")
+        pos = cm.console_pos
+        await cm.console_write(b"k")
+        end, got = await cm.console_wait(re.compile(rb"[!?]"), pos, 20.0)
+        await cm.console_wait(PROMPT, end, 20.0)
+        if cur > baud:
+            con.window = 1
+        await con.command("DEL CLOAD.COM")
+        return {"method": "loader", "loader_via": via, "speed": cur, "already_there": True,
+                "loader_chars": sum(map(len, printable.build("COMRADE.EXE", total=len(exe))))}
     say(f"sending COMRADE.EXE ({len(exe)} bytes) at {cur} baud")
 
     pos_ = 0

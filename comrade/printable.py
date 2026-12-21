@@ -72,7 +72,8 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
 
     Then the payload, in blocks: letters A-P (two per byte, high nibble first), then "#". On "#" it sends "+" and
     the block's 16-bit byte sum and length as four letters each, and waits: "y" keeps the block, "n" drops it (the
-    sender sends it again), "S..." changes the speed as above (the current block is dropped), "." writes the file
+    sender sends it again), "S..." changes the speed as above (the current block is dropped), "k" keeps the file
+    that's already there (it reported its sum and length at the start, right after ACK), "." writes the file
     and ends ("!" when written, "?" if DOS refused it). ~5 s of silence mid-transfer also drops the block and goes
     back to the console's speed. While it receives, the bottom row of the colour text screen is a progress line:
     "Installing COMrade", a bar and the percentage of `total` bytes (the payload's size) kept so far.
@@ -108,6 +109,29 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
 
     # ---- phase 1: through DOS, at the console's speed
     b(0xB2, READY, 0xB4, 0x06, 0xCD, 0x21)     # mov dl,ACK / mov ah,6 / int 21h: "ready"
+    # Is the file already here? "+" and its byte sum and length (four letters each), or "-". The sender skips the
+    # transfer ("k") when they match what it has.
+    b(0xB8, 0x00, 0x3D); abs16(0xBA, target="name"); b(0xCD, 0x21)   # mov ax,3D00h / mov dx,name / int 21h (open)
+    rel8(0x72, "nof")
+    b(0x89, 0xC3, 0xB4, 0x3F)                  # mov bx,ax / mov ah,3Fh (read)
+    b(0xB9, MAX_PAYLOAD & 0xFF, MAX_PAYLOAD >> 8, 0xBA, BUF & 0xFF, BUF >> 8, 0xCD, 0x21)   # mov cx,MAX / mov dx,BUF / int 21h
+    b(0x9C, 0x50, 0xB4, 0x3E, 0xCD, 0x21)      # pushf / push ax / mov ah,3Eh / int 21h (close)
+    b(0x59, 0x9D)                              # pop cx (length) / popf
+    rel8(0x72, "nof")
+    b(0xBE, BUF & 0xFF, BUF >> 8, 0x31, 0xC0, 0x31, 0xD2, 0x51)   # mov si,BUF / xor ax,ax / xor dx,dx / push cx
+    rel8(0xE3, "fs2")                          # jcxz
+    label("fs1")
+    b(0xAC, 0x01, 0xC2)                        # lodsb / add dx,ax
+    rel8(0xE2, "fs1")                          # loop
+    label("fs2")
+    b(0x52, 0xB0, ord("+"))                    # push dx / mov al,'+'
+    call("putc")
+    b(0x58); call("putw")                      # pop ax (sum) / call putw
+    b(0x58); call("putw")                      # pop ax (length) / call putw
+    rel8(0xEB, "fs3")
+    label("nof")
+    b(0xB0, ord("-")); call("putc")
+    label("fs3")
     b(0xBF, BUF & 0xFF, BUF >> 8)              # mov di, BUF
     b(0x89, 0xFD)                              # mov bp, di          (start of the block being received)
     label("cmd")
@@ -206,9 +230,13 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     b(0x3C, ord("n")); rel8(0x74, "drop")
     b(0x3C, ord("S")); rel8(0x74, "scmd2")
     b(0x3C, ord(".")); rel8(0x74, "done2")
+    b(0x3C, ord("k")); rel8(0x74, "keep2")     # keep the file that's already here: no transfer (not "K": A-P are data)
     rel8(0xEB, "next")                         # anything else: ignored
     label("scmd2"); jmp("scmd")
     label("done2"); jmp("done")
+    label("keep2")
+    abs16(0xC6, 0x06, target="kept"); b(0x01)  # mov byte [kept],1
+    jmp("done")
     label("drop")
     b(0x89, 0xEF)                              # mov di, bp
     rel8(0xEB, "blk")
@@ -248,6 +276,8 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     b(0xBE, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov si, SAVED_ROW
     b(0xBF, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov di, row
     b(0xB9, 80, 0x00, 0xF3, 0xA5, 0x07)        # mov cx,80 / rep movsw / pop es
+    abs16(0x80, 0x3E, target="kept"); b(0x01)  # cmp byte [kept],1
+    rel8(0x74, "kept1")                        # the file stays as it is
     b(0xB4, 0x3C, 0x31, 0xC9)                  # mov ah,3Ch / xor cx,cx  (create, normal attributes)
     abs16(0xBA, target="name")                 # mov dx, name
     b(0xCD, 0x21)
@@ -259,6 +289,7 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     b(0xB4, 0x40, 0xCD, 0x21)                  # write
     rel8(0x72, "fail")
     b(0xB4, 0x3E, 0xCD, 0x21)                  # close
+    label("kept1")
     b(0xB0, ord("!"))
     rel8(0xEB, "out")
     label("fail")
@@ -284,7 +315,11 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     label("gc2")
     b(0x83, 0xEA, 0x05, 0xEC, 0xF8, 0xC3)      # sub dx,5 / in al,dx / clc / ret
 
-    label("putc")                              # send al
+    label("putc")                              # send al (through DOS until the port is known)
+    abs16(0x83, 0x3E, target="base"); b(0x00)  # cmp word [base],0
+    rel8(0x75, "pc0")
+    b(0x88, 0xC2, 0xB4, 0x06, 0xCD, 0x21, 0xC3)   # mov dl,al / mov ah,6 / int 21h / ret
+    label("pc0")
     b(0x50)                                    # push ax
     ldx(5)
     label("pc1")
@@ -342,6 +377,7 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     label("base"); b(0, 0)
     label("orig"); b(0, 0)
     label("t0"); b(0, 0)
+    label("kept"); b(0)
     label("words"); code.extend(b"Installing COMrade\x00")
     label("zero"); code.extend(b" 0%\x00")
     label("name")
