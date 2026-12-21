@@ -220,6 +220,8 @@ python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:
 
 `--serial` / `--tcp` / `--listen` still work as before; on their own they make one machine called `dos`. An agent that dials out (`COMRADE /connect`) is a machine too: `--machine lab=listen:2001`, or `machine_add("lab", "listen:2001")`.
 
+**One machine, two routes.** A PC on both its network card and its serial cable (`COMRADE /com1 /connect 192.168.1.10:2001`; it answers each request on the link it came in on) is one machine with both endpoints joined by `+`: `--machine pc=listen:2001+serial:/dev/ttyUSB0@115200`. Requests go over the network while it answers. A request that gets no answer there is sent again on the serial line; after two misses in a row the network is left alone for 30 s, then tried again. `dos_status` shows the route in use and both routes' state. The link lock is the serial line's.
+
 ## Getting COMRADE onto a box with nothing but a serial cable
 
 No floppy, no network, no way to copy files over? COMRADE can install itself through the DOS console, on any DOS:

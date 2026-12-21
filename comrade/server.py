@@ -44,6 +44,7 @@ from . import console as console_mod
 from . import bootstrap as bootstrap_mod
 from . import keymap, protocol, screen
 from .connection import ConnectionManager, Listener
+from .routes import DualLink
 from .linklock import LinkLock
 
 log = logging.getLogger("comrade.server")
@@ -90,7 +91,15 @@ class Machine:
     def __init__(self, name: str, spec: dict, lock: bool = True):
         self.name = name
         self.spec = spec
-        self.cm = ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+        new_cm = lambda: ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
+        if spec["transport"] == "dual":
+            # One machine, two routes (network first, then its serial line): see routes.py.
+            self.routes = [(sp, new_cm()) for sp in spec["routes"]]
+            (net_sp, net_cm), (ser_sp, ser_cm) = self.routes
+            self.cm = DualLink(net_cm, ser_cm, self.endpoint(net_sp), self.endpoint(ser_sp))
+        else:
+            self.cm = new_cm()
+            self.routes = [(spec, self.cm)]
         self.lock: LinkLock | None = LinkLock.for_target(self.target()) if lock else None
         self.active = False
         self.inflight = 0
@@ -101,16 +110,23 @@ class Machine:
         self.listener: Listener | None = None   # transport "listen": the agent dials us
         self.starting: asyncio.Task | None = None
 
-    def endpoint(self) -> str:
-        sp = self.spec
+    def serial_spec(self) -> dict:
+        """The spec of the route that is a serial line (the only one, or a dual machine's second)."""
+        return self.spec["routes"][1] if self.spec["transport"] == "dual" else self.spec
+
+    def endpoint(self, sp: dict | None = None) -> str:
+        sp = sp or self.spec
+        if sp["transport"] == "dual":
+            return "+".join(self.endpoint(r) for r in sp["routes"])
         if sp["transport"] in ("tcp", "listen", "rfc2217"):
             return f"{sp['transport']}:{sp['host']}:{sp['port']}"
         return f"serial:{sp['device']}@{sp['baud']}"
 
     def target(self) -> str:
         """A stable id for the physical link, so the lock is shared only between
-        sessions pointed at the SAME box (the speed is not part of it)."""
-        sp = self.spec
+        sessions pointed at the SAME box (the speed is not part of it).  A machine
+        with two routes is locked by its serial line's."""
+        sp = self.serial_spec()
         if sp["transport"] == "listen":
             return f"listen:{sp['host']}:{sp['port']}"
         if sp["transport"] in ("tcp", "rfc2217"):
@@ -122,8 +138,8 @@ class Machine:
             pass
         return f"serial:{dev}"
 
-    async def open_stream(self):
-        sp = self.spec
+    async def open_stream(self, sp: dict | None = None):
+        sp = sp or self.spec
         if sp["transport"] == "tcp":
             return await asyncio.open_connection(sp["host"], sp["port"])
         if sp["transport"] == "listen":             # COMRADE /connect: the agent dials us
@@ -180,12 +196,14 @@ class Machine:
         watching for takeover requests."""
         self.active = True
         self.preempted_by = None
-        if self.spec["transport"] == "listen":
-            # The agent dials in when it will: wait for it in the background, not
-            # here (start-up and machine_add would hang until it did).
-            self.starting = asyncio.create_task(self.cm.start(self.open_stream))
-        else:
-            await self.cm.start(self.open_stream)
+        for sp, cm in self.routes:
+            opener = (lambda sp=sp: self.open_stream(sp))
+            if sp["transport"] == "listen":
+                # The agent dials in when it will: wait for it in the background, not
+                # here (start-up and machine_add would hang until it did).
+                self.starting = asyncio.create_task(cm.start(opener))
+            else:
+                await cm.start(opener)
         if self.lock is not None:
             self.watch = asyncio.create_task(self._preempt_watch())
 
@@ -208,7 +226,8 @@ class Machine:
                 await starting
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 -- cleanup
                 pass
-        await self.cm.stop()
+        for _sp, cm in self.routes:
+            await cm.stop()
         if self.listener is not None:           # free the port for whoever owns the link next
             await self.listener.close()
             self.listener = None
@@ -307,6 +326,15 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
     'rfc2217:HOST:PORT' (a serial server whose speed can be changed: RFC 2217, as ser2net speaks it),
     'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3')."""
     t = text.strip()
+    if "+" in t:
+        # Two routes to one machine: a network one (tcp:, listen:) and a serial line (serial:, rfc2217:).
+        specs = [parse_endpoint(x, baud) for x in t.split("+")]
+        net = [x for x in specs if x["transport"] in ("tcp", "listen")]
+        ser = [x for x in specs if x["transport"] in ("serial", "rfc2217")]
+        if len(specs) != 2 or len(net) != 1 or len(ser) != 1:
+            raise ValueError(f"can't read endpoint {text!r}: two routes are one network endpoint (tcp:, listen:) "
+                             "and one serial line (serial:, rfc2217:), joined with +")
+        return {"transport": "dual", "routes": [net[0], ser[0]]}
     if t.startswith("listen:"):
         host, _, port = t[7:].rpartition(":")
         if not port.isdigit():
@@ -486,7 +514,9 @@ async def machines_list() -> dict:
                       "port, a ser2net/Wi-Fi serial relay, an agent started with COMRADE /listen PORT), "
                       "listen:[HOST:]PORT (wait for an agent started with COMRADE /connect), rfc2217:HOST:PORT "
                       "(a serial server whose speed can be changed, e.g. ser2net) or "
-                      "serial:DEVICE[@BAUD] (e.g. serial:/dev/ttyUSB0@115200). The link comes up in the background and "
+                      "serial:DEVICE[@BAUD] (e.g. serial:/dev/ttyUSB0@115200), or a network endpoint and a serial line joined "
+                      "with + for one machine with two routes (e.g. listen:2001+serial:/dev/ttyUSB0@115200: requests "
+                      "go over the network while it answers, and on the serial line when it doesn't). The link comes up in the background and "
                       "reconnects by itself; check it with machines_list. If another session "
                       "owns that link, the machine is added parked (see link_toggle).")
 async def machine_add(name: str, endpoint: str) -> dict:
@@ -614,13 +644,14 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
     if method not in ("auto", "loader", "debug"):
         raise ValueError("method is auto, loader or debug")
     # The console's speed now: what the caller says, else a serial link's own, else DOS's default (2400).
-    console = baud or (m.spec["baud"] if m.spec["transport"] == "serial" else 2400)
+    ssp = m.serial_spec()
+    console = baud or (ssp["baud"] if ssp["transport"] == "serial" else 2400)
     can = cm.can_set_speed()
-    if can and baud and m.spec["transport"] == "rfc2217":
+    if can and baud and ssp["transport"] == "rfc2217":
         await cm.set_speed(console)            # the far end follows the speed the caller says DOS is at
     args = agent_args
-    if m.spec["transport"] == "serial" and "/b" not in args.lower():
-        args = f"{args} /B {m.spec['baud']}".strip()    # keep the speed the bridge is using
+    if ssp["transport"] == "serial" and "/b" not in args.lower():
+        args = f"{args} /B {ssp['baud']}".strip()    # keep the speed the bridge is using
     steps: list[str] = []
     result = await bootstrap_mod.bootstrap(cm, exe, com=com, agent_args=args, directory=directory,
                                            window=window, progress=steps.append, method=method,

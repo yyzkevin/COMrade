@@ -38,7 +38,9 @@ def main() -> int:
                         "HOST defaults to all interfaces")
     ap.add_argument("--machine", action="append", default=[], metavar="NAME=ENDPOINT",
                     help="add a named machine (repeatable): NAME=tcp:HOST:PORT, "
-                         "NAME=listen:[HOST:]PORT, NAME=rfc2217:HOST:PORT or NAME=serial:DEVICE[@BAUD]. More can be added at run time with machine_add.")
+                         "NAME=listen:[HOST:]PORT, NAME=rfc2217:HOST:PORT or NAME=serial:DEVICE[@BAUD]; a network endpoint and a "
+                         "serial line joined with + are one machine with two routes (NAME=listen:2001+serial:/dev/ttyUSB0). "
+                         "More can be added at run time with machine_add.")
     ap.add_argument("--no-default-machine", action="store_true",
                     help="start with no machines (instead of a default 'dos' machine on "
                          "/dev/ttyUSB0); add them later with machine_add. For hosts where "

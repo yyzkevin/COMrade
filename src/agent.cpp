@@ -731,8 +731,8 @@ int main( void )
   if ( net ) {
     if ( nc.host[0] ) say( " Connecting to %s:%u.", nc.host, nc.port );
     else if ( nc.peer ) { say( " Connecting to " ); say_ip( nc.peer ); say( ":%u.", nc.port ); }
-    if ( nc.id[0] ) say( " Pairing code %s.", nc.id );
     else say( " TCP port %u.", nc.port );
+    if ( nc.id[0] ) say( " Pairing code %s.", nc.id );
   }
   say( "\n" );
 
