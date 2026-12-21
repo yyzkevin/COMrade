@@ -14,6 +14,9 @@
 #define NET_H
 #include "types.h"
 
+#define NET_HOST_MAX    48     /* host name for /connect, with its NUL */
+#define NET_ID_MAX      12     /* /ID pairing code, with its NUL */
+
 /* Static configuration (agent.cpp fills it from the command line). */
 typedef struct {
   uint32_t  ip, mask, gw;      /* network byte order (as in a packet); ip 0 = DHCP */
@@ -21,6 +24,9 @@ typedef struct {
   uint16_t  port;              /* listen: our port; connect: the peer's port */
   uint8_t   pktInt;            /* packet driver interrupt; 0 = search 60h-80h */
   uint8_t   rsv;
+  uint32_t  dns;               /* name server (0 = the one DHCP names) */
+  char      host[ NET_HOST_MAX ];   /* connect: the peer's name, looked up (DNS); "" = peer given */
+  char      id[ NET_ID_MAX ];  /* connect: pairing code for Syslop's gateway; "" = none */
 } net_cfg;
 
 /* Memory for the stack (agent.cpp lays it out). */
@@ -57,6 +63,8 @@ void net_mac( uint8_t *mac6 );
 #define NETD_BOUND      2
 int  net_dhcp_state( void );
 void net_addr( uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *lease_s );
+uint32_t net_dns_server( void );        /* the name server in use (0: none yet) */
+uint32_t net_peer( void );              /* connect: the peer's address (0: host not looked up yet) */
 
 /* Go: listen or start connecting.  Called just before going resident. */
 void net_start( void );

@@ -247,7 +247,9 @@ static void usage( void )
        "  defaults: COM1, 115200 baud, 8N1\r\n"
        "  TCP over a packet driver (serial off unless a port is given):\r\n"
        "  /listen PORT          accept the bridge on PORT\r\n"
-       "  /connect A.B.C.D:PORT connect out to the bridge\r\n"
+       "  /connect HOST:PORT    connect out to the bridge (A.B.C.D or a name)\r\n"
+       "  /id CODE              pairing code for Syslop's gateway (with /connect)\r\n"
+       "  /dns A.B.C.D          name server (default: DHCP's, or mTCP's)\r\n"
        "  /ip A.B.C.D [/mask M] [/gw G]   static address (default DHCP)\r\n"
        "  /pkt HEX              packet driver interrupt (default: search)\r\n"
        "  none of /ip /mask /gw /pkt: taken from mTCP's MTCPCFG file if set\r\n" );
@@ -361,6 +363,7 @@ static int env_get( unsigned psp, const char *name, char *out, unsigned size )
 /* What COMRADE takes from an mTCP configuration file. */
 typedef struct {
   uint32_t ip, mask, gw;
+  uint32_t dns;        /* NAMESERVER */
   uint8_t  pkt;
   uint8_t  dhcp;       /* mTCP's DHCP client wrote the address (a lease) */
 } mtcp_cfg;
@@ -382,10 +385,12 @@ static void mtcp_line( char *k, mtcp_cfg *m )
     if ( v[0] == '0' && lower( v[1] ) == 'x' ) v += 2;
     if ( num_arg( v, 16, 0x60, 0x80, &x ) ) m->pkt = (uint8_t)x;
   }
-  else if ( opt_is( k, "ipaddr", 1 ) || opt_is( k, "netmask", 1 ) || opt_is( k, "gateway", 1 ) ) {
+  else if ( opt_is( k, "ipaddr", 1 ) || opt_is( k, "netmask", 1 ) || opt_is( k, "gateway", 1 ) ||
+            opt_is( k, "nameserver", 1 ) ) {
     q = parse_ip( v, &a );
     if ( !q || *q ) return;
-    if ( opt_is( k, "ipaddr", 1 ) ) m->ip = a;
+    if ( opt_is( k, "nameserver", 1 ) ) m->dns = a;
+    else if ( opt_is( k, "ipaddr", 1 ) ) m->ip = a;
     else if ( opt_is( k, "netmask", 1 ) ) m->mask = a;
     else m->gw = a;
   }
@@ -483,10 +488,40 @@ int main( void )
       nc.port = (uint16_t)v; nc.peer = 0; net = 1; i++;
     }
     else if ( opt_is( a, "/connect", 1 ) && next ) {
+      /* A.B.C.D:PORT, or HOST:PORT (looked up with DNS once there's an address) */
+      nc.host[0] = 0;
       q = parse_ip( next, &nc.peer );
-      if ( !q || *q != ':' || !num_arg( q + 1, 10, 1, 65535UL, &v ) || !nc.peer )
-        return fail( "/connect", next, "A.B.C.D:PORT" );
+      if ( !q || *q != ':' || !nc.peer ) {
+        unsigned k = 0;
+        nc.peer = 0;
+        for ( q = next; *q && *q != ':'; q++ ) {
+          char c = lower( *q );
+          if ( k >= NET_HOST_MAX - 1 ||
+               !( ( c >= 'a' && c <= 'z' ) || ( c >= '0' && c <= '9' ) || c == '-' || c == '.' ) ) break;
+          nc.host[ k++ ] = c;
+        }
+        nc.host[ k ] = 0;
+        if ( *q != ':' || !k ) return fail( "/connect", next, "A.B.C.D:PORT or HOST:PORT" );
+      }
+      if ( !num_arg( q + 1, 10, 1, 65535UL, &v ) ) return fail( "/connect", next, "A.B.C.D:PORT or HOST:PORT" );
       nc.port = (uint16_t)v; net = 1; i++;
+    }
+    else if ( opt_is( a, "/id", 1 ) && next ) {
+      unsigned k;
+      for ( k = 0; next[ k ]; k++ ) {
+        char c = next[ k ];
+        if ( c >= 'a' && c <= 'z' ) c = (char)( c - 32 );
+        if ( k >= NET_ID_MAX - 1 || !( ( c >= 'A' && c <= 'Z' ) || ( c >= '0' && c <= '9' ) ) )
+          return fail( "/id", next, "the pairing code, letters and digits" );
+        nc.id[ k ] = c;
+      }
+      nc.id[ k ] = 0;
+      i++;
+    }
+    else if ( opt_is( a, "/dns", 1 ) && next ) {
+      q = parse_ip( next, &nc.dns );
+      if ( !q || *q ) return fail( "/dns", next, "A.B.C.D" );
+      i++;
     }
     else if ( ( opt_is( a, "/ip", 1 ) || opt_is( a, "/mask", 1 ) || opt_is( a, "/gw", 1 ) ) && next ) {
       uint32_t *dst = opt_is( a, "/ip", 1 ) ? &nc.ip : opt_is( a, "/mask", 1 ) ? &nc.mask : &nc.gw;
@@ -524,8 +559,13 @@ int main( void )
       }
       else if ( m.ip ) say( "%s its address is a DHCP lease, so asking DHCP again", m.pkt ? "," : "" );
       else if ( !m.pkt ) say( " nothing to use" );
+      if ( m.dns && !nc.dns && nc.host[0] ) { nc.dns = m.dns; say( ", name server " ); say_ip( m.dns ); }
       say( ".\n" );
     }
+  }
+  if ( nc.id[0] && !( net && ( nc.peer || nc.host[0] ) ) ) {
+    say( "COMRADE: /id goes with /connect (the pairing code for the gateway it connects to)\n" );
+    return 1;
   }
   if ( net ) {
     serial = portSet;                             /* serial too only if asked */
@@ -662,6 +702,14 @@ int main( void )
       if ( net_dhcp_state( ) == NETD_BOUND ) say( " (DHCP, lease %lu s)", lease );
       say( ".\n" );
     }
+    if ( nc.host[0] ) {
+      say( "COMRADE: looking up %s...", nc.host );
+      t0 = core_ticks( );
+      while ( !net_peer( ) && core_ticks( ) - t0 < 10u * 18u ) ;
+      if ( net_peer( ) ) { say( " " ); say_ip( net_peer( ) ); say( "\n" ); }
+      else say( net_dns_server( ) ? " no answer yet; going resident and still asking.\n"
+                                  : " no name server (DHCP gave none: use /dns A.B.C.D); still trying.\n" );
+    }
   }
   tsr_publish( psp, divisor );
 
@@ -681,7 +729,9 @@ int main( void )
        nolz ? ", no compression" : "" );
   if ( serial ) say( " Listening on %Xh IRQ %d.", base, irq );
   if ( net ) {
-    if ( nc.peer ) { say( " Connecting to " ); say_ip( nc.peer ); say( ":%u.", nc.port ); }
+    if ( nc.host[0] ) say( " Connecting to %s:%u.", nc.host, nc.port );
+    else if ( nc.peer ) { say( " Connecting to " ); say_ip( nc.peer ); say( ":%u.", nc.port ); }
+    if ( nc.id[0] ) say( " Pairing code %s.", nc.id );
     else say( " TCP port %u.", nc.port );
   }
   say( "\n" );

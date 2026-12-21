@@ -85,6 +85,12 @@ static uint32_t dh_xid, dh_server, dh_offer, dh_lease;
 static uint32_t dh_next, dh_t1, dh_exp;
 static uint8_t  dh_tries;
 
+static uint32_t dh_dns;                    /* name server from DHCP (option 6) */
+static uint16_t dns_qid;
+static uint32_t dns_next;
+#define DNS_LPORT 1053u
+
+static uint32_t t_estab_at;                /* connect: when it came up (0: not up) */
 static uint8_t  t_state, t_finsent, t_ack_owed, t_retries, t_ka;
 static uint16_t t_lport, t_rport, t_wnd, t_mss, t_rto, t_backoff;
 static uint32_t t_rip;
@@ -258,7 +264,7 @@ static void dhcp_send( uint8_t type )
     *o++ = 50; *o++ = 4; praw( o, dh_offer );  o += 4;
     *o++ = 54; *o++ = 4; praw( o, dh_server ); o += 4;
   }
-  *o++ = 55; *o++ = 5; *o++ = 1; *o++ = 3; *o++ = 51; *o++ = 54; *o++ = 58;
+  *o++ = 55; *o++ = 6; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51; *o++ = 54; *o++ = 58;
   *o = 255;
   p16( u, 68 ); p16( u + 2, 67 ); p16( u + 4, 8 + 300 ); p16( u + 6, 0 );
   ip_send( BCAST, 17, 8 + 300 );
@@ -291,6 +297,7 @@ static void dhcp_in( const uint8_t __far *b, unsigned n )
     else if ( k == 54 && l >= 4 ) server = graw( o + 2 );
     else if ( k == 1  && l >= 4 ) mask   = graw( o + 2 );
     else if ( k == 3  && l >= 4 ) router = graw( o + 2 );
+    else if ( k == 6  && l >= 4 && dh_state != D_BOUND && dh_state != D_RENEW ) dh_dns = graw( o + 2 );
     else if ( k == 51 && l >= 4 ) lease  = g32( o + 2 );
     else if ( k == 58 && l >= 4 ) t1     = g32( o + 2 );
     o += 2 + l;
@@ -350,6 +357,71 @@ static void dhcp_tick( uint32_t now )
   }
 }
 
+/* ------------------------------------------------------------ DNS */
+
+/* /connect HOST:PORT: one A query for the host, resent every 2 s until it is
+   answered (before and after going resident).  The address found is kept for
+   redials. */
+static uint32_t dns_server( void ) { return cfg.dns ? cfg.dns : dh_dns; }
+
+static void dns_send( void )
+{
+  FP u = mem.txf + 34, d = u + 8, o = d + 12;
+  const char *h = cfg.host;
+  unsigned n;
+  p16( d, dns_qid ); p16( d + 2, 0x0100 );      /* recursion desired */
+  p16( d + 4, 1 ); p16( d + 6, 0 ); p16( d + 8, 0 ); p16( d + 10, 0 );
+  while ( *h ) {                                /* labels: "syslop.ai" -> 6 syslop 2 ai 0 */
+    FP len = o++;
+    n = 0;
+    while ( *h && *h != '.' ) { *o++ = (uint8_t)*h++; n++; }
+    *len = (uint8_t)n;
+    if ( *h ) h++;
+  }
+  *o++ = 0;
+  p16( o, 1 ); p16( o + 2, 1 ); o += 4;         /* type A, class IN */
+  n = (unsigned)( o - u );
+  p16( u, DNS_LPORT ); p16( u + 2, 53 ); p16( u + 4, (uint16_t)n ); p16( u + 6, 0 );
+  ip_send( dns_server( ), 17, n );
+}
+
+/* Past a name (labels or a compression pointer). */
+static const uint8_t __far *dns_skip( const uint8_t __far *o, const uint8_t __far *end )
+{
+  while ( o < end ) {
+    if ( *o == 0 ) return o + 1;
+    if ( ( *o & 0xC0 ) == 0xC0 ) return o + 2;
+    o += 1 + *o;
+  }
+  return end;
+}
+
+static void dns_in( const uint8_t __far *d, unsigned n )
+{
+  const uint8_t __far *o, *end = d + n;
+  unsigned an;
+  if ( cfg.peer || !cfg.host[0] || n < 12 || g16( d ) != dns_qid ) return;
+  if ( !( d[2] & 0x80 ) || ( d[3] & 0x0F ) || g16( d + 4 ) != 1 ) return;   /* a good answer to our one question */
+  an = g16( d + 6 );
+  o = dns_skip( d + 12, end ) + 4;
+  while ( an-- && o + 10 <= end ) {
+    unsigned rl;
+    o = dns_skip( o, end );
+    if ( o + 10 > end ) break;
+    rl = g16( o + 8 );
+    if ( g16( o ) == 1 && g16( o + 2 ) == 1 && rl == 4 && o + 14 <= end ) { cfg.peer = graw( o + 10 ); return; }
+    o += 10 + rl;                               /* a CNAME first, say: next record */
+  }
+}
+
+static void dns_tick( uint32_t now )
+{
+  if ( cfg.peer || !cfg.host[0] || !my_ip || !dns_server( ) || !due( now, dns_next ) ) return;
+  dns_qid++;
+  dns_send( );
+  dns_next = now + 2u * TICKS_S;
+}
+
 /* ------------------------------------------------------------ UDP */
 
 static void udp_in( const uint8_t __far *p, unsigned n )
@@ -359,6 +431,7 @@ static void udp_in( const uint8_t __far *p, unsigned n )
   ul = g16( p + 4 );
   if ( ul < 8 || ul > n ) return;
   if ( g16( p + 2 ) == 68 && dh_state != D_STATIC ) dhcp_in( p + 8, ul - 8 );
+  else if ( g16( p + 2 ) == DNS_LPORT && g16( p ) == 53 ) dns_in( p + 8, ul - 8 );
 }
 
 /* ------------------------------------------------------------ TCP */
@@ -411,10 +484,14 @@ static void tcp_reset_stream( void )
 static void tcp_closed( uint32_t now )
 {
   tcp_reset_stream( );
-  if ( cfg.peer ) {
+  if ( cfg.peer || cfg.host[0] ) {
     t_state    = T_CLOSED;
     t_retry_at = now + t_backoff;
     t_backoff  = (uint16_t)( t_backoff * 2u > BACKOFF_MAX ? BACKOFF_MAX : t_backoff * 2u );
+    /* Closed right after the pairing line: the gateway refused the code
+       (wrong or expired).  Don't hammer it: a minute before trying again. */
+    if ( cfg.id[0] && t_estab_at && now - t_estab_at < 10u * TICKS_S ) t_retry_at = now + 60u * TICKS_S;
+    t_estab_at = 0;
   } else {
     t_state = T_LISTEN;
   }
@@ -531,6 +608,15 @@ static void tcp_in( uint32_t src, const uint8_t __far *t, unsigned tl )
       t_state = T_ESTAB; t_rto_at = 0; t_retries = 0; t_rto = RTO_INIT;
       t_backoff = TICKS_S;
       t_ack_owed = 1;
+      t_estab_at = now ? now : 1;
+      if ( cfg.id[0] ) {                         /* Syslop's gateway: who we are, before anything else */
+        static const char a[] = "SYSLOP ", b[] = " LINK comrade\r\n";
+        unsigned k = 0;
+        while ( cfg.id[ k ] ) k++;
+        net_tx( (const uint8_t __far *)a, sizeof( a ) - 1 );
+        net_tx( (const uint8_t __far *)cfg.id, k );
+        net_tx( (const uint8_t __far *)b, sizeof( b ) - 1 );
+      }
     } else if ( flags & F_ACK ) tcp_out( src, dport, sport, ack, 0, F_RST, 0, 0 );
     return;
   }
@@ -720,6 +806,7 @@ void net_poll( void )
   }
   now = now_ticks( );
   if ( dh_state != D_STATIC ) dhcp_tick( now );
+  dns_tick( now );
   if ( started ) { tcp_tick( now ); tcp_output( now ); }
 }
 
@@ -832,6 +919,9 @@ void net_addr( uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *lease_s )
   *ip = my_ip; *mask = my_mask; *gw = my_gw; *lease_s = dh_lease;
 }
 
+uint32_t net_dns_server( void ) { return dns_server( ); }
+uint32_t net_peer( void ) { return cfg.peer; }
+
 void net_move_rx( uint8_t __far *ring, unsigned size )
 {
   unsigned f = flags_cli( );
@@ -845,7 +935,7 @@ void net_start( void )
 {
   uint32_t now = now_ticks( );
   started = 1;
-  if ( cfg.peer ) { t_state = T_CLOSED; t_retry_at = now; }
+  if ( cfg.peer || cfg.host[0] ) { t_state = T_CLOSED; t_retry_at = now; }
   else { t_state = T_LISTEN; t_lport = cfg.port; }
 }
 
