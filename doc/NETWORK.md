@@ -82,6 +82,35 @@ To do there after this branch merges: show `COMRADE /connect <gateway>:2323 /ID 
 put COMRADE.EXE in ~/work/dos for HTGET; rebuild the sandbox images; and, after step 4, let retro-relay take a second
 route for the same machine (today one link at a time: a network link is refused while Web Serial is connected).
 
+## Where this branch stands (for checking it, and for the Syslop side)
+Built and pushed: `dist/COMRADE.EXE` is the clean build of the last source commit.
+
+What the agent does with `/ID`, exactly:
+- `COMRADE /connect syslop.ai:2323 /ID K7P2QX` (add `/com1` to keep the serial link too; `/dns A.B.C.D` if DHCP gives
+  no name server). The code is upper-cased; letters and digits, up to 11.
+- On every TCP connection that comes up (the first and every redial) it sends `SYSLOP K7P2QX LINK comrade\r\n`, then
+  the ordinary COMrade byte stream, the same as on a serial line. Nothing else is sent before that line.
+- If the gateway closes within 10 s of it (wrong or expired code, "ERROR: ..." line or not), the next dial is a
+  minute later. Any other drop: redial after 1 s, doubling to 30 s.
+- The host name is looked up once (A record; CNAMEs followed in the same answer) and kept for redials.
+
+Tested:
+- QEMU, MS-DOS 6.22 + NE2000 + Crynwr driver: e2e 22/22 over `/listen`, `/connect`, serial, serial+TCP; `/connect
+  bridge.test:2323 /id abc234` through a local name server and a stand-in gateway that checks the line and splices
+  to the bridge: 22/22; a wrong code redialled at 60 s intervals; the loader installing the 73 KB EXE over CTTY (13 s),
+  DEBUG installing 70 KB in two parts (~20 min); the network cut mid-read, finished over serial.
+- IBM PC110 (real hardware): CTTY install of the 73 KB EXE at 115200 in 24 s, CRC verified; checks 7/7 over serial
+  and 7/7 over TCP (`/com1 /connect`, DHCP, packet driver from mTCP's config; Accton EN2216 card, PCMPD.COM); TCP
+  blocked mid-read on two routes: finished over serial byte-exact, back on TCP after.
+- Python unit tests 126/126.
+
+Not tested yet:
+- `/ID` against the real gateway at syslop.ai:2323 (needs a live pairing code), and the Syslop-side items in step 5.
+
+Found on the PC110: the gateway there (192.168.1.1, MAC 02:12:34:56:78:9A, the Pico card's network bridge) answers
+ARP with the target IP byte-swapped (`64 01 a8 c0` for 192.168.1.100). COMRADE now takes the reply it asked for
+regardless; mTCP never checked that field. Worth fixing in the Pico firmware.
+
 ## Notes
 - Plain TCP, no TLS (DOS can't): users are told; the pairing code is the only key, and it dies with the session.
 - COMRADE and mTCP programs can't share the packet driver's IP and ARP types at once: unload COMRADE (or use its
