@@ -69,6 +69,27 @@ uint16_t net_port( void );              /* listen: our port; connect: the peer's
 int      net_connected( void );         /* the TCP connection is up */
 int      net_paired( void );            /* a pairing code (/ID) is set */
 
+/* The link as it stands, kept up to date by the stack: the installer waits on
+   it, and a later COMRADE /S reads the resident copy's (tsr_ctl.nstat). */
+#define NETS_OFF        0
+#define NETS_LISTENING  1      /* waiting for a bridge to connect */
+#define NETS_CONNECTING 2      /* dialling (or waiting to redial) */
+#define NETS_CONNECTED  3
+#define NETP_NONE       0      /* no /ID */
+#define NETP_WAITING    1      /* pairing line sent, no verdict yet */
+#define NETP_ACCEPTED   2      /* still linked 5 s after it */
+#define NETP_REFUSED    3      /* the gateway hung up straight away */
+typedef struct net_status_s {
+  uint8_t   state, pair;
+  uint16_t  port;              /* listen: ours; connect: the peer's */
+  uint32_t  ip, peer;          /* ours; the peer's (0: not looked up yet) */
+  uint16_t  links, refusals;   /* connections made; pairings refused */
+  char      host[ NET_HOST_MAX ];
+  char      id[ NET_ID_MAX ];
+  char      msg[ 64 ];         /* the gateway's last ERROR line, if any */
+} net_status;
+extern net_status g_nstat;
+
 /* Go: listen or start connecting.  Called just before going resident. */
 void net_start( void );
 

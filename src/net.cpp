@@ -64,6 +64,7 @@ enum { D_STATIC, D_SELECT, D_REQUEST, D_BOUND, D_RENEW };
 /* ------------------------------------------------------------ state */
 
 static net_cfg  cfg;
+net_status      g_nstat;
 static net_mem  mem;
 static uint8_t  pktInt;
 static uint16_t hIp, hArp;
@@ -493,7 +494,10 @@ static void tcp_closed( uint32_t now )
     t_backoff  = (uint16_t)( t_backoff * 2u > BACKOFF_MAX ? BACKOFF_MAX : t_backoff * 2u );
     /* Closed right after the pairing line: the gateway refused the code
        (wrong or expired).  Don't hammer it: a minute before trying again. */
-    if ( cfg.id[0] && t_estab_at && now - t_estab_at < 10u * TICKS_S ) t_retry_at = now + 60u * TICKS_S;
+    if ( cfg.id[0] && t_estab_at && now - t_estab_at < 10u * TICKS_S ) {
+      t_retry_at = now + 60u * TICKS_S;
+      if ( g_nstat.pair == NETP_WAITING ) { g_nstat.pair = NETP_REFUSED; g_nstat.refusals++; }
+    }
     t_estab_at = 0;
   } else {
     t_state = T_LISTEN;
@@ -612,7 +616,9 @@ static void tcp_in( uint32_t src, const uint8_t __far *t, unsigned tl )
       t_backoff = TICKS_S;
       t_ack_owed = 1;
       t_estab_at = now ? now : 1;
-      if ( cfg.id[0] ) {                         /* Syslop's gateway: who we are, before anything else */
+      g_nstat.links++;
+      if ( cfg.id[0] ) {
+        g_nstat.pair = NETP_WAITING;                         /* Syslop's gateway: who we are, before anything else */
         static const char a[] = "SYSLOP ", b[] = " LINK comrade\r\n";
         unsigned k = 0;
         while ( cfg.id[ k ] ) k++;
@@ -653,6 +659,12 @@ static void tcp_in( uint32_t src, const uint8_t __far *t, unsigned tl )
     if ( seq == t_rcv && t_state == T_ESTAB ) {
       unsigned room = link_room( LINK_NET );
       unsigned take = dlen < room ? dlen : room;
+      if ( take && g_nstat.pair == NETP_WAITING && data[0] == 'E' ) {   /* "ERROR: ..." from the gateway */
+        unsigned k = 0;
+        while ( k < take && k < sizeof( g_nstat.msg ) - 1 && data[k] >= ' ' ) { g_nstat.msg[k] = data[k]; k++; }
+        g_nstat.msg[k] = 0;
+        if ( k >= 5 && !_fmemcmp( g_nstat.msg, "ERROR", 5 ) ) { g_nstat.pair = NETP_REFUSED; g_nstat.refusals++; }
+      }
       if ( take ) { t_rcv += take; link_feed( LINK_NET, data, take ); }
       if ( take == dlen && ( flags & F_FIN ) ) { t_rcv++; t_state = T_CLOSE_WAIT; }
     }
@@ -811,6 +823,13 @@ void net_poll( void )
   if ( dh_state != D_STATIC ) dhcp_tick( now );
   dns_tick( now );
   if ( started ) { tcp_tick( now ); tcp_output( now ); }
+  g_nstat.ip   = my_ip;
+  g_nstat.peer = cfg.peer;
+  g_nstat.state = !started ? NETS_OFF : ( t_state == T_ESTAB || t_state == T_CLOSE_WAIT ) ? NETS_CONNECTED
+                : ( cfg.peer || cfg.host[0] ) ? NETS_CONNECTING : NETS_LISTENING;
+  if ( g_nstat.pair == NETP_WAITING && g_nstat.state == NETS_CONNECTED && now - t_estab_at >= 5u * TICKS_S ) {
+    g_nstat.pair = NETP_ACCEPTED; g_nstat.msg[0] = 0;
+  }
 }
 
 unsigned net_tx( const uint8_t __far *p, unsigned n )
@@ -865,6 +884,9 @@ int net_open( const net_cfg *c, const net_mem *m )
   uint8_t n;
   cfg = *c;
   mem = *m;
+  _fmemcpy( g_nstat.host, cfg.host, sizeof( g_nstat.host ) );
+  _fmemcpy( g_nstat.id, cfg.id, sizeof( g_nstat.id ) );
+  g_nstat.port = cfg.port;
 
   if ( cfg.pktInt ) { if ( !find_driver( cfg.pktInt ) ) return NETE_NODRIVER; pktInt = cfg.pktInt; }
   else {
