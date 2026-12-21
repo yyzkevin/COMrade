@@ -160,7 +160,24 @@ static void send_hello( unsigned reqId )
   wr16( p + 3, CHUNK_MAX );
   wr16( p + 5, ml );
   memcpy( p + 7, m, ml );
-  send_payload( OP_HELLO, reqId, 7 + ml );
+  /* After the name (older bridges stop reading there): what this copy has.
+     flags: 1 network code in this build, 2 network link on, 4 serial link on,
+     8 TCP connected, 16 a pairing code (/ID) set; then our IPv4 address, the
+     peer's (0 = listening, or a host name not looked up yet) and the port
+     (listen: ours; connect: the peer's). */
+  p += 7 + ml;
+  p[0] = (uint8_t)( 1 | ( g_net_on ? 2 : 0 ) | ( g_serial_on ? 4 : 0 ) );
+  memset( p + 1, 0, 10 );
+  if ( g_net_on ) {
+    uint32_t ip, mask, gw, lease;
+    net_addr( &ip, &mask, &gw, &lease );
+    *(uint32_t *)( p + 1 ) = ip;
+    *(uint32_t *)( p + 5 ) = net_peer( );
+    wr16( p + 9, net_port( ) );
+    if ( net_connected( ) ) p[0] |= 8;
+    if ( net_paired( ) )    p[0] |= 16;
+  }
+  send_payload( OP_HELLO, reqId, 7 + ml + 11 );
 }
 
 /* ---------------------------------------------------------- dispatch */

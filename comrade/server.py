@@ -1112,7 +1112,10 @@ async def check_update(host_path: str | None = None, machine: MachineArg = None)
           description="Type a command at the DOS prompt, run it, and return "
                       "its console output. Polls the output stream until it "
                       "goes idle or the timeout elapses. Requires a shell "
-                      "prompt (COMMAND.COM) to be the foreground program.")
+                      "prompt (COMMAND.COM) to be the foreground program. A command "
+                      "that replaces the agent (COMRADE /R ..., e.g. to add /connect) "
+                      "works too: the link may drop for a moment, the result then has "
+                      "agent_restarted: true and the new copy's output.")
 @_box_op()
 async def run_command(command: str, timeout: float = 30.0,
                       idle_ms: int = 700, machine: MachineArg = None) -> dict:
@@ -1120,20 +1123,33 @@ async def run_command(command: str, timeout: float = 30.0,
     loop = asyncio.get_event_loop()
     # Learn the current head of the capture stream (max_bytes=0 -> probe only).
     head = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
+    hellos = getattr(cm, "hellos", 0)
     await cm.type_pairs(keymap.parse(command + "{Enter}"), _KEY_DELAY_MS, _KEY_BATCH)
 
     seq = head
     collected: list[str] = []
     overflow = False
+    restarted = False
     deadline = loop.time() + timeout
     last_change = loop.time()
     idle = False
     while loop.time() < deadline:
         await asyncio.sleep(0.2)
+        # The command replaced the agent (COMRADE /R ...): the new copy's capture starts again from 0, and the
+        # link may have been away for a moment meanwhile.
+        if getattr(cm, "hellos", 0) != hellos:
+            hellos, seq, restarted = cm.hellos, 0, True
+            last_change = loop.time()
         # Drain everything available this round.
         got_any = False
         while True:
-            chunk = await cm.read_console(seq, cm.chunk_max or 1024)
+            try:
+                chunk = await cm.read_console(seq, cm.chunk_max or 1024)
+            except (TimeoutError, ConnectionError):
+                if not restarted and getattr(cm, "hellos", 0) == hellos and not _looks_like_reload(command):
+                    raise
+                chunk = {"overflow": False, "data": b"", "next_seq": seq}   # the agent is being replaced: wait
+                last_change = loop.time()
             overflow = overflow or chunk["overflow"]
             if not chunk["data"]:
                 seq = chunk["next_seq"]
@@ -1154,4 +1170,11 @@ async def run_command(command: str, timeout: float = 30.0,
         "elapsed_ms": round((loop.time() - (deadline - timeout)) * 1000),
         "overflow": overflow,
         "text": "".join(collected),
+        **({"agent_restarted": True} if restarted else {}),
     }
+
+
+def _looks_like_reload(command: str) -> bool:
+    """A command that replaces or unloads the resident agent (COMRADE /R, /U): its link may drop meanwhile."""
+    c = command.upper()
+    return "COMRADE" in c and ("/R" in c or "/U" in c)

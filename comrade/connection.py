@@ -140,6 +140,7 @@ class ConnectionManager:
         # we stop sending PING probes (they'd be typed at the DOS prompt) and keep the raw text instead.
         self.console_mode = False
         self.console_prompt: str | None = None
+        self.hellos = 0                  # unsolicited HELLOs seen: an agent that (re)started (COMRADE /R, say)
         self._raw = bytearray()          # recent non-frame bytes from the line (while not connected)
         self._raw_base = 0               # stream offset of _raw[0]
         self._raw_event = asyncio.Event()
@@ -392,6 +393,7 @@ class ConnectionManager:
 
     def _handle_event(self, op: int, payload: bytes):
         if op == Op.HELLO:
+            self.hellos += 1                      # an agent announcing itself: (re)started on this line
             self.hello = protocol.unpack_hello(payload)
             if self.hello.get("chunk_max"):
                 self.chunk_max = self.hello["chunk_max"]

@@ -65,6 +65,9 @@ int  net_dhcp_state( void );
 void net_addr( uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *lease_s );
 uint32_t net_dns_server( void );        /* the name server in use (0: none yet) */
 uint32_t net_peer( void );              /* connect: the peer's address (0: host not looked up yet) */
+uint16_t net_port( void );              /* listen: our port; connect: the peer's */
+int      net_connected( void );         /* the TCP connection is up */
+int      net_paired( void );            /* a pairing code (/ID) is set */
 
 /* Go: listen or start connecting.  Called just before going resident. */
 void net_start( void );

@@ -924,6 +924,9 @@ void net_addr( uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *lease_s )
 
 uint32_t net_dns_server( void ) { return dns_server( ); }
 uint32_t net_peer( void ) { return cfg.peer; }
+uint16_t net_port( void ) { return cfg.port; }
+int      net_connected( void ) { return t_state == T_ESTAB || t_state == T_CLOSE_WAIT; }
+int      net_paired( void ) { return cfg.id[0] != 0; }
 
 void net_move_rx( uint8_t __far *ring, unsigned size )
 {

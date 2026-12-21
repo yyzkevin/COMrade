@@ -69,6 +69,10 @@ class DualLink:
         return self.pick().connected
 
     @property
+    def hellos(self):
+        return self.net.hellos + self.serial.hellos
+
+    @property
     def drops(self):
         return self.net.drops + self.serial.drops
 
