@@ -213,7 +213,7 @@ async def _install_with_copy_con(cm, con, exe: bytes, say, ack_timeout: float = 
     """Type the printable loader in with COPY CON (only where COPY CON reads the serial console), then run it."""
     if len(exe) > printable.MAX_PAYLOAD:
         raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
-    lines = printable.build("COMRADE.EXE")
+    lines = printable.build("COMRADE.EXE", total=len(exe))
     await con.command("IF EXIST CLOAD.COM DEL CLOAD.COM")
     say(f"typing the {sum(map(len, lines))}-character loader in with COPY CON")
     await con.line("COPY CON CLOAD.COM", None)
@@ -373,7 +373,7 @@ async def _run_loader(cm, con, exe: bytes, say, ack_timeout: float, via: str = "
         con.window = 1                         # DOS reads the faster line through the BIOS: one key at a time
     await con.command("DEL CLOAD.COM")
     return {"method": "loader", "loader_via": via, "speed": cur,
-            "loader_chars": sum(map(len, printable.build("COMRADE.EXE")))}
+            "loader_chars": sum(map(len, printable.build("COMRADE.EXE", total=len(exe))))}
 
 
 async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", directory: str = "",
@@ -431,7 +431,7 @@ async def bootstrap(cm, exe: bytes, com: int = 1, agent_args: str = "", director
     if method in ("auto", "loader"):
         if len(exe) > printable.MAX_PAYLOAD:
             raise BootstrapError(f"{len(exe)} bytes is too big for the loader")
-        if await _send_loader_with_copy_com(cm, con, printable.build("COMRADE.EXE"), com, say):
+        if await _send_loader_with_copy_com(cm, con, printable.build("COMRADE.EXE", total=len(exe)), com, say):
             try:
                 how = await _run_loader(cm, con, exe, say, ack_timeout, com=com, baud=baud, speed=speed,
                                         set_speed=set_speed)

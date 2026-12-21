@@ -174,11 +174,11 @@ def test_printable_loader_runs_on_an_8086():
     """The loader alone, on the test CPU: only printable bytes, and it rebuilds the file exactly."""
     import os
     from x86mini import Cpu
-    lines = printable.build()
+    payload = os.urandom(4099) + bytes(200)
+    lines = printable.build(total=len(payload))
     assert all(0x20 <= ord(c) <= 0x7E for l in lines for c in l)
     assert all(len(l) <= 126 for l in lines)
     image = ("\r\n".join(lines) + "\r\n").encode()
-    payload = os.urandom(4099) + bytes(200)
     blocks = [payload[i:i + printable.BLOCK] for i in range(0, len(payload), printable.BLOCK)]
     # Through DOS: "S", COM1, divisor 12 (9600). Then, from the port: "Z", and each block followed by "y".
     dos_in = list("SAAM")
@@ -205,6 +205,12 @@ def test_printable_loader_runs_on_an_8086():
         assert (v[0] << 12 | v[1] << 8 | v[2] << 4 | v[3]) == sum(blk) & 0xFFFF
         assert (v[4] << 12 | v[5] << 8 | v[6] << 4 | v[7]) == len(blk)
     assert bytes(fs["COMRADE.EXE"]) == payload
+    # The PC's bottom row showed the progress line (words, bar, percentage) while it received, then went back.
+    shots = cpu.row_shots
+    assert len(shots) == len(blocks) and all(x.startswith(" Installing COMrade") for x in shots)
+    pcts = [int(x[printable.PCT_COL:printable.PCT_COL + 2]) for x in shots]
+    assert pcts == sorted(pcts) and pcts[-1] == 99 and shots[0].count("\xdb") == pcts[0] // 2
+    assert bytes(cpu.video[24 * 160:25 * 160:2]).startswith(b"C:\\>CTTY COM1")
 
 
 @pytest.mark.asyncio
@@ -247,9 +253,9 @@ async def test_auto_sends_the_loader_with_copy_com_first():
         assert bytes(dos.fs["COMRADE.EXE"]) == EXE
         assert bytes(dos.fs["CGO.BAT"]) == b"CTTY CON\r\nCOMRADE /COM1 /B 9600\r\n"   # written with ECHO
         assert dos.loaded_with == "COMRADE /COM1 /B 9600"
-        # The loader drew a progress bar on the PC's own screen (a block per 512 bytes kept, bottom row), and put
-        # the row back as it was when it finished.
-        assert dos.cpu.bar_writes == len(range(0, len(EXE), 512))
+        # The loader drew its progress line on the PC's own screen (bar and percentage, bottom row) for every block
+        # kept, and put the row back as it was when it finished.
+        assert len(dos.cpu.row_shots) == len(range(0, len(EXE), 512)) and "99%" in dos.cpu.row_shots[-1]
         row = bytes(dos.cpu.video[24 * 160:25 * 160:2])
         assert row.rstrip() == b"C:\\>CTTY COM1"
     finally:

@@ -35,6 +35,10 @@ LINE = 100            # characters per COPY CON line (DOS takes up to 127)
 FILLER = ord("A")     # `inc cx`: harmless where it runs, and the imm byte after a line break
 VIDEO_ROW = 24        # the bottom row of an 80x25 colour text screen (segment B800h): stage 2's progress bar
 SAVED_ROW = 0x0F00    # where stage 2 keeps what that row showed, to put it back at the end (below BUF)
+# The progress line on that row (white on blue): " Installing COMrade", then a 50-cell bar (2% a cell) and the
+# percentage. Column positions:
+BAR_COL, BAR_CELLS, PCT_COL = 21, 50, 73
+ROW_ATTR, TRACK_ATTR = 0x1F, 0x17
 S2_LINE = 125         # stage 2 bytes on its first line (after the filler); then 126 a line
 
 
@@ -57,7 +61,7 @@ def divisor(baud: int) -> int:
     return d
 
 
-def stage2(base: int, name: str) -> bytes:
+def stage2(base: int, name: str, total: int = 0) -> bytes:
     """Stage 2 assembled for address `base` (in the .COM's segment).
 
     It says it's ready with ACK (06h) through DOS, at the speed of the CTTY console, then reads one command
@@ -70,8 +74,11 @@ def stage2(base: int, name: str) -> bytes:
     the block's 16-bit byte sum and length as four letters each, and waits: "y" keeps the block, "n" drops it (the
     sender sends it again), "S..." changes the speed as above (the current block is dropped), "." writes the file
     and ends ("!" when written, "?" if DOS refused it). ~5 s of silence mid-transfer also drops the block and goes
-    back to the console's speed. Every kept block puts a block on the bottom row of the colour text screen.
+    back to the console's speed. While it receives, the bottom row of the colour text screen is a progress line:
+    "Installing COMrade", a bar and the percentage of `total` bytes (the payload's size) kept so far.
     """
+    total = max(1, total or MAX_PAYLOAD)
+    row = VIDEO_ROW * 160
     code = bytearray()
     labels: dict[str, int] = {}
     fix: list[tuple[int, str, str]] = []   # (position, label, kind)
@@ -120,7 +127,20 @@ def stage2(base: int, name: str) -> bytes:
     b(0xBE, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov si, row
     b(0xBF, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov di, SAVED_ROW   (es = our segment)
     b(0xB9, 80, 0x00, 0xF3, 0xA5)              # mov cx,80 / rep movsw
-    b(0x1F, 0x89, 0xEF)                        # pop ds / mov di,bp
+    b(0x1F)                                    # pop ds
+    # Draw the progress line: the row in white on blue, the words, an empty bar and "0%".
+    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
+    b(0xBF, row & 0xFF, row >> 8)              # mov di, row
+    b(0xB8, 0x20, ROW_ATTR, 0xB9, 80, 0x00, 0xF3, 0xAB)   # mov ax,1F20h / mov cx,80 / rep stosw
+    b(0xBF, (row + 2) & 0xFF, (row + 2) >> 8)  # mov di, row+2
+    abs16(0xBE, target="words"); call("puts")  # mov si, words / call puts
+    bar0 = row + BAR_COL * 2
+    b(0xBF, bar0 & 0xFF, bar0 >> 8)            # mov di, the bar
+    b(0xB8, 0xB0, TRACK_ATTR, 0xB9, BAR_CELLS, 0x00, 0xF3, 0xAB)   # mov ax,17B0h ('░') / mov cx,50 / rep stosw
+    pct = row + PCT_COL * 2
+    b(0xBF, pct & 0xFF, pct >> 8)              # mov di, the percentage
+    abs16(0xBE, target="zero"); call("puts")   # " 0%"
+    b(0x07, 0x89, 0xEF)                        # pop es / mov di,bp
     b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # divisor: high nibble
     b(0xB1, 0x04, 0xD2, 0xE0, 0x88, 0xC3)      # mov cl,4 / shl al,cl / mov bl,al
     b(0xB4, 0x07, 0xCD, 0x21, 0x2C, ord("A"))  # low nibble
@@ -199,11 +219,25 @@ def stage2(base: int, name: str) -> bytes:
     rel8(0xEB, "next")
     label("keep")
     b(0x89, 0xFD)                              # mov bp, di
-    # A progress bar on the PC's own screen (under CTTY its screen is otherwise quiet): one block per 512 bytes.
-    b(0x89, 0xFB, 0xB1, 0x09, 0xD3, 0xEB, 0xD1, 0xE3)   # mov bx,di / mov cl,9 / shr bx,cl / shl bx,1
+    # The progress line on the PC's own screen (under CTTY its screen is otherwise quiet): bar and percentage.
     b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax,0B800h / mov ds,ax
-    bar = (VIDEO_ROW * 160 - (BUF >> 9) * 2) & 0xFFFF
-    b(0xC7, 0x87, bar & 0xFF, bar >> 8, 0xDB, 0x0F)    # mov word [bx+bar], 0FDBh (a bright block)
+    b(0x89, 0xF8, 0x2D, BUF & 0xFF, BUF >> 8)  # mov ax,di / sub ax,BUF   (bytes kept)
+    b(0xB9, 100, 0x00, 0xF7, 0xE1)             # mov cx,100 / mul cx
+    b(0xB9, total & 0xFF, total >> 8, 0xF7, 0xF1)   # mov cx,total / div cx   (ax = percent)
+    b(0x3C, 99); rel8(0x76, "pb0"); b(0xB0, 99)     # cmp al,99 / jbe / mov al,99   (100% only shows as 99)
+    label("pb0")
+    b(0x50, 0xD0, 0xE8, 0x30, 0xED, 0x88, 0xC1)     # push ax / shr al,1 / xor ch,ch / mov cl,al  (cells)
+    b(0xBB, bar0 & 0xFF, bar0 >> 8)            # mov bx, the bar
+    rel8(0xE3, "pb2")                          # jcxz
+    label("pb1")
+    b(0xC7, 0x07, 0xDB, ROW_ATTR, 0x43, 0x43)  # mov word [bx],1FDBh ('█') / inc bx / inc bx
+    rel8(0xE2, "pb1")                          # loop
+    label("pb2")
+    b(0x58, 0xD4, 0x0A, 0x05, 0x30, 0x30)      # pop ax / aam / add ax,3030h   (ah tens, al ones)
+    b(0x80, 0xFC, 0x30); rel8(0x75, "pb3"); b(0xB4, 0x20)   # cmp ah,'0' / jne / mov ah,' '
+    label("pb3")
+    b(0x88, 0x26, pct & 0xFF, pct >> 8)        # mov [tens], ah
+    b(0xA2, (pct + 2) & 0xFF, (pct + 2) >> 8)  # mov [ones], al
     b(0x1F)                                    # pop ds
     jmp("blk")
 
@@ -268,6 +302,16 @@ def stage2(base: int, name: str) -> bytes:
     rel8(0x75, "pw1")
     b(0x59, 0xC3)                              # pop cx / ret
 
+    label("puts")                              # write the 0-ended string at ds:si to es:di, white on blue
+    b(0xB4, ROW_ATTR)                          # mov ah,1Fh
+    label("pu1")
+    b(0xAC, 0x08, 0xC0)                        # lodsb / or al,al
+    rel8(0x74, "pu2")
+    b(0xAB)                                    # stosw
+    rel8(0xEB, "pu1")
+    label("pu2")
+    b(0xC3)
+
     label("ticks")                             # ax = the BIOS tick count (0040:006C)
     b(0x1E, 0xB8, 0x40, 0x00, 0x8E, 0xD8)      # push ds / mov ax,40h / mov ds,ax
     b(0xA1, 0x6C, 0x00, 0x1F, 0xC3)            # mov ax,[6Ch] / pop ds / ret
@@ -298,6 +342,8 @@ def stage2(base: int, name: str) -> bytes:
     label("base"); b(0, 0)
     label("orig"); b(0, 0)
     label("t0"); b(0, 0)
+    label("words"); code.extend(b"Installing COMrade\x00")
+    label("zero"); code.extend(b" 0%\x00")
     label("name")
     code.extend(name.encode("ascii") + b"\x00")
 
@@ -378,13 +424,14 @@ def _ax_to(target: int) -> bytes | None:
 
 # ----------------------------------------------------------------------------- the whole loader
 
-def build(name: str = "COMRADE.EXE", line: int = LINE) -> list[str]:
-    """The loader as COPY CON lines (printable text only). Run it as a .COM."""
+def build(name: str = "COMRADE.EXE", line: int = LINE, total: int = 0) -> list[str]:
+    """The loader as COPY CON lines (printable text only). Run it as a .COM. `total`: the payload's size in bytes,
+    for the percentage the loader shows on the PC's screen."""
     # Stage 1 needs room; lay it out with a generous budget, then place stage 2 at the start of the
     # next line (after one filler byte), padding stage 1 to exactly fill its lines.
     for budget_lines in range(2, 40):
         try:
-            return _build(name, line, budget_lines)
+            return _build(name, line, budget_lines, total)
         except _TooBig:
             continue
     raise LoaderError("loader doesn't fit")
@@ -394,12 +441,12 @@ class _TooBig(Exception):
     pass
 
 
-def _build(name: str, line: int, s1_lines: int) -> list[str]:
+def _build(name: str, line: int, s1_lines: int, total: int = 0) -> list[str]:
     # File layout: stage 1 fills lines 0..s1_lines-1 (each followed by CR LF). Stage 2 is the next
     # line on its own: one filler byte (the immediate of the `or ax` that the line break becomes),
     # then stage 2's bytes, stored in printable form.
     a2 = 0x100 + s1_lines * (line + 2) + 1
-    want = stage2(a2, name)
+    want = stage2(a2, name, total)
     # Stage 2 longer than one line goes on two: the line break between them puts CR LF into stage 2's bytes, so those
     # two bytes are fixed (0Dh 0Ah) and get patched like any other.
     # Stage 2 runs over several lines: each line break puts CR LF into stage 2's bytes, so those bytes are fixed

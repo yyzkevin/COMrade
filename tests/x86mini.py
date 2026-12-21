@@ -27,6 +27,7 @@ class Cpu:
         for i, ch in enumerate(b"C:\\>CTTY COM1"):    # the bottom row shows the last command typed
             self.video[24 * 160 + 2 * i] = ch
         self.bar_writes = 0            # blocks the program drew straight into it
+        self.row_shots = []            # the bottom row's text each time the program wrote a percentage digit
         # One 8250 UART (COM1 at 3F8h, COM2 at 2F8h, as the BIOS data area says): the program can drive the port
         # itself. Received bytes come from `rx` (an asyncio.Queue, set by whoever runs the program); sent bytes go
         # to putc. The divisor starts at 2400 baud's.
@@ -196,6 +197,12 @@ class Cpu:
                         0x77: not self.cf and not self.zf, 0xEB: True}[op]
                 if take:
                     self.ip = (self.ip + d) & 0xFFFF
+            elif op == 0x88 and self.mem[self.ip] == 0x26:   # mov [d16], ah (a digit into the screen)
+                self.fetch(); a = self.fetch16()
+                if self.ds != 0xB800:
+                    raise Unsupported("88 26 segment")
+                if a < len(self.video):
+                    self.video[a] = self.r8(4)
             elif op == 0x88:                     # mov r/m8, r8 (register form)
                 modrm = self.fetch()
                 if modrm >> 6 != 3:
@@ -212,13 +219,26 @@ class Cpu:
             elif op == 0x31:                     # xor r/m16, r16 (register form)
                 modrm = self.fetch(); n = self.REGS16[modrm & 7]
                 r[n] ^= r[self.REGS16[(modrm >> 3) & 7]]; self.cf = False; self.zf = r[n] == 0
-            elif op == 0xD0:                     # shl r/m8, 1
+            elif op == 0xD0:                     # shl / shr r/m8, 1
                 modrm = self.fetch()
-                if modrm & 0xF8 != 0xE0:
+                v = self.r8(modrm & 7)
+                if modrm & 0xF8 == 0xE0:
+                    self.cf = bool(v & 0x80); self.w8(modrm & 7, (v << 1) & 0xFF)
+                elif modrm & 0xF8 == 0xE8:
+                    self.cf = bool(v & 1); self.w8(modrm & 7, v >> 1); self.zf = (v >> 1) == 0
+                else:
                     raise Unsupported("D0")
-                v = self.r8(modrm & 7); self.cf = bool(v & 0x80); self.w8(modrm & 7, (v << 1) & 0xFF)
             elif op == 0xAA:                     # stosb
                 self.mem[r["di"]] = self.r8(0); r["di"] = (r["di"] + 1) & 0xFFFF
+            elif op == 0xF7 and self.mem[self.ip] >> 6 == 3 and (self.mem[self.ip] >> 3) & 7 in (4, 6):   # mul / div r16
+                modrm = self.fetch(); s = r[self.REGS16[modrm & 7]]
+                if (modrm >> 3) & 7 == 4:
+                    v = r["ax"] * s; r["ax"], r["dx"] = v & 0xFFFF, v >> 16; self.cf = r["dx"] != 0
+                else:
+                    n = (r["dx"] << 16) | r["ax"]
+                    if s == 0 or n // s > 0xFFFF:
+                        raise RuntimeError("divide overflow")
+                    r["ax"], r["dx"] = n // s, n % s
             elif op == 0xF7:                     # test r/m16, imm16 (register form)
                 modrm = self.fetch(); v = r[self.REGS16[modrm & 7]] & self.fetch16(); self.cf = False; self.zf = v == 0
             elif op == 0x81:                     # sub r/m16, imm16 (register form, /5)
@@ -261,6 +281,62 @@ class Cpu:
                 r["si"] = self.fetch16()
             elif op == 0xB9:                     # mov cx, imm16
                 r["cx"] = self.fetch16()
+            elif op == 0xF3 and self.mem[self.ip] == 0xAB:   # rep stosw (into the screen or our segment)
+                self.fetch()
+                dst = self.video if self.es == 0xB800 else self.mem if self.es == 0 else None
+                if dst is None:
+                    raise Unsupported("stosw segment")
+                while r["cx"]:
+                    d = r["di"]
+                    if d + 1 < len(dst):
+                        dst[d], dst[d + 1] = r["ax"] & 0xFF, r["ax"] >> 8
+                    r["di"] = (r["di"] + 2) & 0xFFFF; r["cx"] -= 1
+            elif op == 0xAB:                     # stosw
+                dst = self.video if self.es == 0xB800 else self.mem
+                d = r["di"]
+                if d + 1 < len(dst):
+                    dst[d], dst[d + 1] = r["ax"] & 0xFF, r["ax"] >> 8
+                r["di"] = (r["di"] + 2) & 0xFFFF
+            elif op == 0xAC:                     # lodsb (from our segment)
+                if self.ds:
+                    raise Unsupported("lodsb segment")
+                self.w8(0, self.mem[r["si"]]); r["si"] = (r["si"] + 1) & 0xFFFF
+            elif op == 0xBB:                     # mov bx, imm16
+                r["bx"] = self.fetch16()
+            elif op == 0x76:                     # jbe rel8
+                d = self.fetch(); d = d - 256 if d & 0x80 else d
+                if self.cf or self.zf:
+                    self.ip = (self.ip + d) & 0xFFFF
+            elif op in (0xE2, 0xE3):             # loop / jcxz rel8
+                d = self.fetch(); d = d - 256 if d & 0x80 else d
+                if op == 0xE2:
+                    r["cx"] = (r["cx"] - 1) & 0xFFFF
+                    take = r["cx"] != 0
+                else:
+                    take = r["cx"] == 0
+                if take:
+                    self.ip = (self.ip + d) & 0xFFFF
+            elif op == 0xD4:                     # aam
+                base = self.fetch(); al = self.r8(0); self.w8(4, al // base); self.w8(0, al % base); self.zf = al % base == 0
+            elif op == 0x05:                     # add ax, imm16
+                v = r["ax"] + self.fetch16(); self.cf = v > 0xFFFF; r["ax"] = v & 0xFFFF; self.zf = r["ax"] == 0
+            elif op == 0x80:                     # cmp r8, imm8 (register form, /7)
+                modrm = self.fetch()
+                if modrm >> 6 != 3 or (modrm >> 3) & 7 != 7:
+                    raise Unsupported("80")
+                a, b = self.r8(modrm & 7), self.fetch(); self.cf = a < b; self.zf = a == b
+            elif op == 0xA2:                     # mov [d16], al
+                v = self.r8(0)
+                a = self.fetch16()
+                if self.ds == 0xB800:
+                    if a < len(self.video):
+                        self.video[a] = v
+                    if op == 0xA2:
+                        self.row_shots.append(bytes(self.video[24 * 160:25 * 160:2]).decode('latin-1'))
+                elif self.ds == 0:
+                    self.mem[a] = v
+                else:
+                    raise Unsupported("mov [d16] segment")
             elif op == 0xF3:                     # rep movsw (between our segment and the screen)
                 if self.fetch() != 0xA5:
                     raise Unsupported("F3")
@@ -275,11 +351,11 @@ class Cpu:
                         if d < len(dst):
                             dst[d] = v
                     r["si"] = (r["si"] + 2) & 0xFFFF; r["di"] = (r["di"] + 2) & 0xFFFF; r["cx"] -= 1
-            elif op == 0xC7:                     # mov word [bx+d16], imm16 (only into the screen)
+            elif op == 0xC7:                     # mov word [bx(+d16)], imm16 (only into the screen)
                 modrm = self.fetch()
-                if modrm != 0x87 or self.ds != 0xB800:
+                if modrm not in (0x87, 0x07) or self.ds != 0xB800:
                     raise Unsupported("C7")
-                a = (r["bx"] + self.fetch16()) & 0xFFFF; v = self.fetch16()
+                a = (r["bx"] + (self.fetch16() if modrm == 0x87 else 0)) & 0xFFFF; v = self.fetch16()
                 if a + 1 < len(self.video):
                     self.video[a], self.video[a + 1] = v & 0xFF, v >> 8
                 self.bar_writes += 1
