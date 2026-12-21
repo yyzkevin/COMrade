@@ -12,9 +12,9 @@ Stage 1 (printable machine code): a straight run of 8086 instructions that only 
   with `xor [si+d8],al` / `sub [si+d8],al`, adjusting AL with `xor/sub/and al,imm8` in between.
 Stage 2 (ordinary 8086 code, stored in printable form until stage 1 fixes it): sends ACK (06h) when it's
   ready, then reads the payload
-  from standard input (the serial console) as letters A-P, one per nibble, writes an ack "+"
-  after every 8 bytes so the sender never overruns the UART, then on "." writes the file and
-  prints "!" (or "?" if DOS refused the file).
+  from the serial port as letters A-P, one per nibble, in checked blocks, and writes the file as it goes
+  (every FLUSH bytes, so the payload may be any size), then on "." writes the rest and prints "!" (or "?"
+  if DOS refused the file).
 
 COPY CON adds CR LF at every line end. In stage 1 a line break executes as `or ax,imm16` (0D 0A
 plus the first byte of the next line, a filler), which only changes AL, and the generator tracks
@@ -30,11 +30,11 @@ from collections import deque
 
 PRINTABLE = list(range(0x20, 0x7F))
 READY = 0x06          # stage 2 says it's ready with an ASCII ACK (never part of a DOS prompt or message)
-BUF = 0x1000          # where stage 2 collects the payload (the .COM's own segment, past the code)
+BUF = 0x2000          # where stage 2 collects the payload (the .COM's own segment, past the code)
 LINE = 100            # characters per COPY CON line (DOS takes up to 127)
 FILLER = ord("A")     # `inc cx`: harmless where it runs, and the imm byte after a line break
 VIDEO_ROW = 24        # the bottom row of an 80x25 colour text screen (segment B800h): stage 2's progress bar
-SAVED_ROW = 0x0F00    # where stage 2 keeps what that row showed, to put it back at the end (below BUF)
+SAVED_ROW = 0x1F00    # where stage 2 keeps what that row showed, to put it back at the end (below BUF)
 # The progress line on that row (white on blue): " Installing COMrade", then a 50-cell bar (2% a cell) and the
 # percentage. Column positions:
 BAR_COL, BAR_CELLS, PCT_COL = 21, 50, 73
@@ -49,6 +49,7 @@ class LoaderError(RuntimeError):
 # ----------------------------------------------------------------------------- stage 2
 
 BLOCK = 512           # payload bytes per checked block in phase 2
+FLUSH = 0x8000        # stage 2 writes the file every FLUSH bytes kept (then says "w"), so any size fits
 TICKS_SYNC = 55       # ~3 s (BIOS ticks, 18.2 a second): no "Z" after a speed change -> back to the first speed
 TICKS_IDLE = 91       # ~5 s of silence in the middle of the transfer -> the same
 
@@ -73,12 +74,14 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     Then the payload, in blocks: letters A-P (two per byte, high nibble first), then "#". On "#" it sends "+" and
     the block's 16-bit byte sum and length as four letters each, and waits: "y" keeps the block, "n" drops it (the
     sender sends it again), "S..." changes the speed as above (the current block is dropped), "k" keeps the file
-    that's already there (it reported its sum and length at the start, right after ACK), "." writes the file
-    and ends ("!" when written, "?" if DOS refused it). ~5 s of silence mid-transfer also drops the block and goes
+    that's already there (it reported its 16-bit byte sum and 32-bit length at the start, right after ACK: "+" and
+    twelve letters), "." writes the rest of the file and ends ("!" when written, "?" if DOS refused it). Every FLUSH
+    bytes kept it writes what it has to the file (creating it the first time) and says "w" ("?" if DOS refused):
+    the sender waits for that before the next block, since the port isn't read while DOS writes. ~5 s of silence mid-transfer also drops the block and goes
     back to the console's speed. While it receives, the bottom row of the colour text screen is a progress line:
     "Installing COMrade", a bar and the percentage of `total` bytes (the payload's size) kept so far.
     """
-    total = max(1, total or MAX_PAYLOAD)
+    blocks = max(1, -(-(total or BLOCK) // BLOCK))      # the payload's blocks, for the percentage
     row = VIDEO_ROW * 160
     code = bytearray()
     labels: dict[str, int] = {}
@@ -113,21 +116,30 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     # transfer ("k") when they match what it has.
     b(0xB8, 0x00, 0x3D); abs16(0xBA, target="name"); b(0xCD, 0x21)   # mov ax,3D00h / mov dx,name / int 21h (open)
     rel8(0x72, "nof")
-    b(0x89, 0xC3, 0xB4, 0x3F)                  # mov bx,ax / mov ah,3Fh (read)
-    b(0xB9, MAX_PAYLOAD & 0xFF, MAX_PAYLOAD >> 8, 0xBA, BUF & 0xFF, BUF >> 8, 0xCD, 0x21)   # mov cx,MAX / mov dx,BUF / int 21h
-    b(0x9C, 0x50, 0xB4, 0x3E, 0xCD, 0x21)      # pushf / push ax / mov ah,3Eh / int 21h (close)
-    b(0x59, 0x9D)                              # pop cx (length) / popf
-    rel8(0x72, "nof")
-    b(0xBE, BUF & 0xFF, BUF >> 8, 0x31, 0xC0, 0x31, 0xD2, 0x51)   # mov si,BUF / xor ax,ax / xor dx,dx / push cx
-    rel8(0xE3, "fs2")                          # jcxz
+    b(0x89, 0xC3, 0x31, 0xED, 0x31, 0xFF)      # mov bx,ax / xor bp,bp (sum) / xor di,di (length, low word)
+    label("fr1")                               # read it in chunks: any size
+    b(0xB4, 0x3F, 0xB9, 0x00, 0x80, 0xBA, BUF & 0xFF, BUF >> 8, 0xCD, 0x21)   # mov ah,3Fh / mov cx,8000h / mov dx,BUF / int 21h
+    rel8(0x72, "fr3")
+    b(0x89, 0xC1)                              # mov cx,ax
+    rel8(0xE3, "fr2")                          # jcxz: the end
+    b(0x01, 0xCF)                              # add di,cx
+    rel8(0x73, "fr4")                          # jnc
+    abs16(0xFF, 0x06, target="lhi")            # inc word [lhi]
+    label("fr4")
+    b(0xBE, BUF & 0xFF, BUF >> 8, 0x31, 0xC0)  # mov si,BUF / xor ax,ax
     label("fs1")
-    b(0xAC, 0x01, 0xC2)                        # lodsb / add dx,ax
+    b(0xAC, 0x01, 0xC5)                        # lodsb / add bp,ax
     rel8(0xE2, "fs1")                          # loop
-    label("fs2")
-    b(0x52, 0xB0, ord("+"))                    # push dx / mov al,'+'
-    call("putc")
-    b(0x58); call("putw")                      # pop ax (sum) / call putw
-    b(0x58); call("putw")                      # pop ax (length) / call putw
+    rel8(0xEB, "fr1")
+    label("fr3")
+    b(0xB4, 0x3E, 0xCD, 0x21)                  # close
+    rel8(0xEB, "nof")
+    label("fr2")
+    b(0xB4, 0x3E, 0xCD, 0x21)                  # close
+    b(0xB0, ord("+")); call("putc")
+    b(0x89, 0xE8); call("putw")                # mov ax,bp (sum)
+    abs16(0xA1, target="lhi"); call("putw")    # mov ax,[lhi] (length, high word)
+    b(0x89, 0xF8); call("putw")                # mov ax,di (length, low word)
     rel8(0xEB, "fs3")
     label("nof")
     b(0xB0, ord("-")); call("putc")
@@ -247,11 +259,18 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     rel8(0xEB, "next")
     label("keep")
     b(0x89, 0xFD)                              # mov bp, di
+    abs16(0xFF, 0x06, target="nblk")           # inc word [nblk]
+    fl = BUF + FLUSH
+    b(0x81, 0xFF, fl & 0xFF, fl >> 8)          # cmp di, BUF+FLUSH
+    rel8(0x72, "nofl")                         # jb: not yet
+    call("flush")                              # write what's kept, start the buffer again
+    b(0xB0, ord("w")); call("putc")            # "w": written, send on
+    label("nofl")
     # The progress line on the PC's own screen (under CTTY its screen is otherwise quiet): bar and percentage.
-    b(0x1E, 0xB8, 0x00, 0xB8, 0x8E, 0xD8)      # push ds / mov ax,0B800h / mov ds,ax
-    b(0x89, 0xF8, 0x2D, BUF & 0xFF, BUF >> 8)  # mov ax,di / sub ax,BUF   (bytes kept)
+    abs16(0xA1, target="nblk")                 # mov ax,[nblk]
     b(0xB9, 100, 0x00, 0xF7, 0xE1)             # mov cx,100 / mul cx
-    b(0xB9, total & 0xFF, total >> 8, 0xF7, 0xF1)   # mov cx,total / div cx   (ax = percent)
+    b(0xB9, blocks & 0xFF, blocks >> 8, 0xF7, 0xF1)   # mov cx,blocks / div cx   (ax = percent)
+    b(0x1E, 0x50, 0xB8, 0x00, 0xB8, 0x8E, 0xD8, 0x58)  # push ds / push ax / mov ax,0B800h / mov ds,ax / pop ax
     b(0x3C, 99); rel8(0x76, "pb0"); b(0xB0, 99)     # cmp al,99 / jbe / mov al,99   (100% only shows as 99)
     label("pb0")
     b(0x50, 0xD0, 0xE8, 0x30, 0xED, 0x88, 0xC1)     # push ax / shr al,1 / xor ch,ch / mov cl,al  (cells)
@@ -271,23 +290,11 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
 
     # ---- "." : write the file
     label("done")
-    # Put the bottom row back as it was before the progress bar.
-    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
-    b(0xBE, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov si, SAVED_ROW
-    b(0xBF, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov di, row
-    b(0xB9, 80, 0x00, 0xF3, 0xA5, 0x07)        # mov cx,80 / rep movsw / pop es
+    call("restore")                            # the bottom row as it was before the progress bar
     abs16(0x80, 0x3E, target="kept"); b(0x01)  # cmp byte [kept],1
     rel8(0x74, "kept1")                        # the file stays as it is
-    b(0xB4, 0x3C, 0x31, 0xC9)                  # mov ah,3Ch / xor cx,cx  (create, normal attributes)
-    abs16(0xBA, target="name")                 # mov dx, name
-    b(0xCD, 0x21)
-    rel8(0x72, "fail")
-    b(0x89, 0xC3)                              # mov bx, ax (handle)
-    b(0x89, 0xE9)                              # mov cx, bp
-    b(0x81, 0xE9, BUF & 0xFF, BUF >> 8)        # sub cx, BUF (length)
-    b(0xBA, BUF & 0xFF, BUF >> 8)              # mov dx, BUF
-    b(0xB4, 0x40, 0xCD, 0x21)                  # write
-    rel8(0x72, "fail")
+    call("flush")                              # the rest (creates the file if nothing was written yet)
+    abs16(0x8B, 0x1E, target="hnd")            # mov bx,[hnd]
     b(0xB4, 0x3E, 0xCD, 0x21)                  # close
     label("kept1")
     b(0xB0, ord("!"))
@@ -303,6 +310,31 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     b(0xB8, 0x00, 0x4C, 0xCD, 0x21)            # mov ax,4C00h / int 21h
 
     # ---- subroutines
+    label("flush")                             # write BUF..bp to the file (created the first time); empty the buffer
+    abs16(0x83, 0x3E, target="hnd"); b(0x00)   # cmp word [hnd],0
+    rel8(0x75, "fl1")
+    b(0xB4, 0x3C, 0x31, 0xC9)                  # mov ah,3Ch / xor cx,cx  (create, normal attributes)
+    abs16(0xBA, target="name"); b(0xCD, 0x21)  # mov dx,name / int 21h
+    rel8(0x72, "ffail")
+    abs16(0xA3, target="hnd")                  # mov [hnd],ax
+    label("fl1")
+    abs16(0x8B, 0x1E, target="hnd")            # mov bx,[hnd]
+    b(0x89, 0xE9, 0x81, 0xE9, BUF & 0xFF, BUF >> 8)   # mov cx,bp / sub cx,BUF  (length)
+    b(0xBA, BUF & 0xFF, BUF >> 8, 0xB4, 0x40, 0xCD, 0x21)   # mov dx,BUF / mov ah,40h / int 21h  (write)
+    rel8(0x72, "ffail")
+    b(0x39, 0xC8)                              # cmp ax,cx   (all of it: else the disk is full)
+    rel8(0x75, "ffail")
+    b(0xBF, BUF & 0xFF, BUF >> 8, 0x89, 0xFD, 0xC3)   # mov di,BUF / mov bp,di / ret
+    label("ffail")
+    call("restore")
+    jmp("fail")
+
+    label("restore")                           # put the bottom row back as it was before the progress bar
+    b(0x06, 0xB8, 0x00, 0xB8, 0x8E, 0xC0)      # push es / mov ax,0B800h / mov es,ax
+    b(0xBE, SAVED_ROW & 0xFF, SAVED_ROW >> 8)  # mov si, SAVED_ROW
+    b(0xBF, (VIDEO_ROW * 160) & 0xFF, (VIDEO_ROW * 160) >> 8)   # mov di, row
+    b(0xB9, 80, 0x00, 0xF3, 0xA5, 0x07, 0xC3)  # mov cx,80 / rep movsw / pop es / ret
+
     label("getc")                              # al = next byte from the port; CF = ~5 s of nothing
     call("ticks"); abs16(0xA3, target="t0")
     label("gc1")
@@ -378,6 +410,9 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     label("orig"); b(0, 0)
     label("t0"); b(0, 0)
     label("kept"); b(0)
+    label("lhi"); b(0, 0)
+    label("hnd"); b(0, 0)
+    label("nblk"); b(0, 0)
     label("words"); code.extend(b"Installing COMrade\x00")
     label("zero"); code.extend(b" 0%\x00")
     label("name")
@@ -578,9 +613,6 @@ def _build(name: str, line: int, s1_lines: int, total: int = 0) -> list[str]:
         if len(l) > 126:
             raise LoaderError("loader line too long for COPY CON")
     return [l.decode("ascii") for l in out]
-
-
-MAX_PAYLOAD = 0xFE00 - BUF    # what fits in the .COM's segment above the buffer start
 
 
 def encode(data: bytes) -> str:

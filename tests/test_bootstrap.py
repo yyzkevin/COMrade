@@ -383,10 +383,11 @@ def test_loader_keeps_the_same_file_already_there():
         return await cpu.run(getc, lambda c: out.append(c)), cpu
     rc, cpu = asyncio.run(run())
     text = bytes(out)
-    m = re.search(rb"\+([A-P]{8})", text)
-    v = [c - 65 for c in m.group(1)]
-    assert (v[0] << 12 | v[1] << 8 | v[2] << 4 | v[3]) == sum(payload) & 0xFFFF
-    assert (v[4] << 12 | v[5] << 8 | v[6] << 4 | v[7]) == len(payload)
+    m = re.search(rb"\+([A-P]{12})", text)
+    v = 0
+    for c in m.group(1):
+        v = (v << 4) | (c - 65)
+    assert v >> 32 == sum(payload) & 0xFFFF and v & 0xFFFFFFFF == len(payload)
     assert rc == 0 and text.endswith(b"!") and bytes(fs["COMRADE.EXE"]) == payload
     assert bytes(cpu.video[24 * 160:25 * 160:2]).startswith(b"C:\\>CTTY COM1")
 
@@ -424,3 +425,101 @@ async def test_bootstrap_skips_the_transfer_when_the_same_file_is_there():
     finally:
         await cm.stop()
         await dos.close()
+
+
+def _run_loader_on_8086(payload: bytes, fs: dict, port_in: str):
+    from x86mini import Cpu
+    image = ("\r\n".join(printable.build(total=len(payload))) + "\r\n").encode()
+    dos_in, out = list("SAAM"), []
+
+    async def getc():
+        return ord(dos_in.pop(0))
+
+    async def run():
+        cpu = Cpu(image, fs)
+        cpu.rx = asyncio.Queue()
+        for c in port_in:
+            cpu.rx.put_nowait(ord(c))
+        return await cpu.run(getc, lambda c: out.append(c)), cpu
+    rc, cpu = asyncio.run(run())
+    return rc, cpu, bytes(out)
+
+
+def test_loader_takes_a_payload_bigger_than_its_segment():
+    """A 70 KB COMRADE.EXE: the loader writes the file every FLUSH bytes ("w" each time), so any size fits."""
+    import os
+    payload = os.urandom(70_824)
+    blocks = [payload[i:i + printable.BLOCK] for i in range(0, len(payload), printable.BLOCK)]
+    fs = {}
+    rc, cpu, text = _run_loader_on_8086(payload, fs, "Z" + "".join(printable.encode(b) + "#y" for b in blocks) + ".")
+    assert rc == 0 and text.endswith(b"!") and bytes(fs["COMRADE.EXE"]) == payload
+    assert text.count(b"w") == len(payload) // printable.FLUSH
+    assert all(n <= printable.FLUSH for n in cpu.writes)
+    pcts = [int(x[printable.PCT_COL:printable.PCT_COL + 2]) for x in cpu.row_shots]
+    assert pcts == sorted(pcts) and pcts[-1] == 99
+    assert bytes(cpu.video[24 * 160:25 * 160:2]).startswith(b"C:\\>CTTY COM1")
+
+
+def test_loader_reports_a_big_file_already_there():
+    import os, re
+    payload = os.urandom(70_000)
+    fs = {"COMRADE.EXE": bytearray(payload)}
+    rc, cpu, text = _run_loader_on_8086(payload, fs, "Zk")
+    v = 0
+    for c in re.search(rb"\+([A-P]{12})", text).group(1):
+        v = (v << 4) | (c - 65)
+    assert v >> 32 == sum(payload) & 0xFFFF and v & 0xFFFFFFFF == 70_000
+    assert rc == 0 and bytes(fs["COMRADE.EXE"]) == payload
+
+
+def test_loader_says_so_when_the_disk_fills_up():
+    import os
+    payload = os.urandom(40_000)
+    blocks = [payload[i:i + printable.BLOCK] for i in range(0, len(payload), printable.BLOCK)]
+
+    from x86mini import Cpu
+    orig = Cpu.__init__
+
+    def small_disk(self, *a, **k):
+        orig(self, *a, **k)
+        self.disk_room = 10_000
+    Cpu.__init__ = small_disk
+    try:
+        rc, cpu, text = _run_loader_on_8086(payload, {}, "Z" + "".join(printable.encode(b) + "#y" for b in blocks) + ".")
+    finally:
+        Cpu.__init__ = orig
+    assert text.endswith(b"?") and b"w" not in text
+    assert bytes(cpu.video[24 * 160:25 * 160:2]).startswith(b"C:\\>CTTY COM1")
+
+
+BIG = bytes(range(256)) * 280 + b"MZ big tail"        # 71,691 bytes: more than one segment
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_sends_a_70k_exe_with_the_loader():
+    cm, dos = await _console_link()
+    try:
+        res = await bootstrap.bootstrap(cm, BIG, window=8, agent_args="/B 9600", baud=9600)
+        assert res["method"] == "loader" and bytes(dos.fs["COMRADE.EXE"]) == BIG
+        assert "CLOAD.COM" not in dos.fs
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_with_debug_joins_parts_for_a_70k_exe():
+    cm, dos = await _console_link()
+    try:
+        res = await bootstrap.bootstrap(cm, BIG, window=8, method="debug")
+        assert res["method"] == "debug" and bytes(dos.fs["COMRADE.EXE"]) == BIG
+        assert not [n for n in dos.fs if n.startswith("COMRADE.B")]
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+def test_debug_parts():
+    parts = bootstrap.debug_parts(BIG)
+    assert [p for p, _ in parts] == ["COMRADE.B1", "COMRADE.B2"] and b"".join(d for _, d in parts) == BIG
+    assert bootstrap.debug_parts(EXE) == [("COMRADE.BIN", EXE)]
