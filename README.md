@@ -6,7 +6,7 @@ COMrade lets a modern AI coding agent drive an actual DOS PC the way a person wo
 
 It is two small pieces:
 
-- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~60 KB resident on a serial line, ~73 KB over TCP/IP, ~15 KB less of either without compression) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~46 KB resident on a serial line, ~60 KB over TCP/IP, ~68 KB both, ~14 KB more with compression, `/LZ`) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
 Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **118/118**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it. GitHub Actions rebuilds it with Open Watcom whenever the DOS source (`src/`, `build.sh`) changes on main and commits it back, so it always matches the source; pull requests get a test build.
@@ -27,7 +27,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved. Files can also stream **disk-to-disk** between the box and the bridge host (`file_read dest_path` / `file_write src_path`) without ever entering the model's context — verified end-to-end with a whole-file CRC-32 and retried on mismatch.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
-- **Squeezed for the wire.** Replies are LZSS-compressed (~3× on real output) because 115200 baud is the bottleneck, not the CPU.
+- **Squeezed for the wire, if you want.** With `/LZ` replies are LZSS-compressed (~3× on real output), worth it when 115200 baud is the bottleneck; it costs ~15 KB of memory, so it is off by default.
 - **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
 
 ### Example session
@@ -169,7 +169,7 @@ The agent defaults to COM1. Pick another port with `/com1`–`/com4` (standard r
 
 Running `COMRADE` again doesn't load a second copy. It re-arms the resident one: the UART, the interrupt mask and the serial rings are set up again, which brings the link back after a laptop suspend. The port, IRQ and speed stay as they were unless you give new ones; a different port or IRQ replaces the resident copy instead. `COMRADE /R` always replaces it, and `COMRADE /U` unloads it.
 
-The speed has a short form: `/b 57600` or `/b57600` is the same as `/baud 57600`. `/NOLZ` turns off compression of the replies, which saves about 15 KB of memory. COMRADE also does this by itself when there isn't enough memory for the compressor, for example when loaded into a small UMB with `LH`.
+The speed has a short form: `/b 57600` or `/b57600` is the same as `/baud 57600`. `/LZ` compresses the replies, about 3× faster screens and file reads on a serial line, for about 15 KB more memory. Without it (the default) replies go uncompressed; if there isn't enough memory for the compressor (in a small UMB with `LH`, say) COMRADE runs without it. The old `/NOLZ` is still accepted and does nothing.
 
 ### Over Ethernet (TCP/IP)
 
@@ -181,7 +181,7 @@ COMRADE has its own small TCP/IP stack (ARP, IPv4, ICMP echo, DHCP and one TCP c
 - **`COMRADE /connect /id K7P2QX`** — `/connect` with nothing after it means `syslop.ai:2323`.
 - **`COMRADE /S`** — what the resident copy's links are doing: its address, the bridge or gateway and whether it's connected, and whether the pairing code was accepted or refused (with the gateway's `ERROR:` line). The connection starts once COMRADE is resident, so run `/S` right after installing: it waits up to 20 s for the gateway's answer. Running plain `COMRADE` again shows the same.
 
-The address comes from DHCP unless you give one: `/ip 192.168.1.50 [/mask 255.255.255.0] [/gw 192.168.1.1]`. COMRADE finds the packet driver by searching interrupts 60h–80h; `/pkt 61` names one. If you give none of `/ip`, `/mask`, `/gw` and `/pkt` and the machine is set up for [mTCP](http://www.brutman.com/mTCP/), COMRADE takes `PACKETINT`, `IPADDR`, `NETMASK` and `GATEWAY` from the file `MTCPCFG` names — except an address mTCP's `DHCP` wrote there, which may have expired, so it asks DHCP afresh then. Any of those four options means the file is ignored. It prints the address it got. With `/listen` or `/connect` the serial link is off unless you also name a port (`COMRADE /com1 /listen 2001` runs both, ~80 KB); a serial-only COMRADE leaves the network code out of memory altogether. `/U` and `/R` work as for serial; running `COMRADE` again with no options leaves a network copy as it is.
+The address comes from DHCP unless you give one: `/ip 192.168.1.50 [/mask 255.255.255.0] [/gw 192.168.1.1]`. COMRADE finds the packet driver by searching interrupts 60h–80h; `/pkt 61` names one. If you give none of `/ip`, `/mask`, `/gw` and `/pkt` and the machine is set up for [mTCP](http://www.brutman.com/mTCP/), COMRADE takes `PACKETINT`, `IPADDR`, `NETMASK` and `GATEWAY` from the file `MTCPCFG` names — except an address mTCP's `DHCP` wrote there, which may have expired, so it asks DHCP afresh then. Any of those four options means the file is ignored. It prints the address it got. With `/listen` or `/connect` the serial link is off unless you also name a port (`COMRADE /com1 /listen 2001` runs both, ~68 KB); a serial-only COMRADE leaves the network code out of memory altogether. `/U` and `/R` work as for serial; running `COMRADE` again with no options leaves a network copy as it is.
 
 Common topologies:
 
