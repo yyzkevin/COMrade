@@ -711,6 +711,7 @@ int main( void )
                                   : " no name server (DHCP gave none: use /dns A.B.C.D); still trying.\n" );
     }
   }
+  resident_announce( );
   tsr_publish( psp, divisor );
 
   /* The compressor's workspace (tables + scratch) goes right after what is

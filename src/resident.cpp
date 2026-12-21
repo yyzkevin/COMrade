@@ -567,5 +567,11 @@ void resident_setup( unsigned psp )
   fileops_set_psp( psp );
   capture_install( );                             /* INT 29h console-stream capture */
   serial_hook_idle( );                            /* INT 28h hook for deferred file I/O */
-  if ( g_serial_on ) send_hello( 0 );             /* announce ourselves */
+}
+
+/* Announce ourselves on the serial line (once the network side, if any, has
+   its address: HELLO carries it). */
+void resident_announce( void )
+{
+  if ( g_serial_on ) send_hello( 0 );
 }

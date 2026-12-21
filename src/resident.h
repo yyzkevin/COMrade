@@ -3,7 +3,8 @@
 #define RESIDENT_H
 #include "types.h"
 
-void resident_setup( unsigned psp );   /* record our PSP + InDOS, send HELLO */
+void resident_setup( unsigned psp );
+void resident_announce( void );        /* HELLO on the serial line */   /* record our PSP + InDOS, send HELLO */
 
 #define RESIDENT_CBUF_BYTES  4300u      /* = OUTBUF_SZ in resident.cpp */
 void resident_set_cbuf( uint8_t __far *p );   /* LZSS scratch; 0 = no compression */
