@@ -340,7 +340,8 @@ class ConnectionManager:
                 for fut in self._pending.values():       # an outstanding PING won't be answered
                     if not fut.done():
                         fut.set_exception(ConnectionError("a plain DOS console is on the line"))
-            elif not self._poked and sum(32 <= b < 127 for b in data) >= 3:
+            elif not self._poked and sum(32 <= b < 127 for b in tail[-64:]) >= 3:
+                # (counted over what's come lately: a real PC echoes a byte or two at a time)
                 # Text but no prompt yet (e.g. DOS echoing our probe): ESC cancels the line and CR
                 # asks for a fresh prompt. Harmless to COMRADE, which ignores bytes outside frames.
                 self._poked = True
