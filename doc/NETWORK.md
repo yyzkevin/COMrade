@@ -7,6 +7,9 @@ config file reused, serial and TCP at once with each reply on the link its reque
 step. Build with Open Watcom (build.sh); test in QEMU (tests/qemu) before real hardware.
 
 ## 1. The install-over-the-cable loader can't carry a 70 KB COMRADE.EXE (blocker for merging)
+**Done.** The loader writes every 32 KB ("w"), reports a 32-bit length, counts blocks for the bar; DEBUG writes
+parts joined with COPY /B. MS-DOS 6.22 in QEMU: the real 73 KB EXE installed by the loader in 13 s, CRC verified.
+
 COMRADE.EXE is 70,824 bytes on this branch. The printable loader (comrade/printable.py, stage 2) collects the whole
 payload in one segment, from BUF (1000h) to FE00h: `printable.MAX_PAYLOAD` is 60,928 bytes, and bootstrap refuses
 anything bigger ("too big for the loader"). So after this branch merges, installing over `CTTY COM1` fails.
@@ -31,6 +34,9 @@ explicit segment addresses, or two files joined with COPY /B) and BX:CX set for 
 if it has a size limit.
 
 ## 2. Pairing with Syslop: `/ID`
+**Done** as below (a close within 10 s of the line waits a minute). QEMU: wrong code redialled every 60 s; right
+code through a gateway shim, e2e 22/22.
+
 Syslop's gateway (syslop.ai, plain TCP port 2323) matches a connection to a user's session by a pairing code shown
 on their page (six characters from ABCDEFGHJKLMNPQRSTUVWXYZ23456789; good only while that session runs). The first
 line on the connection says who it is, then the rest is the COMRADE byte stream, exactly as on a serial line:
@@ -44,11 +50,18 @@ line on the connection says who it is, then the rest is the COMRADE byte stream,
 - Test: the bridge's `--listen` with a small shim that expects and strips the line, or Syslop's gateway itself.
 
 ## 3. A host name for `/connect` (nice to have)
+**Done.** The query is resent from the stack's poll (so it keeps trying after going resident); DHCP's option 6,
+mTCP's NAMESERVER or `/dns`. The address is kept for redials (not re-resolved).
+
 `/connect` takes a dotted address. Resolve `/connect syslop.ai:2323` at install time: one DNS query (UDP 53 to the
 DNS server from DHCP or mTCP's NAMESERVER), A record only, in INIT_TEXT so the resident copy doesn't keep it.
 Re-resolve on redial only if it's cheap; otherwise keep the address.
 
 ## 4. The bridge: one machine, two routes
+**Done:** `listen:2001+serial:/dev/ttyUSB0@115200` (comrade/routes.py). A missed request goes again on serial at
+once; two misses in a row skip the network for 30 s. Every request prefers the network while it's up. QEMU: cable
+cut mid-read, finished over serial byte-exact.
+
 COMRADE already answers on whichever link a request came in on. The bridge should use both for one machine:
 - A machine spec with two endpoints (e.g. `serial:/dev/ttyUSB0@115200` plus `listen:2001`).
 - Send on TCP while it's up; if a request gets no answer in its timeout twice, mark TCP down, resend on serial, and
