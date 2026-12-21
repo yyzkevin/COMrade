@@ -360,3 +360,67 @@ async def test_loader_stays_at_the_console_speed_without_a_way_to_follow():
     finally:
         await cm.stop()
         await dos.close()
+
+
+def test_loader_keeps_the_same_file_already_there():
+    """COMRADE.EXE already on the PC: the loader reports its sum and length, and "k" keeps it untouched."""
+    import os, re
+    from x86mini import Cpu
+    payload = os.urandom(3000)
+    lines = printable.build(total=len(payload))
+    image = ("\r\n".join(lines) + "\r\n").encode()
+    fs = {"COMRADE.EXE": bytearray(payload)}
+    dos_in, out = list("SAAM"), []
+
+    async def getc():
+        return ord(dos_in.pop(0))
+
+    async def run():
+        cpu = Cpu(image, fs)
+        cpu.rx = asyncio.Queue()
+        for c in "Zk":
+            cpu.rx.put_nowait(ord(c))
+        return await cpu.run(getc, lambda c: out.append(c)), cpu
+    rc, cpu = asyncio.run(run())
+    text = bytes(out)
+    m = re.search(rb"\+([A-P]{8})", text)
+    v = [c - 65 for c in m.group(1)]
+    assert (v[0] << 12 | v[1] << 8 | v[2] << 4 | v[3]) == sum(payload) & 0xFFFF
+    assert (v[4] << 12 | v[5] << 8 | v[6] << 4 | v[7]) == len(payload)
+    assert rc == 0 and text.endswith(b"!") and bytes(fs["COMRADE.EXE"]) == payload
+    assert bytes(cpu.video[24 * 160:25 * 160:2]).startswith(b"C:\\>CTTY COM1")
+
+
+def test_loader_says_when_there_is_no_file():
+    import re
+    from x86mini import Cpu
+    lines = printable.build(total=100)
+    image = ("\r\n".join(lines) + "\r\n").encode()
+    out = []
+    dos_in = list("SAAM")
+
+    async def getc():
+        return ord(dos_in.pop(0))
+
+    async def run():
+        cpu = Cpu(image, {})
+        cpu.rx = asyncio.Queue()
+        for c in "Z" + printable.encode(b"x" * 100) + "#y.":
+            cpu.rx.put_nowait(ord(c))
+        return await cpu.run(getc, lambda c: out.append(c)), cpu
+    rc, cpu = asyncio.run(run())
+    assert bytes(out)[:2] == bytes([printable.READY]) + b"-" and bytes(cpu.fs["COMRADE.EXE"]) == b"x" * 100
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_skips_the_transfer_when_the_same_file_is_there():
+    cm, dos = await _console_link()
+    try:
+        dos.fs["COMRADE.EXE"] = bytearray(EXE)
+        res = await bootstrap.bootstrap(cm, EXE, window=8, agent_args="/B 9600", baud=9600)
+        assert res["method"] == "loader" and res.get("already_there")
+        assert bytes(dos.fs["COMRADE.EXE"]) == EXE and dos.loaded_with == "COMRADE /COM1 /B 9600"
+        assert not dos.cpu.row_shots                 # nothing was sent, so no progress line
+    finally:
+        await cm.stop()
+        await dos.close()

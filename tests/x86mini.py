@@ -320,7 +320,7 @@ class Cpu:
                 base = self.fetch(); al = self.r8(0); self.w8(4, al // base); self.w8(0, al % base); self.zf = al % base == 0
             elif op == 0x05:                     # add ax, imm16
                 v = r["ax"] + self.fetch16(); self.cf = v > 0xFFFF; r["ax"] = v & 0xFFFF; self.zf = r["ax"] == 0
-            elif op == 0x80:                     # cmp r8, imm8 (register form, /7)
+            elif op == 0x80 and self.mem[self.ip] >> 6 == 3:   # cmp r8, imm8 (register form, /7)
                 modrm = self.fetch()
                 if modrm >> 6 != 3 or (modrm >> 3) & 7 != 7:
                     raise Unsupported("80")
@@ -378,7 +378,7 @@ class Cpu:
                 self.w8(0, await self.port_in(r["dx"]))
             elif op == 0xEE:                     # out dx, al
                 self.port_out(r["dx"], self.r8(0))
-            elif op == 0x83:                     # add/sub r16, imm8 (register form)
+            elif op == 0x83 and self.mem[self.ip] >> 6 == 3:   # add/sub r16, imm8 (register form)
                 modrm = self.fetch(); n = self.REGS16[modrm & 7]; v = self.fetch()
                 v = v - 256 if v & 0x80 else v
                 if modrm >> 6 != 3 or (modrm >> 3) & 7 not in (0, 5):
@@ -423,6 +423,24 @@ class Cpu:
                 self.cf = False
             elif op == 0xF9:
                 self.cf = True
+            elif op == 0x9C:                     # pushf (just CF and ZF are kept)
+                r["sp"] = (r["sp"] - 2) & 0xFFFF; v = int(self.cf) | (int(self.zf) << 6)
+                self.mem[r["sp"]] = v & 0xFF; self.mem[r["sp"] + 1] = 0
+            elif op == 0x9D:                     # popf
+                v = self.mem[r["sp"]]; r["sp"] = (r["sp"] + 2) & 0xFFFF; self.cf = bool(v & 1); self.zf = bool(v & 0x40)
+            elif op == 0xC6 and self.mem[self.ip] == 0x06:   # mov byte [d16], imm8
+                self.fetch(); a = self.fetch16(); v = self.fetch()
+                if self.ds:
+                    raise Unsupported("C6 segment")
+                self.mem[a] = v
+            elif op == 0x80 and self.mem[self.ip] == 0x3E:   # cmp byte [d16], imm8
+                self.fetch(); a = self.fetch16(); b = self.fetch()
+                if self.ds:
+                    raise Unsupported("80 3E segment")
+                m = self.mem[a]; self.cf = m < b; self.zf = m == b
+            elif op == 0x83 and self.mem[self.ip] == 0x3E:   # cmp word [d16], imm8
+                self.fetch(); a = self.fetch16(); b = self.fetch(); b = b - 256 if b & 0x80 else b
+                m = self.rd16(a); self.cf = m < (b & 0xFFFF); self.zf = m == (b & 0xFFFF)
             elif op == 0xCD:
                 if self.fetch() != 0x21:
                     raise Unsupported("int")
@@ -444,6 +462,19 @@ class Cpu:
             h = 5 + len(self.handles)
             self.handles[h] = name.upper()
             r["ax"] = h; self.cf = False
+        elif ah == 0x3D:                    # open (to read)
+            name = bytes(self.mem[r["dx"]:self.mem.index(0, r["dx"])]).decode().upper()
+            if name not in self.fs:
+                r["ax"] = 2; self.cf = True
+            else:
+                h = 5 + len(self.handles) + 10
+                self.handles[h] = name; self.reads = getattr(self, 'reads', {}); self.reads[h] = 0
+                r["ax"] = h; self.cf = False
+        elif ah == 0x3F:                    # read
+            data = self.fs[self.handles[r["bx"]]]; at = self.reads[r["bx"]]
+            chunk = bytes(data[at:at + r["cx"]]); self.reads[r["bx"]] = at + len(chunk)
+            self.mem[r["dx"]:r["dx"] + len(chunk)] = chunk
+            r["ax"] = len(chunk); self.cf = False
         elif ah == 0x40:
             self.fs[self.handles[r["bx"]]].extend(self.mem[r["dx"]:r["dx"] + r["cx"]])
             r["ax"] = r["cx"]; self.cf = False
