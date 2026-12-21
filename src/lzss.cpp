@@ -22,7 +22,7 @@
 #define MAXIN     4300u           /* largest payload we compress (one frame) */
 
 /* The tables live outside the static data (agent.cpp places them above it,
-   or leaves them out with /NOLZ); until they are set, nothing is compressed. */
+   or leaves them out without /LZ); until they are set, nothing is compressed. */
 static int __far *g_head = 0;     /* [HSIZE] last position with a given hash */
 static int __far *g_prev = 0;     /* [MAXIN] chain: previous position, same hash */
 

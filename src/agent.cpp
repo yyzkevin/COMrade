@@ -21,7 +21,8 @@
                                          MTCPCFG file), if there is one
      COMRADE ... /R                      replace the resident copy
      COMRADE /U                          unload the resident copy
-     COMRADE ... /NOLZ                   no compression (~15 KB less memory)
+     COMRADE ... /LZ                     compress replies (~15 KB more memory;
+                                         worth it on a slow serial line)
      /b N, /bN, /b:N, /baudN             same as /baud N
      COMRADE /?                          help
    Defaults: COM1, 115200 baud, 8N1.  /comN picks the standard address + IRQ
@@ -242,7 +243,7 @@ static void usage( void )
        "  already resident: re-arm it, no new copy; port and speed stay\r\n"
        "           as they were unless given\r\n"
        "  /b N     short for /baud N; /b57600 and /b:57600 work too\r\n"
-       "  /NOLZ    no compression, ~15 KB less memory\r\n"
+       "  /LZ      compress replies: faster on serial, ~15 KB more memory\r\n"
        "  /R  replace the resident copy   /U  unload it   /S  show its links\r\n"
        "  defaults: COM1, 115200 baud, 8N1\r\n"
        "  TCP over a packet driver (serial off unless a port is given):\r\n"
@@ -484,7 +485,7 @@ int main( void )
   uint16_t      divisor;
   const char   *q;
   int           i, e;
-  int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 0, status = 0;
+  int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 1, status = 0;
   int           serial = 1, net = 0, addrSet = 0;
   unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
@@ -587,7 +588,8 @@ int main( void )
     else if ( opt_is( a, "/u", 1 ) ) unload = 1;
     else if ( opt_is( a, "/r", 1 ) ) replace = 1;
     else if ( opt_is( a, "/s", 1 ) ) status = 1;
-    else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;
+    else if ( opt_is( a, "/lz", 1 ) ) nolz = 0;
+    else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;        /* the old default's off switch: still taken */
     else if ( opt_is( a, "/?", 1 ) || opt_is( a, "-h", 1 ) ) { usage( ); return 0; }
     else {
       say( "COMRADE: unknown option '%s'\n", a );
@@ -771,7 +773,7 @@ int main( void )
   tsr_publish( psp, divisor );
 
   /* The compressor's workspace (tables + scratch) goes right after what is
-     kept, in the same block (grown if need be), unless /NOLZ. */
+     kept, in the same block (grown if need be), with /LZ. */
   lzseg   = keep;
   lzparas = ( LZSS_TABLE_BYTES + RESIDENT_CBUF_BYTES + 15u ) / 16u;
   tsr_free_install_blocks( psp );     /* first: they may sit right above us */
@@ -783,7 +785,7 @@ int main( void )
   }
   paras = lzseg - psp + ( nolz ? 0 : lzparas );
   say( "COMRADE resident (~%u KB%s).", (unsigned)( ( paras + 63 ) / 64 ),
-       nolz ? ", no compression" : "" );
+       nolz ? "" : ", compressing replies" );
   if ( serial && !net ) say( " Listening on %Xh IRQ %d.", base, irq );
   say( "\n" );
   if ( net ) {
