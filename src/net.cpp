@@ -204,6 +204,9 @@ static void arp_in( const uint8_t __far *f, unsigned len )
     arp_learn( spa, a + 8 );
     if ( g16( a + 6 ) == 1 ) arp_send( 2, a + 8, spa );
   } else if ( arp_find( spa ) ) arp_learn( spa, a + 8 );          /* refresh */
+  else if ( g16( a + 6 ) == 2 && spa == arp_last_ip && !_fmemcmp( a + 18, mac, 6 ) )
+    arp_learn( spa, a + 8 );     /* the answer we asked for, sent to our MAC: take it even if its target
+                                    IP is wrong (a Wi-Fi bridge's ARP was seen with it byte-swapped) */
 }
 
 /* ------------------------------------------------------------ IPv4 */
