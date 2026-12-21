@@ -71,16 +71,48 @@ COMRADE already answers on whichever link a request came in on. The bridge shoul
 - Test: QEMU with COM1 on a socket and an NE2000 (`-netdev user,... -device ne2k_isa`), COMRADE `/com1 /connect`,
   drop the network mid-transfer and check it finishes over serial.
 
-## 5. Syslop side (done or simple once the above lands)
-Done already in Syslop:
-- The gateway: `SYSLOP <code> LINK <via>` relays the stream into the session's retro-relay, so the PC is COMrade
-  machine `retro` there; `SYSLOP <code> PUT NAME` uploads a file; HTTP port 8023 `GET /<code>/<NAME>` downloads
-  from the sandbox's ~/work/dos (mTCP's HTGET can fetch COMRADE.EXE that way, so a PC with only a network card
-  needs no cable at all).
-- The page's retro PC box shows the code and the commands; `netlink` in the sandbox prints them.
-To do there after this branch merges: show `COMRADE /connect <gateway>:2323 /ID <code>` in the box and in netlink;
-put COMRADE.EXE in ~/work/dos for HTGET; rebuild the sandbox images; and, after step 4, let retro-relay take a second
-route for the same machine (today one link at a time: a network link is refused while Web Serial is connected).
+## 5. Syslop side
+**Done in Syslop (deployed).** COMrade itself stays a standalone MCP server: nothing below needs COMrade to know
+about Syslop. `/ID` is optional and the gateway line is just a first line on the connection, so any relay of the
+user's own can do the same, and a bridge with `--listen` needs none of it.
+
+- **The retro PC's box on the page** shows the session's pairing code and both ways in: the serial cable (Web
+  Serial, the default) and the network: `COMRADE /connect syslop.ai:2323 /ID <code>` (with `/COMn` added for both),
+  and `HTGET -o COMRADE.EXE http://syslop.ai/comrade.exe` to get the agent onto a PC with only a network card.
+- **http://syslop.ai/comrade.exe**, plain HTTP on port 80 (DOS has no TLS) as well as HTTPS: Syslop serves
+  `dist/COMRADE.EXE` from this repository, from the branch set in its admin Settings (main by default; set it to
+  agent-tcp to test this branch before it merges). Checked again every 10 minutes. Keep `dist/COMRADE.EXE` a clean
+  build of the branch's source: whatever is there is what users download.
+- **Both routes for one machine.** The gateway no longer turns a network link away while the page's Web Serial is
+  up. Each route has its own relay in the sandbox (Web Serial on port 47802, the network on 47803), and the sandbox's
+  bridge gets machine `retro=tcp:127.0.0.1:47803+rfc2217:127.0.0.1:47802` when it has routes.py (DualLink: the network
+  first). Either route can be down at the start; DualLink picks up whichever is there.
+- **Health checks on both links at once.** While no tool holds a route, its relay checks COMRADE itself every 15 s
+  (PING, then a screen read; every second or two with the tile's Live view on). With both routes linked, the PC can
+  get those on the serial link and the network link at the same moment. COMRADE should answer both (each on its
+  own link); worth a test with both links busy, e.g. a big file_read on TCP while the serial link PINGs.
+- **Stepping up from the cable** (Syslop's retro-network skill): with COMRADE answering on the cable, a co-sysop
+  loads the packet driver, then runs, through COMRADE itself (`comrade_run_command`):
+  `COMRADE /R /COM1 /B <the cable's speed> /connect syslop.ai:2323 /ID <code>`, expects the answer may not come back
+  (the serial link restarts while COMRADE replaces itself), waits ~20 s and checks both routes. If neither answers
+  within a minute it asks the user to type the line.
+
+### Asked of COMrade (for Syslop, in order)
+1. **`COMRADE /R` run through COMRADE's own run_command, over the serial link.** Does it work at all (the resident
+   copy is the one running the command), and what does the bridge see: the command's answer, a timeout, the link
+   dropping and HELLO again? Does the serial link come back at `/B` given, and the network link come up? Test in QEMU
+   (COM1 on a socket + NE2000, `/com1` only at first, then `/R /com1 /connect`) and on the PC110. If it can't be made
+   clean, a better shape would be one tool, e.g. `comrade_net_up(machine, connect=..., id=..., ip=...)`, or an op
+   that loads the network side into the running copy, so the serial link never drops.
+2. **Telling a network build from an older one** without running it: HELLO (or `COMRADE /?`) saying whether the
+   network code is in this build, and, when it's up, the link's state (address, connected to what). Syslop's skill
+   now checks `COMRADE /?` for `/connect`.
+3. **A test against the real gateway** (step "Not tested yet" below). It needs TCP 2323 (and 8023 for the file lane)
+   open on Syslop's host. Get a code by starting a session on syslop.ai and opening "Your retro PC"; then
+   `COMRADE /connect syslop.ai:2323 /ID <code>`: the box turns into "Network · comrade" with the PC's screen. Also try
+   `/com1` with Web Serial connected on the page (both routes; the box shows "+ Network"), a wrong code (one
+   `ERROR: unknown or expired code` line, then a close), and ending the session while linked (the gateway closes the
+   link; COMRADE should back off as for a wrong code, since the code no longer works).
 
 ## Where this branch stands (for checking it, and for the Syslop side)
 Built and pushed: `dist/COMRADE.EXE` is the clean build of the last source commit.
