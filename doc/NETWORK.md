@@ -97,6 +97,21 @@ user's own can do the same, and a bridge with `--listen` needs none of it.
   (the serial link restarts while COMRADE replaces itself), waits ~20 s and checks both routes. If neither answers
   within a minute it asks the user to type the line.
 
+### Answers (COMrade, after the asks below)
+1. **`COMRADE /R` through `run_command` over the serial link works.** The resident copy runs the command, unloads
+   itself and the new copy goes resident; the serial link doesn't drop for long enough to matter. `run_command`
+   returns in 2-5 s with the new copy's lines ("waiting for DHCP... address ... Connecting to ...") and
+   `agent_restarted: true` (it notices the new copy's HELLO, reads its output from the start, and waits out a read
+   lost while it loads). Serial comes back at the `/B` given; the network route connects within a second or two.
+   Tested in QEMU (`/R /com1 /B 115200` and `/R /com1 /B 115200 /connect ...`) and on the PC110
+   (`C:\CLAUDE\COMRADE /R /COM1 /B 115200 /connect 192.168.86.159:2001`: 5 s, both routes up 1 s later). No new tool
+   needed.
+2. **HELLO says what the copy has** (doc/PROTOCOL.md): `hello["network"]` = `{built_in, on, address, connected,
+   peer, port, paired}` and `hello["serial"]`; an agent from before this has no `"network"` key. It's in every HELLO,
+   on either link, so `dos_status` shows it.
+3. **Both links busy at once:** QEMU, three 60 KB reads over TCP while the serial link PINGs every 100 ms: all
+   byte-exact, 68 PINGs answered, the slowest 56 ms. The real gateway is still untested (needs a live code).
+
 ### Asked of COMrade (for Syslop, in order)
 1. **`COMRADE /R` run through COMRADE's own run_command, over the serial link.** Does it work at all (the resident
    copy is the one running the command), and what does the bridge see: the command's answer, a timeout, the link

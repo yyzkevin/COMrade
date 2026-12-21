@@ -114,6 +114,13 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   the build tag `COMRADE/<git-hash>[-dirty].<UTC>` (stamped by `build.sh`); the
   host's `check_update` extracts the same string from a `COMRADE.EXE` on disk to
   decide whether the running agent is up to date.
+  Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
+  bridges stop reading at `machine`; an older agent ends there). flags: 1 the
+  network code is in this build, 2 the network link is on, 4 the serial link is
+  on, 8 TCP connected, 16 a pairing code (`/ID`) set. `ip` is ours, `peer` the
+  address `/connect` dials (0 while listening, or before a host name is looked
+  up), `port` ours (`/listen`) or the peer's. The bridge shows them as
+  `hello["network"]` and `hello["serial"]`.
 - **SCREEN_GET** → *(empty)*.
 - **SCREEN_DATA** `mode:1 | cols:1 | rows:1 | curCol:1 | curRow:1 | curVis:1 |
   cells[cols*rows × (char:1, attr:1)]` — a B800 snapshot of the live screen.
