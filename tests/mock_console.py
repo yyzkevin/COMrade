@@ -15,11 +15,21 @@ import re
 
 from comrade import protocol
 from mock_dos import MockDos
+from x86mini import Cpu
 
 
 class MockConsoleDos(MockDos):
-    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, **kw):
+    def __init__(self, *a, has_debug: bool = True, drop_every: int = 0, drop_at=(), prompt: str = "C:\\>",
+                 copycon_reads_keyboard: bool = False, copy_com: bool = True, max_baud: int = 0, **kw):
         super().__init__(*a, **kw)
+        self.copy_com = copy_com                       # False: this DOS can't COPY from a COM port
+        self.max_baud = max_baud                       # faster than this, a running program loses bytes
+        self.cpu = None
+        self.copycon_reads_keyboard = copycon_reads_keyboard   # real MS-DOS: CTTY doesn't reach COPY CON
+        self.prompt_text = prompt        # "C:\\>" ($P$G) or a bare "A>" (older DOS with PROMPT unset)
+        self.drop_at = set(drop_at)      # test hook: lose these received bytes (by count)
+        self.prog_in: asyncio.Queue | None = None
+        self.programs_run: list[str] = []
         self.has_debug = has_debug
         self.drop_every = drop_every     # test hook: lose every Nth received byte (like a UART overrun)
         self.mode = "command"            # command | debug | copycon | agent
@@ -52,6 +62,25 @@ class MockConsoleDos(MockDos):
                     self.received += 1
                     if self.drop_every and self.received % self.drop_every == 0:
                         continue
+                    if self.received in self.drop_at:
+                        continue
+                    if self.mode == "program":
+                        cpu = self.cpu
+                        if (self.max_baud and cpu and 115200 // max(1, cpu.divisor) > self.max_baud
+                                and self.received % 5 == 0):
+                            continue                        # too fast for this PC: a byte lost now and then
+                        self.prog_in.put_nowait(b)          # a running .COM reads stdin itself (no echo)
+                        continue
+                    if self.mode == "copycom":              # COPY COMn reads the port raw: no echo, Ctrl-Z ends it
+                        if b == 0x1A:
+                            self.fs[self.copy_target] = bytearray(self.copy_raw)
+                            self.mode = "command"
+                            self._out("        1 file(s) copied\r\n\r\n")
+                            self._prompt()
+                            await self._writer.drain()
+                        else:
+                            self.copy_raw.append(b)
+                        continue
                     await self._key(b)
                     if self.mode == "agent":
                         break
@@ -64,9 +93,11 @@ class MockConsoleDos(MockDos):
         self._writer.write(text.encode("latin-1"))
 
     def _prompt(self):
-        self._out("-" if self.mode == "debug" else ("" if self.mode == "copycon" else "C:\\>"))
+        self._out("-" if self.mode == "debug" else ("" if self.mode in ("copycon", "copycom") else self.prompt_text))
 
     async def _key(self, b: int):
+        if self.mode == "copycon" and self.copycon_reads_keyboard:
+            return                                     # COPY CON is reading the keyboard: the serial line is ignored
         if b == 0x1B:                                  # ESC: drop the line
             self.line.clear()
             self._out("\\\r\n")
@@ -141,6 +172,45 @@ class MockConsoleDos(MockDos):
             self.copy_target = m.group(1)
             self.copy_lines = []
             return
+        m = re.fullmatch(r"ECHO (.*?)(>>?)(\S+)", cmd, re.I)
+        if m:
+            name = m.group(3).upper()
+            data = (m.group(1) + "\r\n").encode("latin-1")
+            if m.group(2) == ">>" and name in self.fs:
+                self.fs[name] += data
+            else:
+                self.fs[name] = bytearray(data)
+            return
+        m = re.fullmatch(r"COPY COM(\d) (\S+)", up)
+        if m and not self.copy_com:
+            self._out("Invalid parameter\r\n")
+            return
+        if m:
+            self.mode = "copycom"
+            self.copy_target = m.group(2)
+            self.copy_raw = bytearray()
+            return
+        m = re.fullmatch(r"DIR (\S+)", up)
+        if m:
+            name = m.group(1)
+            if name not in self.fs:
+                self._out("File not found\r\n")
+                return
+            base, _, ext = name.partition(".")
+            self._out(f"\r\n {base:<8} {ext:<3} {len(self.fs[name]):>9,} 12-20-26  11:50a\r\n"
+                      f"        1 file(s)  {len(self.fs[name]):>9,} bytes\r\n")
+            return
+        m = re.fullmatch(r"DEL (\S+)", up)
+        if m:
+            self.fs.pop(m.group(1), None)
+            return
+        if up + ".COM" in self.fs:                     # run a .COM: the test x86 runs it on our stdin/stdout
+            self.programs_run.append(up)
+            self.mode = "program"
+            self.prog_in = asyncio.Queue()
+            image = bytes(self.fs[up + ".COM"])
+            asyncio.ensure_future(self._run_program(image))
+            return
         bat = up + ".BAT"
         if bat in self.fs:
             for line in self.fs[bat].decode().splitlines():
@@ -154,6 +224,23 @@ class MockConsoleDos(MockDos):
                         self.cols, self.rows, self.chunk_max, self.machine))
             return
         self._out("Bad command or file name\r\n")
+
+    async def _run_program(self, image: bytes):
+        async def getc():
+            return await self.prog_in.get()
+
+        def putc(c):
+            self._writer.write(bytes([c]))
+        try:
+            self.cpu = Cpu(image, self.fs)
+            self.cpu.rx = self.prog_in
+            await self.cpu.run(getc, putc)
+        except Exception as exc:  # noqa: BLE001 — a crash in the loader shows as DOS output, like a hang would
+            self._out(f"\r\n[program crashed: {exc}]\r\n")
+        self.mode = "command"
+        self._out("\r\n")
+        self._prompt()
+        await self._writer.drain()
 
     def _debug(self, text: str) -> bool:
         """Run one DEBUG command; False if DEBUG is now waiting for a register value."""

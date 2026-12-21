@@ -109,7 +109,10 @@ def _tune_socket(writer: asyncio.StreamWriter):
 
 # A bare DOS prompt on the line ("C:\\>", "A:\\DOS>") means the box's console has been redirected
 # to the serial port with CTTY instead of COMRADE running there.
-PROMPT_RE = re.compile(rb"[A-Za-z]:\\[^\r\n>]{0,64}>\s*$")
+# A COMMAND.COM prompt at the end of the text: "C:\>" / "A:\GAMES>" ($P$G, the MS-DOS 6 default), or a bare
+# "A>" at the start of a line (the default before DOS 6, when PROMPT isn't set).
+PROMPT_PATTERN = rb"(?:[A-Za-z]:\\[^\r\n>]{0,64}|(?:^|(?<=[\r\n]))[A-Za-z])>\s*$"
+PROMPT_RE = re.compile(PROMPT_PATTERN)
 CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap reads its echoes from here)
 
 
@@ -197,6 +200,26 @@ class ConnectionManager:
                 return
             if await self._connect_attempt():
                 return
+
+    def can_set_speed(self) -> bool:
+        """True if this link's speed can be changed from here (a serial port, or an RFC 2217 server)."""
+        w = self._writer
+        return w is not None and (hasattr(w, "set_baud")
+                                  or getattr(getattr(w, "transport", None), "serial", None) is not None)
+
+    async def set_speed(self, baud: int) -> bool:
+        """Move our end of the line to `baud`. False if this link can't."""
+        w = self._writer
+        if w is None:
+            return False
+        if hasattr(w, "set_baud"):
+            await w.set_baud(baud)
+            return True
+        ser = getattr(getattr(w, "transport", None), "serial", None)
+        if ser is not None:
+            ser.baudrate = baud
+            return True
+        return False
 
     async def stop(self):
         self._closing = True

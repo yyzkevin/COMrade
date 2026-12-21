@@ -9,7 +9,7 @@ It is two small pieces:
 - **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~60 KB resident on a serial line, ~72 KB over TCP/IP, ~15 KB less of either without compression) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
-Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **97/97**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it.
+Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **118/118**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it. GitHub Actions rebuilds it with Open Watcom whenever the DOS source (`src/`, `build.sh`) changes on main and commits it back, so it always matches the source; pull requests get a test build.
 
 ---
 
@@ -104,7 +104,7 @@ python3 -m venv .venv
 . ./env.sh && ./build.sh                # -> dist/COMRADE.EXE
 
 # run the suites:
-.venv/bin/pytest tests/                 # 78 passing
+.venv/bin/pytest tests/                 # 99 passing
 DOS=msdos ./tests/qemu/run-bridge-test.sh   # real MS-DOS 6.22 under QEMU, 22 checks
 ```
 
@@ -221,19 +221,27 @@ python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:
 
 ## Getting COMRADE onto a box with nothing but a serial cable
 
-No floppy, no network, no way to copy files over? If the box has DOS's `DEBUG` (MS-DOS 2-6.22, PC DOS,
-Windows 9x and FreeDOS all do), COMRADE can install itself through the DOS console:
+No floppy, no network, no way to copy files over? COMRADE can install itself through the DOS console, on any DOS:
 
 1. Connect the bridge to the box's serial port as usual.
 2. On the DOS box, send its console to that port: `MODE COM1:9600,N,8,1` then `CTTY COM1` (your port; the
    speed must match the bridge's `--baud` or `@BAUD`).
 3. `machines_list` now shows the machine in `console` mode. Ask the agent to run `bootstrap_agent`.
 
-The bridge types the EXE in as a DEBUG script, checking DOS's echo of every character (a lost byte is noticed
-and its line retyped), renames it to `COMRADE.EXE`, then writes and runs a two-line `CGO.BAT` that hands the
-console back to the keyboard (`CTTY CON`) and loads `COMRADE /COMn` on the same port. COMRADE says HELLO and
-every tool works. A 32 KB EXE is about 100,000 typed characters, so allow a few minutes at 9600 baud. The EXE
-it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the package.
+The bridge sends a ~2.4 KB loader with `COPY COM1 CLOAD.COM`: DOS reads the port itself, raw, until a Ctrl-Z (about
+10 s at DOS's own 2400 baud, so `MODE` isn't needed). It's 8086 machine code made only of printable characters
+(`comrade/printable.py`) that patches the rest of itself in memory. DIR checks its size, and a short file is sent
+again with gaps between the bytes. Then the loader drives the 8250 itself: with `speed` (and a link whose speed can
+change: a serial port, or `rfc2217:HOST:PORT` such as ser2net) it moves the PC's port to that speed, the bridge
+follows, and COMRADE.EXE comes across in blocks of 512 bytes as letters, each answered with its sum and length; a
+bad block is sent again, two in a row step one speed down, and if the line goes quiet the loader goes back to the
+console's speed. Seconds at 115200 instead of minutes at 2400. A bar on the PC's own screen shows the progress.
+If the loader can't run, the bridge types the EXE in as a DEBUG script, and without DEBUG it tries `COPY CON`,
+which only works where COPY CON reads the serial console: on real MS-DOS, CTTY moves only the standard handles,
+so COPY CON still reads the PC's keyboard. Every typed character is checked against DOS's echo. Then a two-line `CGO.BAT`, written with ECHO, hands the console back to the
+keyboard (`CTTY CON`) and loads `COMRADE /COMn /B <speed>` on the same port. COMRADE says HELLO, and the bridge checks the
+installed file's CRC. The EXE it installs is `$COMRADE_EXE` if set, otherwise `dist/COMRADE.EXE` next to the
+package.
 
 While a bare DOS prompt is on the line, the bridge stops sending its PING probes (they would be typed at the
 prompt), and `dos_status` says so.

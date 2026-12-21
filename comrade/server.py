@@ -103,7 +103,7 @@ class Machine:
 
     def endpoint(self) -> str:
         sp = self.spec
-        if sp["transport"] in ("tcp", "listen"):
+        if sp["transport"] in ("tcp", "listen", "rfc2217"):
             return f"{sp['transport']}:{sp['host']}:{sp['port']}"
         return f"serial:{sp['device']}@{sp['baud']}"
 
@@ -111,8 +111,10 @@ class Machine:
         """A stable id for the physical link, so the lock is shared only between
         sessions pointed at the SAME box (the speed is not part of it)."""
         sp = self.spec
-        if sp["transport"] in ("tcp", "listen"):
-            return f"{sp['transport']}:{sp['host']}:{sp['port']}"
+        if sp["transport"] == "listen":
+            return f"listen:{sp['host']}:{sp['port']}"
+        if sp["transport"] in ("tcp", "rfc2217"):
+            return f"tcp:{sp['host']}:{sp['port']}"
         dev = sp.get("device") or ""
         try:
             dev = os.path.realpath(dev)      # collapse by-id symlinks onto /dev/ttyUSBn
@@ -128,6 +130,9 @@ class Machine:
             if self.listener is None:
                 self.listener = await Listener(sp["host"], sp["port"]).start()
             return await self.listener.open_stream()
+        if sp["transport"] == "rfc2217":
+            from .rfc2217 import open_rfc2217
+            return await open_rfc2217(sp["host"], sp["port"])
         try:
             import serial_asyncio  # pyserial-asyncio, only needed for real hardware
         except ImportError as exc:
@@ -299,6 +304,7 @@ _state: dict = {"started": False, "cm": None}   # "cm": a single injected link (
 
 def parse_endpoint(text: str, baud: int = 115200) -> dict:
     """'tcp:HOST:PORT', 'HOST:PORT', 'listen:[HOST:]PORT' (wait for COMRADE /connect),
+    'rfc2217:HOST:PORT' (a serial server whose speed can be changed: RFC 2217, as ser2net speaks it),
     'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3')."""
     t = text.strip()
     if t.startswith("listen:"):
@@ -306,7 +312,10 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
         if not port.isdigit():
             raise ValueError(f"can't read endpoint {text!r}: use listen:[HOST:]PORT")
         return {"transport": "listen", "host": host.strip("[]") or "0.0.0.0", "port": int(port)}
-    if t.startswith("tcp:"):
+    rfc = t.startswith("rfc2217:") or t.startswith("rfc2217://")
+    if rfc:
+        t = t.split(":", 1)[1].lstrip("/")
+    elif t.startswith("tcp:"):
         t = t[4:]
     elif t.startswith("serial:") or t.startswith("/dev/") or t.upper().startswith("COM"):
         dev = t[7:] if t.startswith("serial:") else t
@@ -317,7 +326,7 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
     host, _, port = t.rpartition(":")
     if not host or not port.isdigit():
         raise ValueError(f"can't read endpoint {text!r}: use tcp:HOST:PORT or serial:DEVICE[@BAUD]")
-    return {"transport": "tcp", "host": host.strip("[]"), "port": int(port)}
+    return {"transport": "rfc2217" if rfc else "tcp", "host": host.strip("[]"), "port": int(port)}
 
 
 def _machine(machine: str | None = None) -> Machine:
@@ -406,7 +415,7 @@ def bundled_exe() -> str | None:
 async def _lifespan(_server: FastMCP):
     _state["started"] = True
     specs = dict(MACHINES)
-    if not specs:
+    if not specs and not CONFIG.get("no_default"):
         specs[DEFAULT_NAME] = {k: CONFIG[k] for k in ("transport", "host", "port", "device", "baud")}
     for name, spec in specs.items():
         await _add_machine(name, spec)
@@ -475,7 +484,8 @@ async def machines_list() -> dict:
 @mcp.tool(name="machine_add",
           description="Connect to another DOS machine. endpoint is tcp:HOST:PORT (an emulator's COM "
                       "port, a ser2net/Wi-Fi serial relay, an agent started with COMRADE /listen PORT), "
-                      "listen:[HOST:]PORT (wait for an agent started with COMRADE /connect) or "
+                      "listen:[HOST:]PORT (wait for an agent started with COMRADE /connect), rfc2217:HOST:PORT "
+                      "(a serial server whose speed can be changed, e.g. ser2net) or "
                       "serial:DEVICE[@BAUD] (e.g. serial:/dev/ttyUSB0@115200). The link comes up in the background and "
                       "reconnects by itself; check it with machines_list. If another session "
                       "owns that link, the machine is added parked (see link_toggle).")
@@ -574,18 +584,24 @@ async def link_release(machine: MachineArg = None) -> dict:
 @mcp.tool(name="bootstrap_agent",
           description="Install and start COMRADE.EXE on a DOS machine that only has a plain DOS "
                       "prompt on its serial port -- no disk or network access needed. First, on "
-                      "the DOS machine: MODE COM1:9600,N,8,1 then CTTY COM1 (your port and speed; "
-                      "the bridge's link must use the same speed). machines_list then shows the "
-                      "machine in 'console' mode. This types the EXE in with DEBUG (checking every "
-                      "echoed character), renames it to COMRADE.EXE, and runs a batch file that "
-                      "gives the console back to the keyboard (CTTY CON) and loads COMRADE on the "
-                      "same port. A 32 KB EXE is about 100,000 typed characters of hex, so it takes "
-                      "a few minutes at 9600 baud. Needs DEBUG on the DOS machine (MS-DOS, PC DOS, "
-                      "FreeDOS, Windows 9x all have it).")
+                      "the DOS machine: CTTY COM1 (its port; DOS runs it at 2400 baud unless MODE set "
+                      "another speed: pass that as `baud`, and the bridge's link must be at it too). "
+                      "machines_list then shows the machine in 'console' mode. By default "
+                      "(method='auto') it sends a ~2.4 KB printable loader with COPY COMn (DOS reads "
+                      "the port itself: no DEBUG needed, and it works on real MS-DOS, where COPY CON "
+                      "reads the keyboard; ~10 s at 2400), runs it, and sends the EXE to it in checked "
+                      "blocks. With `speed` (e.g. 115200) and a link whose speed can be changed (a "
+                      "serial port, or rfc2217:HOST:PORT) the loader moves the PC's port to that speed "
+                      "for the transfer (seconds instead of minutes), stepping down if blocks keep "
+                      "failing; COMRADE then runs at the speed it ended at. If the loader can't run it "
+                      "types the EXE in with DEBUG (slow), and without DEBUG it tries COPY CON "
+                      "(method='loader' or 'debug' forces one). Then a batch file gives the console back "
+                      "to the keyboard (CTTY CON) and loads COMRADE on the same port. Writes COMRADE.EXE "
+                      "and CGO.BAT in `directory` (default: the current one), which must be writable.")
 @_box_op(critical=True)
 async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: str = "",
                           agent_args: str = "", host_path: str | None = None,
-                          window: int = 4) -> dict:
+                          window: int = 4, method: str = "auto", baud: int = 0, speed: int = 0) -> dict:
     cm = _cm(machine)
     m = _machine(machine)
     path = host_path or bundled_exe()
@@ -595,12 +611,20 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
         exe = f.read()
     if not 1 <= com <= 4:
         raise ValueError("com is 1-4")
+    if method not in ("auto", "loader", "debug"):
+        raise ValueError("method is auto, loader or debug")
+    # The console's speed now: what the caller says, else a serial link's own, else DOS's default (2400).
+    console = baud or (m.spec["baud"] if m.spec["transport"] == "serial" else 2400)
+    can = cm.can_set_speed()
+    if can and baud and m.spec["transport"] == "rfc2217":
+        await cm.set_speed(console)            # the far end follows the speed the caller says DOS is at
     args = agent_args
     if m.spec["transport"] == "serial" and "/b" not in args.lower():
         args = f"{args} /B {m.spec['baud']}".strip()    # keep the speed the bridge is using
     steps: list[str] = []
     result = await bootstrap_mod.bootstrap(cm, exe, com=com, agent_args=args, directory=directory,
-                                           window=window, progress=steps.append)
+                                           window=window, progress=steps.append, method=method,
+                                           baud=console, speed=speed, set_speed=cm.set_speed if can else None)
     result["steps"] = steps
     try:
         h = await cm.file_hash(result["installed"])

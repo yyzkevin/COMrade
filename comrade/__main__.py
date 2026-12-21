@@ -38,7 +38,11 @@ def main() -> int:
                         "HOST defaults to all interfaces")
     ap.add_argument("--machine", action="append", default=[], metavar="NAME=ENDPOINT",
                     help="add a named machine (repeatable): NAME=tcp:HOST:PORT, "
-                         "NAME=listen:[HOST:]PORT or NAME=serial:DEVICE[@BAUD]. More can be added at run time with machine_add.")
+                         "NAME=listen:[HOST:]PORT, NAME=rfc2217:HOST:PORT or NAME=serial:DEVICE[@BAUD]. More can be added at run time with machine_add.")
+    ap.add_argument("--no-default-machine", action="store_true",
+                    help="start with no machines (instead of a default 'dos' machine on "
+                         "/dev/ttyUSB0); add them later with machine_add. For hosts where "
+                         "machines come and go, like emulators in a sandbox.")
     ap.add_argument("--baud", type=int, default=115200, help="serial baud (default 115200)")
     ap.add_argument("--op-timeout", type=float, default=8.0)
     ap.add_argument("--chunk-max", type=int, default=1024)
@@ -87,6 +91,7 @@ def main() -> int:
                              device=args.serial or "/dev/ttyUSB0", baud=args.baud)
     server.CONFIG.update(op_timeout=args.op_timeout, chunk_max=args.chunk_max)
     server.CONFIG.update(link=args.link, label=args.label)
+    server.CONFIG["no_default"] = bool(args.no_default_machine and not (args.tcp or args.serial or args.listen))
 
     server.mcp.run(transport="stdio")
     return 0
