@@ -79,7 +79,8 @@ void tsr_publish( unsigned psp, uint16_t divisor )
     c->pktInt = net_pkt_int( );
     net_handles( &c->hIp, &c->hArp );
     timer_ctl_fill( c );
-  }
+    c->nstat = &g_nstat;
+  } else c->nstat = 0;
   tsr_set_ctl( FP_SEG( c ), FP_OFF( c ) );
 }
 

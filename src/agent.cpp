@@ -243,11 +243,11 @@ static void usage( void )
        "           as they were unless given\r\n"
        "  /b N     short for /baud N; /b57600 and /b:57600 work too\r\n"
        "  /NOLZ    no compression, ~15 KB less memory\r\n"
-       "  /R       replace the resident copy    /U  unload it\r\n"
+       "  /R  replace the resident copy   /U  unload it   /S  show its links\r\n"
        "  defaults: COM1, 115200 baud, 8N1\r\n"
        "  TCP over a packet driver (serial off unless a port is given):\r\n"
        "  /listen PORT          accept the bridge on PORT\r\n"
-       "  /connect HOST:PORT    connect out to the bridge (A.B.C.D or a name)\r\n"
+       "  /connect [HOST:PORT]  connect out to the bridge (default syslop.ai:2323)\r\n"
        "  /id CODE              pairing code for Syslop's gateway (with /connect)\r\n"
        "  /dns A.B.C.D          name server (default: DHCP's, or mTCP's)\r\n"
        "  /ip A.B.C.D [/mask M] [/gw G]   static address (default DHCP)\r\n"
@@ -295,11 +295,55 @@ static void say_port( unsigned base )
 static const char *net_error( int e )
 {
   switch ( e ) {
-    case NETE_NODRIVER: return "no packet driver found (load one first, or give /pkt)";
+    case NETE_NODRIVER: return "no packet driver found.\n  Load one first, or give /pkt";
     case NETE_NOTETHER: return "the packet driver is not an Ethernet driver";
-    case NETE_ACCESS:   return "the packet driver refused IP/ARP (is another TCP/IP program loaded?)";
+    case NETE_ACCESS:   return "the packet driver refused IP/ARP.\n  Is another TCP/IP program loaded?";
   }
   return "packet driver error";
+}
+
+/* ------------------------------------------------------------ status */
+
+#define BIOS_TICKS ( *(volatile uint32_t __far *)MK_FP( 0x40, 0x6C ) )
+
+/* What the resident copy's network link is doing.  If it has not got
+   anywhere yet (still dialling, or the gateway has not judged the pairing
+   code), wait up to 20 s for that first. */
+static void show_status( tsr_ctl __far *old )
+{
+  volatile net_status __far *s = TSR_NSTAT( old );
+  int      dial;
+  uint32_t t0;
+  if ( TSR_HAS_SERIAL( old ) ) { say( "  Serial       " ); say_port( old->uartBase ); say( "\n" ); }
+  if ( !s ) { if ( TSR_HAS_NET( old ) ) say( "  Network      on (an older copy: no details)\n" ); return; }
+  dial = s->host[0] || s->peer;
+  if ( dial && ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING ) ) {
+    say( "  Waiting for the %s...\n", s->links ? "gateway's answer" : "connection" );
+    t0 = BIOS_TICKS;
+    while ( ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING )
+            && BIOS_TICKS - t0 < 20u * 18u ) ;
+  }
+  say( "  Address      " );
+  if ( s->ip ) say_ip( s->ip ); else say( "none yet (waiting for DHCP)" );
+  say( "\n" );
+  if ( !dial ) {
+    say( "  TCP port     %u, %s\n", s->port,
+         s->state == NETS_CONNECTED ? "a bridge is connected" : "waiting for a bridge" );
+    return;
+  }
+  say( "  Bridge       " );
+  if ( s->host[0] ) say( "%s", (const char __far *)s->host ); else say_ip( s->peer );
+  say( ":%u, %s\n", s->port,
+       s->state == NETS_CONNECTED ? "connected"
+       : s->pair == NETP_REFUSED ? "not connected (redials every minute)"
+       : s->links ? "connection lost, redialling" : "not connected yet, still trying" );
+  if ( !s->id[0] ) return;
+  say( "  Pairing      %s: %s\n", (const char __far *)s->id,
+       s->pair == NETP_ACCEPTED ? "accepted"
+       : s->pair == NETP_REFUSED ? ( s->msg[0] ? "REFUSED" : "REFUSED (the gateway hung up at once)" )
+       : s->links ? "no answer from the gateway yet" : "not tried yet (no connection)" );
+  if ( s->pair == NETP_REFUSED && s->msg[0] ) say( "  Gateway said %s\n", (const char __far *)s->msg );
+  if ( s->pair == NETP_REFUSED ) say( "  Get a new code, then: COMRADE /R ... /ID <code>\n" );
 }
 
 /* ------------------------------------------------------------ main */
@@ -440,7 +484,7 @@ int main( void )
   uint16_t      divisor;
   const char   *q;
   int           i, e;
-  int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 0;
+  int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 0, status = 0;
   int           serial = 1, net = 0, addrSet = 0;
   unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
@@ -486,6 +530,13 @@ int main( void )
     else if ( opt_is( a, "/listen", 1 ) && next ) {
       if ( !num_arg( next, 10, 1, 65535UL, &v ) ) return fail( "/listen", next, "a TCP port, 1-65535" );
       nc.port = (uint16_t)v; nc.peer = 0; net = 1; i++;
+    }
+    else if ( opt_is( a, "/connect", 1 ) && ( !next || next[0] == '/' ) ) {
+      /* Nothing given: Syslop's gateway (pair it with /ID CODE). */
+      static const char dflt[] = "syslop.ai";
+      unsigned k;
+      for ( k = 0; k < sizeof( dflt ); k++ ) nc.host[ k ] = dflt[ k ];
+      nc.peer = 0; nc.port = 2323; net = 1;
     }
     else if ( opt_is( a, "/connect", 1 ) && next ) {
       /* A.B.C.D:PORT, or HOST:PORT (looked up with DNS once there's an address) */
@@ -535,6 +586,7 @@ int main( void )
     }
     else if ( opt_is( a, "/u", 1 ) ) unload = 1;
     else if ( opt_is( a, "/r", 1 ) ) replace = 1;
+    else if ( opt_is( a, "/s", 1 ) ) status = 1;
     else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;
     else if ( opt_is( a, "/?", 1 ) || opt_is( a, "-h", 1 ) ) { usage( ); return 0; }
     else {
@@ -551,32 +603,37 @@ int main( void )
     char     path[ 80 ];
     { char *z = (char *)&m; for ( i = 0; i < (int)sizeof( m ); i++ ) z[ i ] = 0; }
     if ( mtcp_read( psp, &m, path, sizeof( path ) ) > 0 ) {
-      say( "COMRADE: mTCP settings from %s:", path );
-      if ( m.pkt ) { nc.pktInt = m.pkt; say( " packet driver INT %02Xh", m.pkt ); }
+      say( "COMRADE: mTCP settings from %s\n", path );
+      if ( m.pkt ) { nc.pktInt = m.pkt; say( "  Packet driver  INT %02Xh\n", m.pkt ); }
       if ( m.ip && m.mask && !m.dhcp ) {
         nc.ip = m.ip; nc.mask = m.mask; nc.gw = m.gw;
-        say( "%s address ", m.pkt ? "," : "" ); say_ip( m.ip );
+        say( "  Address        " ); say_ip( m.ip ); say( "\n" );
       }
-      else if ( m.ip ) say( "%s its address is a DHCP lease, so asking DHCP again", m.pkt ? "," : "" );
-      else if ( !m.pkt ) say( " nothing to use" );
-      if ( m.dns && !nc.dns && nc.host[0] ) { nc.dns = m.dns; say( ", name server " ); say_ip( m.dns ); }
-      say( ".\n" );
+      else if ( m.ip ) say( "  Address        a DHCP lease there: asking DHCP again\n" );
+      if ( m.dns && !nc.dns && nc.host[0] ) { nc.dns = m.dns; say( "  Name server    " ); say_ip( m.dns ); say( "\n" ); }
+      if ( !m.pkt && !m.ip && !( m.dns && nc.host[0] ) ) say( "  (nothing there to use)\n" );
     }
   }
   if ( nc.id[0] && !( net && ( nc.peer || nc.host[0] ) ) ) {
-    say( "COMRADE: /id goes with /connect (the pairing code for the gateway it connects to)\n" );
+    say( "COMRADE: /id goes with /connect\n  (it is the pairing code for the gateway COMRADE connects to)\n" );
     return 1;
   }
   if ( net ) {
     serial = portSet;                             /* serial too only if asked */
     if ( nc.ip && !nc.mask ) nc.mask = 0x00FFFFFFUL;    /* 255.255.255.0 */
     if ( !nc.ip && ( nc.mask || nc.gw ) ) {
-      say( "COMRADE: /mask and /gw need /ip (or leave all three out for DHCP)\n" );
+      say( "COMRADE: /mask and /gw need /ip\n  (or leave all three out for DHCP)\n" );
       return 1;
     }
   }
 
   old = tsr_find( );
+  if ( status ) {
+    if ( !old ) { say( "COMRADE is not resident.\n" ); return 1; }
+    say( "COMRADE is resident.\n" );
+    show_status( old );
+    return 0;
+  }
   if ( unload ) {
     if ( !old ) { say( "COMRADE is not resident.\n" ); return 1; }
     base = old->uartBase;
@@ -593,8 +650,8 @@ int main( void )
   if ( old && !net && !portSet && !replace && TSR_HAS_NET( old ) ) {
     /* A network copy is resident and nothing new was asked for. */
     if ( TSR_HAS_SERIAL( old ) ) (void)tsr_rearm( old, old->divisor );
-    say( "COMRADE already resident (network%s).\n",
-         TSR_HAS_SERIAL( old ) ? " + serial, serial re-armed" : "" );
+    say( "COMRADE already resident%s.\n", TSR_HAS_SERIAL( old ) ? " (serial re-armed)" : "" );
+    show_status( old );
     return 0;
   }
   if ( old && !portSet && TSR_HAS_SERIAL( old ) ) {   /* keep what was not given */
@@ -676,8 +733,8 @@ int main( void )
   }
 
   if ( serial ) {
-    say( "COMRADE (serial) starting on " ); say_port( base );
-    say( " (%Xh, IRQ %d), %lu baud...\n", base, irq, baud );
+    say( "COMRADE: serial on " ); say_port( base );
+    say( " (%Xh, IRQ %d), %lu baud.\n", base, irq, baud );
     g_serial_on = 1;
     serial_install( base, (uint8_t)irq, divisor );
   }
@@ -691,24 +748,23 @@ int main( void )
       say( "COMRADE: waiting for DHCP..." );
       t0 = core_ticks( );
       while ( net_dhcp_state( ) == NETD_WAITING && core_ticks( ) - t0 < 15u * 18u ) ;
-      say( net_dhcp_state( ) == NETD_WAITING ? " no answer yet; going resident and still asking.\n"
-                                            : "\n" );
+      say( net_dhcp_state( ) == NETD_WAITING ? " no answer yet.\n  Going resident; still asking.\n"
+                                            : " done.\n" );
     }
     net_addr( &ip, &mask, &gw, &lease );
     if ( ip ) {
-      say( "COMRADE: address " ); say_ip( ip );
-      say( ", mask " );           say_ip( mask );
-      if ( gw ) { say( ", gateway " ); say_ip( gw ); }
-      if ( net_dhcp_state( ) == NETD_BOUND ) say( " (DHCP, lease %lu s)", lease );
-      say( ".\n" );
+      say( "  Address      " ); say_ip( ip ); say( "\n" );
+      say( "  Mask         " ); say_ip( mask ); say( "\n" );
+      if ( gw ) { say( "  Gateway      " ); say_ip( gw ); say( "\n" ); }
+      if ( net_dhcp_state( ) == NETD_BOUND ) say( "  Lease        %lu s\n", lease );
     }
     if ( nc.host[0] ) {
       say( "COMRADE: looking up %s...", nc.host );
       t0 = core_ticks( );
       while ( !net_peer( ) && core_ticks( ) - t0 < 10u * 18u ) ;
       if ( net_peer( ) ) { say( " " ); say_ip( net_peer( ) ); say( "\n" ); }
-      else say( net_dns_server( ) ? " no answer yet; going resident and still asking.\n"
-                                  : " no name server (DHCP gave none: use /dns A.B.C.D); still trying.\n" );
+      else say( net_dns_server( ) ? " no answer yet.\n  Going resident; still asking.\n"
+                                  : " no name server.\n  DHCP gave none: add /dns A.B.C.D\n" );
     }
   }
   resident_announce( );
@@ -728,14 +784,15 @@ int main( void )
   paras = lzseg - psp + ( nolz ? 0 : lzparas );
   say( "COMRADE resident (~%u KB%s).", (unsigned)( ( paras + 63 ) / 64 ),
        nolz ? ", no compression" : "" );
-  if ( serial ) say( " Listening on %Xh IRQ %d.", base, irq );
-  if ( net ) {
-    if ( nc.host[0] ) say( " Connecting to %s:%u.", nc.host, nc.port );
-    else if ( nc.peer ) { say( " Connecting to " ); say_ip( nc.peer ); say( ":%u.", nc.port ); }
-    else say( " TCP port %u.", nc.port );
-    if ( nc.id[0] ) say( " Pairing code %s.", nc.id );
-  }
+  if ( serial && !net ) say( " Listening on %Xh IRQ %d.", base, irq );
   say( "\n" );
+  if ( net ) {
+    if ( nc.host[0] ) say( "  Connecting to %s:%u\n", nc.host, nc.port );
+    else if ( nc.peer ) { say( "  Connecting to " ); say_ip( nc.peer ); say( ":%u\n", nc.port ); }
+    else say( "  Listening on TCP port %u\n", nc.port );
+    if ( serial ) { say( "  Listening on " ); say_port( base ); say( " too\n" ); }
+    if ( nc.id[0] ) say( "  Pairing code %s: COMRADE /S shows if it was accepted.\n", nc.id );
+  }
 
   /* Close stdin/out/err/aux/prn: going resident closes no handles, so the
      copy would hold their file-table entries -- a "> COM2" or "> LOG.TXT"

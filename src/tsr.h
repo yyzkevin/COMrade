@@ -7,7 +7,7 @@
    before int29_stub and int28_stub (isr.asm).  A new COMRADE follows the
    current INT 29h / INT 28h vector back to them. */
 #define TSR_SIG      "COMRADE1"
-#define TSR_CTL_VER  2               /* 2 adds the link flags + network fields */
+#define TSR_CTL_VER  3               /* 2 adds the link flags + network fields; 3 the link state */
 
 typedef void ( __interrupt __far *TSRVEC )( );
 
@@ -32,11 +32,14 @@ typedef struct {
   uint8_t   rsv;
   uint16_t  hIp, hArp;                 /* its packet driver handles */
   TSRVEC    isr08, old08;              /* its timer hook */
+  /* version 3 */
+  struct net_status_s __far *nstat;    /* the network link as it stands (0: no network) */
 } tsr_ctl;
 
 /* A version 1 copy is serial-only. */
 #define TSR_HAS_SERIAL( c )  ( (c)->ver < 2 || (c)->serial )
 #define TSR_HAS_NET( c )     ( (c)->ver >= 2 && (c)->net )
+#define TSR_NSTAT( c )       ( (c)->ver >= 3 && (c)->net ? (c)->nstat : 0 )
 
 /* Fill our control block and link it to the stubs (after every hook is in). */
 void tsr_publish( unsigned psp, uint16_t divisor );
