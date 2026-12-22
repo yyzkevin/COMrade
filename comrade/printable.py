@@ -253,6 +253,7 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     b(0x89, 0xEF)                              # mov di, bp
     rel8(0xEB, "blk")
     label("endb")                              # "+" sum length
+    call("prog")                               # the progress line first, while nothing is coming in
     b(0xB0, ord("+")); call("putc")
     b(0x89, 0xF0); call("putw")                # mov ax,si
     b(0x89, 0xF8, 0x29, 0xE8); call("putw")    # mov ax,di / sub ax,bp
@@ -266,8 +267,15 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     call("flush")                              # write what's kept, start the buffer again
     b(0xB0, ord("w")); call("putc")            # "w": written, send on
     label("nofl")
-    # The progress line on the PC's own screen (under CTTY its screen is otherwise quiet): bar and percentage.
+    jmp("blk")
+
+    # The progress line on the PC's own screen (under CTTY its screen is otherwise quiet): bar and percentage. Drawn
+    # when a block has come in and before answering it ("+"), while the sender waits: drawn after "y", it overlapped
+    # the next block's first bytes, and a UART without a FIFO lost one at 115200 on a slow-video PC (the PC110), so
+    # the transfer stepped down to 57600.
+    label("prog")
     abs16(0xA1, target="nblk")                 # mov ax,[nblk]
+    b(0x40)                                    # inc ax  (counting the block that just came in)
     b(0xB9, 100, 0x00, 0xF7, 0xE1)             # mov cx,100 / mul cx
     b(0xB9, blocks & 0xFF, blocks >> 8, 0xF7, 0xF1)   # mov cx,blocks / div cx   (ax = percent)
     b(0x1E, 0x50, 0xB8, 0x00, 0xB8, 0x8E, 0xD8, 0x58)  # push ds / push ax / mov ax,0B800h / mov ds,ax / pop ax
@@ -285,8 +293,7 @@ def stage2(base: int, name: str, total: int = 0) -> bytes:
     label("pb3")
     b(0x88, 0x26, pct & 0xFF, pct >> 8)        # mov [tens], ah
     b(0xA2, (pct + 2) & 0xFF, (pct + 2) >> 8)  # mov [ones], al
-    b(0x1F)                                    # pop ds
-    jmp("blk")
+    b(0x1F, 0xC3)                              # pop ds / ret
 
     # ---- "." : write the file
     label("done")
