@@ -544,3 +544,22 @@ async def test_keys_send_delay_zero_single_frame(linked):
         assert calls == [10]                                # one frame, no batching
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_parallel_typing_does_not_interleave(linked):
+    """Two tool calls typing at once (an agent's parallel calls) each type their whole text in one piece."""
+    cm, dos = linked
+    server._state["cm"] = cm
+    try:
+        dos.injected.clear()
+        await asyncio.gather(
+            server.run_command("DIR /W", timeout=5, idle_ms=300),
+            server.run_command("Z:\\CONFIG.COM -help", timeout=5, idle_ms=300),
+            server.keys_send("VER{Enter}", delay_ms=5),
+        )
+        got = "".join(chr(a) for _s, a in dos.injected)
+        lines = sorted(x for x in got.split("\r") if x)
+        assert lines == sorted(["DIR /W", "Z:\\CONFIG.COM -help", "VER"]), got
+    finally:
+        server._state["cm"] = None

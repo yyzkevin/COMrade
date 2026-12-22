@@ -701,6 +701,19 @@ async def console_read(since: int = 0, max_bytes: int = 0, machine: MachineArg =
 _KEY_DELAY_MS = float(os.environ.get("COMRADE_KEY_DELAY_MS", "40"))
 _KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
 
+# One typist per machine. Keystrokes go out in paced batches, so two tool calls typing at once (an agent's parallel
+# run_command / keys_send calls) would interleave their batches in the type-ahead buffer: "DIR /W" then
+# "Z:\CONFIG.COM" came out as "DIR Z:\C/W" and "ONFIG.COM". A run_command also keeps the machine until its output
+# has gone idle, so the next command isn't typed into a running one.
+_typing_locks: dict[int, asyncio.Lock] = {}
+
+
+def _typing_lock(cm) -> asyncio.Lock:
+    lock = _typing_locks.get(id(cm))
+    if lock is None:
+        lock = _typing_locks[id(cm)] = asyncio.Lock()
+    return lock
+
 
 @mcp.tool(name="keys_send",
           description="Inject keystrokes into the foreground DOS program. "
@@ -717,6 +730,11 @@ _KEY_BATCH = int(os.environ.get("COMRADE_KEY_BATCH", "4"))
 async def keys_send(keys: str, method: str = "bios",
                     delay_ms: float | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    async with _typing_lock(cm):
+        return await _keys_send(cm, keys, method, delay_ms)
+
+
+async def _keys_send(cm, keys: str, method: str, delay_ms: float | None) -> dict:
     d = _KEY_DELAY_MS if delay_ms is None else float(delay_ms)
     if method == "hardware":
         key_seqs = keymap.to_scancode_keys(keys)
@@ -1120,6 +1138,11 @@ async def check_update(host_path: str | None = None, machine: MachineArg = None)
 async def run_command(command: str, timeout: float = 30.0,
                       idle_ms: int = 700, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    async with _typing_lock(cm):
+        return await _run_command(cm, command, timeout, idle_ms)
+
+
+async def _run_command(cm, command: str, timeout: float, idle_ms: int) -> dict:
     loop = asyncio.get_event_loop()
     # Learn the current head of the capture stream (max_bytes=0 -> probe only).
     head = (await cm.read_console(0xFFFFFFFF, 0))["next_seq"]
