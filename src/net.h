@@ -84,14 +84,19 @@ typedef struct net_status_s {
   uint16_t  port;              /* listen: ours; connect: the peer's */
   uint32_t  ip, peer;          /* ours; the peer's (0: not looked up yet) */
   uint16_t  links, refusals;   /* connections made; pairings refused */
+  uint16_t  rx, txerr;         /* frames received; sends the packet driver refused */
+  uint16_t  dhsent, dhheard;   /* DHCP requests sent; DHCP answers heard */
   char      host[ NET_HOST_MAX ];
   char      id[ NET_ID_MAX ];
   char      msg[ 64 ];         /* the gateway's last ERROR line, if any */
 } net_status;
 extern net_status g_nstat;
 
-/* Go: listen or start connecting.  Called just before going resident. */
+/* Go: listen or start connecting (the installer, once it has an address).
+   Until net_resident, what comes in is read for the gateway's verdict only. */
 void net_start( void );
+unsigned net_unacked( void );            /* bytes sent but not yet acknowledged */
+void net_resident( uint8_t __far *sndring, unsigned sndsize );   /* 0: the ring stays */
 
 /* Point the receive ring elsewhere (interrupts off; frames in it are dropped):
    the installer's final move of a ring it needed before its place was free. */

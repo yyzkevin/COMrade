@@ -100,8 +100,9 @@ user's own can do the same, and a bridge with `--listen` needs none of it.
 ### Checking the pairing from DOS
 `COMRADE /S` asks the resident copy: address, bridge and connected or not, and for `/ID` whether the gateway
 accepted the code (still linked 5 s after the pairing line), refused it (hung up within 10 s, or sent `ERROR: ...`,
-which is shown), or hasn't answered yet; it waits up to 20 s for a verdict. The installer can't wait for it itself:
-TCP starts only as COMRADE goes resident. The state is in the TSR control block (version 3, `nstat`).
+which is shown), or hasn't answered yet; it waits up to 20 s for a verdict. The installer now waits for both itself (up to 15 s to
+connect, 10 s for the verdict) and prints them: TCP starts once there is an address, the send ring sits beside the
+receive ring until COMRADE goes resident, and the first 64 bytes that come in meanwhile are held for the agent. The state is in the TSR control block (version 3, `nstat`).
 
 ### Answers (COMrade, after the asks below)
 1. **`COMRADE /R` through `run_command` over the serial link works.** The resident copy runs the command, unloads

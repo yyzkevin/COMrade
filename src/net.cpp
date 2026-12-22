@@ -73,6 +73,10 @@ static uint32_t my_ip, my_mask, my_gw;
 static uint16_t ip_id;
 static uint16_t __far *rxs;                /* rx_w, rx_r, rx_used (netisr.asm) */
 static uint8_t  started;
+static uint8_t  installing;     /* started by the installer: data in is held for the agent */
+static uint8_t  held[ 64 ];     /* ... here: the bridge's first PING, or the gateway's ERROR line */
+static uint8_t  nheld;
+#define NET_LINK_ROOM() ( installing ? (unsigned)( sizeof( held ) - nheld ) : link_room( LINK_NET ) )
 static const uint8_t type_ip[ 2 ]  = { 0x08, 0x00 };
 static const uint8_t type_arp[ 2 ] = { 0x08, 0x06 };
 
@@ -145,7 +149,8 @@ static int eth_send( unsigned len )
   r.ds = FP_SEG( mem.txf ); r.si = FP_OFF( mem.txf ); r.es = r.ds;
   r.cx = len;
   pkt_api( &r );
-  return !( r.flags & 1 );
+  if ( r.flags & 1 ) { g_nstat.txerr++; return 0; }
+  return 1;
 }
 
 static void eth_hdr( const uint8_t __far *dst, uint16_t type )
@@ -253,6 +258,7 @@ static void icmp_in( uint32_t src, const uint8_t __far *p, unsigned n )
 
 static void dhcp_send( uint8_t type )
 {
+  g_nstat.dhsent++;
   FP u = mem.txf + 34, b = u + 8, o;
   _fmemset( b, 0, 300 );
   b[0] = 1; b[1] = 1; b[2] = 6;
@@ -287,6 +293,7 @@ static void dhcp_in( const uint8_t __far *b, unsigned n )
   const uint8_t __far *o, *end;
   uint8_t  type = 0;
   uint32_t server = 0, mask = 0, router = 0, lease = 0, t1 = 0, now;
+  g_nstat.dhheard++;
 
   if ( n < 240 || b[0] != 2 || graw( b + 4 ) != dh_xid || _fmemcmp( b + 28, mac, 6 ) ) return;
   if ( b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99 ) return;
@@ -451,7 +458,7 @@ static void tcp_out( uint32_t rip, uint16_t lport, uint16_t rport, uint32_t seq,
   unsigned hl = ( flags & F_SYN ) ? 24 : 20, i;
   uint8_t ph[ 12 ];
   uint32_t s;
-  unsigned room = link_room( LINK_NET );
+  unsigned room = NET_LINK_ROOM( );
 
   p16( t, lport ); p16( t + 2, rport );
   p32( t + 4, seq ); p32( t + 8, ( flags & F_ACK ) ? ack : 0 );
@@ -487,6 +494,7 @@ static void tcp_reset_stream( void )
 /* The connection is gone: listen again, or reconnect after a backoff. */
 static void tcp_closed( uint32_t now )
 {
+  nheld = 0;                                      /* held for a connection that is gone */
   tcp_reset_stream( );
   if ( cfg.peer || cfg.host[0] ) {
     t_state    = T_CLOSED;
@@ -657,7 +665,7 @@ static void tcp_in( uint32_t src, const uint8_t __far *t, unsigned tl )
   /* Data (in order only: anything else is dropped and re-acked) */
   if ( dlen || ( flags & F_FIN ) ) {
     if ( seq == t_rcv && t_state == T_ESTAB ) {
-      unsigned room = link_room( LINK_NET );
+      unsigned room = NET_LINK_ROOM( );
       unsigned take = dlen < room ? dlen : room;
       if ( take && g_nstat.pair == NETP_WAITING && data[0] == 'E' ) {   /* "ERROR: ..." from the gateway */
         unsigned k = 0;
@@ -665,7 +673,11 @@ static void tcp_in( uint32_t src, const uint8_t __far *t, unsigned tl )
         g_nstat.msg[k] = 0;
         if ( k >= 5 && !_fmemcmp( g_nstat.msg, "ERROR", 5 ) ) { g_nstat.pair = NETP_REFUSED; g_nstat.refusals++; }
       }
-      if ( take ) { t_rcv += take; link_feed( LINK_NET, data, take ); }
+      if ( take ) {
+        t_rcv += take;
+        if ( installing ) { _fmemcpy( held + nheld, data, take ); nheld = (uint8_t)( nheld + take ); }
+        else link_feed( LINK_NET, data, take );
+      }
       if ( take == dlen && ( flags & F_FIN ) ) { t_rcv++; t_state = T_CLOSE_WAIT; }
     }
     t_ack_owed = 1;
@@ -812,6 +824,7 @@ void net_poll( void )
   unsigned off, len;
   while ( ( len = rx_peek( &off ) ) != RX_NONE ) {
     FP f = mem.rxring + off + 2;
+    g_nstat.rx++;
     if ( len >= 14 ) {
       uint16_t et = g16( f + 12 );
       if ( et == ET_IP ) ip_in( f, len );
@@ -827,7 +840,7 @@ void net_poll( void )
   g_nstat.peer = cfg.peer;
   g_nstat.state = !started ? NETS_OFF : ( t_state == T_ESTAB || t_state == T_CLOSE_WAIT ) ? NETS_CONNECTED
                 : ( cfg.peer || cfg.host[0] ) ? NETS_CONNECTING : NETS_LISTENING;
-  if ( g_nstat.pair == NETP_WAITING && g_nstat.state == NETS_CONNECTED && now - t_estab_at >= 5u * TICKS_S ) {
+  if ( g_nstat.pair == NETP_WAITING && g_nstat.state == NETS_CONNECTED && now - t_estab_at >= 3u * TICKS_S ) {
     g_nstat.pair = NETP_ACCEPTED; g_nstat.msg[0] = 0;
   }
 }
@@ -959,10 +972,27 @@ void net_move_rx( uint8_t __far *ring, unsigned size )
   flags_set( f );
 }
 
+unsigned net_unacked( void ) { return t_rlen; }
+
+/* Going resident: requests are the agent's from now on, and the send ring
+   moves to its place (only the installer's pairing line went through the
+   old one: if it is somehow still unacknowledged, start that connection
+   over rather than carry it across). */
+void net_resident( uint8_t __far *sndring, unsigned sndsize )
+{
+  unsigned f = flags_cli( );
+  if ( sndring && t_rlen ) tcp_abort( now_ticks( ) );
+  if ( sndring ) { mem.sndring = sndring; mem.sndsize = sndsize; t_ro = 0; }
+  installing = 0;
+  if ( nheld && t_state >= T_ESTAB ) link_feed( LINK_NET, held, nheld );
+  nheld = 0;
+  flags_set( f );
+}
+
 void net_start( void )
 {
   uint32_t now = now_ticks( );
-  started = 1;
+  started = 1; installing = 1;
   if ( cfg.peer || cfg.host[0] ) { t_state = T_CLOSED; t_retry_at = now; }
   else { t_state = T_LISTEN; t_lport = cfg.port; }
 }

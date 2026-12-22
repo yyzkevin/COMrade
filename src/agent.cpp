@@ -307,6 +307,51 @@ static const char *net_error( int e )
 
 #define BIOS_TICKS ( *(volatile uint32_t __far *)MK_FP( 0x40, 0x6C ) )
 
+static void say_target( const net_cfg *c )
+{
+  if ( c->host[0] ) say( "%s", c->host ); else say_ip( c->peer );
+  say( ":%u", c->port );
+}
+
+/* The installer: the connection, and the gateway's verdict on the pairing
+   code, while the user is still watching (the stack runs from the timer). */
+static void connect_and_pair( const net_cfg *c )
+{
+  volatile net_status __far *s = &g_nstat;
+  uint32_t t0 = BIOS_TICKS;
+  say( "COMRADE: connecting to " ); say_target( c ); say( "..." );
+  while ( !s->links && BIOS_TICKS - t0 < 15u * 18u ) ;
+  if ( !s->links ) {
+    say( " no answer in 15 s.\n  COMRADE keeps trying in the background.\n" );
+    return;
+  }
+  say( " connected.\n" );
+  if ( !c->id[0] ) return;
+  say( "COMRADE: pairing code %s...", c->id );
+  t0 = BIOS_TICKS;
+  while ( s->pair == NETP_WAITING && BIOS_TICKS - t0 < 10u * 18u ) ;
+  if ( s->pair == NETP_ACCEPTED ) say( " accepted.\n" );
+  else if ( s->pair == NETP_REFUSED ) {
+    say( " REFUSED.\n" );
+    if ( s->msg[0] ) say( "  The gateway said: %s\n", (const char __far *)s->msg );
+    else say( "  The gateway hung up at once.\n" );
+    say( "  Check the code (it may have expired), then run:\n" );
+    say( "  COMRADE /R /connect /id <code>\n" );
+  }
+  else say( " no answer yet.\n  COMRADE /S shows the answer when it comes.\n" );
+}
+
+/* Why DHCP has not answered, as far as the counters tell. */
+static void say_no_dhcp( volatile net_status __far *s )
+{
+  say( "  Sent %u DHCP requests; %u packets received in all.\n", s->dhsent, s->rx );
+  if ( s->txerr )        say( "  The packet driver refused to send: check the card and its driver.\n" );
+  else if ( !s->rx )     say( "  Nothing came in at all: is the card on a network (cable, Wi-Fi)?\n" );
+  else if ( !s->dhheard ) say( "  The network is there, but no DHCP server answered.\n"
+                               "  No DHCP here? Give one: /ip A.B.C.D /mask M /gw G /dns D\n" );
+  else                   say( "  A DHCP server answered, but gave no address to COMRADE.\n" );
+}
+
 /* What the resident copy's network link is doing.  If it has not got
    anywhere yet (still dialling, or the gateway has not judged the pairing
    code), wait up to 20 s for that first. */
@@ -318,15 +363,15 @@ static void show_status( tsr_ctl __far *old )
   if ( TSR_HAS_SERIAL( old ) ) { say( "  Serial       " ); say_port( old->uartBase ); say( "\n" ); }
   if ( !s ) { if ( TSR_HAS_NET( old ) ) say( "  Network      on (an older copy: no details)\n" ); return; }
   dial = s->host[0] || s->peer;
-  if ( dial && ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING ) ) {
+  if ( dial && s->ip && s->peer && ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING ) ) {
     say( "  Waiting for the %s...\n", s->links ? "gateway's answer" : "connection" );
     t0 = BIOS_TICKS;
     while ( ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING )
             && BIOS_TICKS - t0 < 20u * 18u ) ;
   }
   say( "  Address      " );
-  if ( s->ip ) say_ip( s->ip ); else say( "none yet (waiting for DHCP)" );
-  say( "\n" );
+  if ( s->ip ) { say_ip( s->ip ); say( "\n" ); }
+  else { say( "none yet: DHCP has not answered\n" ); say_no_dhcp( s ); }
   if ( !dial ) {
     say( "  TCP port     %u, %s\n", s->port,
          s->state == NETS_CONNECTED ? "a bridge is connected" : "waiting for a bridge" );
@@ -336,6 +381,8 @@ static void show_status( tsr_ctl __far *old )
   if ( s->host[0] ) say( "%s", (const char __far *)s->host ); else say_ip( s->peer );
   say( ":%u, %s\n", s->port,
        s->state == NETS_CONNECTED ? "connected"
+       : !s->ip ? "waiting for an address"
+       : !s->peer ? "looking up the name"
        : s->pair == NETP_REFUSED ? "not connected (redials every minute)"
        : s->links ? "connection lost, redialling" : "not connected yet, still trying" );
   if ( !s->id[0] ) return;
@@ -712,14 +759,14 @@ int main( void )
          NET_TEXT is still this code, INIT_TEXT: it starts after INIT_TEXT and
          moves down just before going resident. */
       unsigned tmp = init_end_seg( );
-      unsigned need = tmp + ( NET_RXRING + 15u ) / 16u;
+      unsigned need = tmp + ( NET_WS_BYTES + 15u ) / 16u;   /* both rings, for now */
       if ( need < keep ) need = keep;
       if ( need > top && !dos_resize( psp, need - psp ) ) {
         say( "COMRADE: not enough memory for the network buffers.\n" );
         return 1;
       }
       nm.rxring  = (uint8_t __far *)MK_FP( tmp, 0 );
-      nm.sndring = (uint8_t __far *)MK_FP( net_end_seg( ), NET_RXRING );
+      nm.sndring = (uint8_t __far *)MK_FP( tmp, NET_RXRING );   /* moves with it */
       nm.sndsize = NET_SNDRING;
     } else {
       unsigned n;
@@ -747,11 +794,15 @@ int main( void )
     g_net_on = 1;
     core_timer_install( );                        /* the stack runs from here on */
     if ( net_dhcp_state( ) == NETD_WAITING ) {
-      say( "COMRADE: waiting for DHCP..." );
+      say( "COMRADE: asking DHCP for an address..." );
       t0 = core_ticks( );
-      while ( net_dhcp_state( ) == NETD_WAITING && core_ticks( ) - t0 < 15u * 18u ) ;
-      say( net_dhcp_state( ) == NETD_WAITING ? " no answer yet.\n  Going resident; still asking.\n"
-                                            : " done.\n" );
+      while ( net_dhcp_state( ) == NETD_WAITING && core_ticks( ) - t0 < 20u * 18u ) ;
+      if ( net_dhcp_state( ) == NETD_WAITING ) {
+        say( " no answer in 20 s.\n" );
+        say_no_dhcp( &g_nstat );
+        say( "  COMRADE keeps asking; COMRADE /S shows how it goes.\n" );
+      }
+      else say( " done.\n" );
     }
     net_addr( &ip, &mask, &gw, &lease );
     if ( ip ) {
@@ -760,14 +811,16 @@ int main( void )
       if ( gw ) { say( "  Gateway      " ); say_ip( gw ); say( "\n" ); }
       if ( net_dhcp_state( ) == NETD_BOUND ) say( "  Lease        %lu s\n", lease );
     }
-    if ( nc.host[0] ) {
+    if ( nc.host[0] && ip ) {
       say( "COMRADE: looking up %s...", nc.host );
       t0 = core_ticks( );
       while ( !net_peer( ) && core_ticks( ) - t0 < 10u * 18u ) ;
       if ( net_peer( ) ) { say( " " ); say_ip( net_peer( ) ); say( "\n" ); }
-      else say( net_dns_server( ) ? " no answer yet.\n  Going resident; still asking.\n"
-                                  : " no name server.\n  DHCP gave none: add /dns A.B.C.D\n" );
+      else say( net_dns_server( ) ? " no answer yet.\n  COMRADE keeps asking.\n"
+                                  : " no name server.\n  DHCP named none: add /dns A.B.C.D\n" );
     }
+    net_start( );
+    if ( ( nc.host[0] || nc.peer ) && ip && net_peer( ) ) connect_and_pair( &nc );
   }
   resident_announce( );
   tsr_publish( psp, divisor );
@@ -789,11 +842,11 @@ int main( void )
   if ( serial && !net ) say( " Listening on %Xh IRQ %d.", base, irq );
   say( "\n" );
   if ( net ) {
-    if ( nc.host[0] ) say( "  Connecting to %s:%u\n", nc.host, nc.port );
-    else if ( nc.peer ) { say( "  Connecting to " ); say_ip( nc.peer ); say( ":%u\n", nc.port ); }
-    else say( "  Listening on TCP port %u\n", nc.port );
+    if ( !( nc.host[0] || nc.peer ) ) say( "  Listening on TCP port %u\n", nc.port );
+    else if ( !g_nstat.ip || !g_nstat.peer ) {
+      say( "  Will connect to " ); say_target( &nc ); say( " once it has an address\n" );
+    }
     if ( serial ) { say( "  Listening on " ); say_port( base ); say( " too\n" ); }
-    if ( nc.id[0] ) say( "  Pairing code %s: COMRADE /S shows if it was accepted.\n", nc.id );
   }
 
   /* Close stdin/out/err/aux/prn: going resident closes no handles, so the
@@ -801,6 +854,11 @@ int main( void )
      redirection's for good, and every reinstall another (FILES=8 runs out:
      "Cannot execute").  Nothing resident writes to them.  No output after this. */
   for ( i = 0; i < 5; i++ ) _dos_close( i );
+
+  if ( net ) {                                    /* the pairing line acknowledged, if it isn't yet */
+    uint32_t w0 = BIOS_TICKS;
+    while ( net_unacked( ) && BIOS_TICKS - w0 < 2u * 18u ) ;
+  }
 
   /* Hand the dropped part over (it holds this code, and the startup stack we
      are running on) with interrupts off, and go resident at once: INT 21h
@@ -817,12 +875,13 @@ int main( void )
       net_move_rx( (uint8_t __far *)MK_FP( net_end_seg( ), 0 ), NET_RXRING );
       resident_set_net_inbuf( (uint8_t __far *)MK_FP( dgroup( ), _STACKLOW ),
                               pd - st > 2048UL ? 2048u : (unsigned)( pd - st ) );
+      net_resident( (uint8_t __far *)MK_FP( net_end_seg( ), NET_RXRING ), NET_SNDRING );
     } else {
       unsigned n;
       uint8_t __far *p = resident_serial_inbuf( &n );   /* idle without serial */
       resident_set_net_inbuf( p, n );
+      net_resident( 0, 0 );
     }
-    net_start( );
   }
   dos_keep( paras );
   return 0;   /* not reached */
