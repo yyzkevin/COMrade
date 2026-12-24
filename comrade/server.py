@@ -29,6 +29,7 @@ All logging is forced to stderr (stdout is the MCP JSON-RPC channel).
 from __future__ import annotations
 
 import asyncio
+import re
 import base64
 import functools
 import logging
@@ -1129,7 +1130,8 @@ async def check_update(host_path: str | None = None, machine: MachineArg = None)
 @mcp.tool(name="run_command",
           description="Type a command at the DOS prompt, run it, and return "
                       "its console output. Polls the output stream until it "
-                      "goes idle or the timeout elapses. Requires a shell "
+                      "goes idle or the timeout elapses (a console that can't be captured, "
+                      "such as DOSBox-X's own DOS: read off the screen, from_screen: true). Requires a shell "
                       "prompt (COMMAND.COM) to be the foreground program. A command "
                       "that replaces the agent (COMRADE /R ..., e.g. to add /connect) "
                       "works too: the link may drop for a moment, the result then has "
@@ -1186,6 +1188,17 @@ async def _run_command(cm, command: str, timeout: float, idle_ms: int) -> dict:
             idle = True
             break
 
+    # Some consoles never reach the capture hook (INT 29h): DOSBox-X's built-in DOS writes straight to the screen, and
+    # so do programs that use the BIOS. Nothing captured: take what the command left on the screen instead.
+    from_screen = False
+    if not collected and not restarted:
+        try:
+            said, idle = await _screen_output(cm, command, deadline, idle_ms)
+        except (TimeoutError, ConnectionError):
+            said = ""
+        if said:
+            collected, from_screen = [said], True
+
     return {
         "command": command,
         "idle": idle,
@@ -1193,8 +1206,44 @@ async def _run_command(cm, command: str, timeout: float, idle_ms: int) -> dict:
         "elapsed_ms": round((loop.time() - (deadline - timeout)) * 1000),
         "overflow": overflow,
         "text": "".join(collected),
+        **({"from_screen": True} if from_screen else {}),
         **({"agent_restarted": True} if restarted else {}),
     }
+
+
+_PROMPT = re.compile(r"^[A-Za-z]:\\[^<>|\"]*>$")
+
+
+async def _screen_output(cm, command: str, deadline: float, idle_ms: int) -> tuple[str, bool]:
+    """What the command printed, read off the text screen once it's quiet: the lines under the last "...>command", without
+    the prompt after them (all of the screen when that line has scrolled away). (text, idle); "" when it isn't in text mode."""
+    loop = asyncio.get_event_loop()
+    before, since = None, loop.time()
+    while True:
+        view = screen.render(await cm.get_screen())
+        lines = [x.rstrip() for x in view.text.split("\n")]
+        while lines and not lines[-1]:
+            lines.pop()
+        now = "\n".join(lines)
+        if now != before:
+            before, since = now, loop.time()
+        # Back at a prompt that was there a moment ago too, or a program that waits for something: nothing changes any more.
+        quiet = (loop.time() - since) * 1000
+        at_prompt = bool(lines) and bool(_PROMPT.match(lines[-1]))
+        idle = quiet >= (200 if at_prompt else idle_ms)
+        if idle or loop.time() >= deadline:
+            break
+        await asyncio.sleep(0.2)
+    typed = command.strip()[:40].lower()
+    for i in range(len(lines) - 1, -1, -1):
+        head, sep, rest = lines[i].partition(">")
+        if sep and typed and rest.strip().lower().startswith(typed[: max(1, view.cols - len(head) - 1)]):
+            wrapped = (len(head) + 1 + len(command) + view.cols - 1) // view.cols     # a long command takes several lines
+            lines = lines[i + max(1, wrapped):]
+            break
+    if at_prompt and lines and _PROMPT.match(lines[-1]):
+        lines.pop()
+    return "\n".join(lines).strip("\n"), idle
 
 
 def _looks_like_reload(command: str) -> bool:
