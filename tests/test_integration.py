@@ -563,3 +563,33 @@ async def test_parallel_typing_does_not_interleave(linked):
         assert lines == sorted(["DIR /W", "Z:\\CONFIG.COM -help", "VER"]), got
     finally:
         server._state["cm"] = None
+
+
+@pytest.mark.asyncio
+async def test_run_command_reads_the_screen_when_the_console_is_not_captured(linked, monkeypatch):
+    """DOSBox-X's own DOS writes to the screen without INT 29h: nothing is captured, but the output is there to read."""
+    cm, dos = linked
+    server._state["cm"] = cm
+    shown = ["C:\\>CD \\GAMES", "", "C:\\GAMES>"]
+    dos.set_screen(shown)
+
+    def feed(ascii_):
+        if ascii_ == 0x0D:
+            cmd = bytes(dos._line).decode("cp437")
+            dos._line.clear()
+            shown[-1] += cmd
+            shown.extend(["Packet driver for NE2000", "", "My address is 02:53", "", "C:\\GAMES>"])
+            dos.set_screen(shown)
+        else:
+            dos._line.append(ascii_)
+
+    monkeypatch.setattr(dos, "_feed", feed)
+    try:
+        res = await server.run_command("NE2000 0x60 10 0x300", timeout=5, idle_ms=300)
+        assert res["text"] == "Packet driver for NE2000\n\nMy address is 02:53"
+        assert res["from_screen"] is True and res["idle"] is True
+        # A second one gets its own output only.
+        res = await server.run_command("NE2000 -u", timeout=5, idle_ms=300)
+        assert res["text"].count("Packet driver") == 1
+    finally:
+        server._state.pop("cm", None)

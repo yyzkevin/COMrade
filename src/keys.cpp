@@ -36,7 +36,7 @@
 
 #define DEFER_CAP 128      /* deferred key words */
 static uint16_t deferBuf[ DEFER_CAP ];
-static unsigned deferHead = 0, deferTail = 0;   /* circular indices */
+static volatile unsigned deferHead = 0, deferTail = 0;   /* circular indices */
 
 static unsigned defer_count( void ) {
   return ( deferTail - deferHead ) & (DEFER_CAP - 1);
@@ -50,29 +50,31 @@ static int defer_push( uint16_t w ) {
   return 1;
 }
 
-/* Try to place one word into the BIOS buffer.  Returns 1 on success, 0 full. */
+/* Try to place one word into the BIOS buffer.  Returns 1 on success, 0 full.
+   Call with interrupts disabled. */
 static int kb_put( uint16_t w ) {
-  unsigned head, tail, next;
-  int ok = 0;
-  _disable();
-  head = PEEKW( KB_SEG, KB_HEAD );
-  tail = PEEKW( KB_SEG, KB_TAIL );
-  next = tail + 2;
+  unsigned head = PEEKW( KB_SEG, KB_HEAD );
+  unsigned tail = PEEKW( KB_SEG, KB_TAIL );
+  unsigned next = tail + 2;
   if ( next >= KB_END ) next = KB_START;
-  if ( next != head ) {                         /* not full */
-    POKEW( KB_SEG, tail, w );
-    POKEW( KB_SEG, KB_TAIL, next );
-    ok = 1;
-  }
-  _enable();
-  return ok;
+  if ( next == head ) return 0;                 /* full */
+  POKEW( KB_SEG, tail, w );
+  POKEW( KB_SEG, KB_TAIL, next );
+  return 1;
 }
 
+/* Taking a key off the queue and putting it into the BIOS buffer is ONE step, with interrupts off: the idle hook's
+   keys_pump() can be interrupted by the serial ISR, whose KEYS_SEND pumps too.  When only the BIOS buffer's pointers were
+   protected, the interrupting pump emptied the queue and the interrupted one then moved deferHead on past deferTail:
+   the ring looked full, and everything typed since the machine started (it's 128 keys) was typed once more. */
 void keys_pump( void ) {
-  while ( deferHead != deferTail ) {
-    if ( !kb_put( deferBuf[ deferHead ] ) ) break;   /* BIOS buffer full */
-    deferHead = ( deferHead + 1 ) & (DEFER_CAP - 1);
-  }
+  int more;
+  do {
+    _disable();
+    more = deferHead != deferTail && kb_put( deferBuf[ deferHead ] );
+    if ( more ) deferHead = ( deferHead + 1 ) & (DEFER_CAP - 1);
+    _enable();
+  } while ( more );                             /* until it's empty, or the BIOS buffer is full */
 }
 
 unsigned keys_inject( const uint8_t *pairs, unsigned npairs ) {
