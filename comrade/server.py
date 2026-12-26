@@ -73,6 +73,15 @@ _PREEMPT_POLL = 0.25
 _TAKEOVER_MARGIN = 5.0
 _MAX_GRACE = 300.0
 
+# Listed machines (--machines-from): how long the list stands before it is asked for again (s), how long a tool waits
+# for a machine another session is using, how long an agent gets to answer when its link is opened, and how long a
+# link is kept after the last tool that used it.
+_LIST_AGE = 2.0
+_BUSY_WAIT = 25.0
+_HELLO_WAIT = 1.0
+_PEEK_WAIT = 1.0            # ... and for a tool that only looks at how things are
+_IDLE_RELEASE = 20.0
+
 
 def _describe_holder(holder: dict | None) -> str:
     if not holder:
@@ -112,9 +121,12 @@ class Machine:
     then is the cable open.  `inflight`/`critical` count running box tools
     (see _box_op), `epoch` bumps on every park, `watch` is the owner's
     takeover watcher, and `preempted_by` names the session that last took the
-    link by force."""
+    link by force.  `listed` is set (to its endpoint, as listed) on a machine
+    that comes from --machines-from: its link is taken when a tool uses the
+    machine and let go when it hasn't been used for a while, so several
+    sessions share it; `pinned` keeps one that link_toggle took."""
 
-    def __init__(self, name: str, spec: dict, lock: bool = True):
+    def __init__(self, name: str, spec: dict, lock: bool = True, listed: str | None = None):
         self.name = name
         self.spec = spec
         new_cm = lambda: ConnectionManager(op_timeout=CONFIG["op_timeout"], chunk_max=CONFIG["chunk_max"])
@@ -140,6 +152,10 @@ class Machine:
         self.preempted_by: dict | None = None
         self.listener: Listener | None = None   # transport "listen": the agent dials us
         self.starting: asyncio.Task | None = None
+        self.listed = listed
+        self.pinned = False
+        self.idle: asyncio.Task | None = None
+        self.taking = asyncio.Lock()
 
     def serial_spec(self) -> dict:
         """The spec of the route that is a serial line (the only one, or a dual machine's second)."""
@@ -232,6 +248,9 @@ class Machine:
                         self.name, _describe_holder(self.lock.read_holder()))
 
     async def stop(self):
+        if self.idle is not None:
+            self.idle.cancel()
+            self.idle = None
         if self.active:
             await self.go_parked()
         if self.lock is not None:
@@ -253,10 +272,46 @@ class Machine:
         if self.lock is not None:
             self.watch = asyncio.create_task(self._preempt_watch())
 
+    async def use(self, patience: float) -> None:
+        """Before a tool uses a listed machine: take its link if this session hasn't
+        got it, waiting up to `patience` seconds for a session that is using it.  If
+        it stays busy the tool's gate() says so."""
+        if self.idle is not None:
+            self.idle.cancel()
+            self.idle = None
+        if not self.listed or self.active:
+            return
+        async with self.taking:
+            until = time.monotonic() + patience
+            while not self.active and not self.lock.try_acquire(CONFIG.get("label", "")):
+                if time.monotonic() >= until:
+                    return
+                self.lock.want()
+                await asyncio.sleep(0.1)
+            if self.active:
+                return
+            await self.go_active()
+            until = time.monotonic() + _HELLO_WAIT
+            while self.routes and time.monotonic() < until and not (
+                    self.cm.connected.is_set() or self.cm.console_mode):
+                await asyncio.sleep(0.05)
+
+    def used(self) -> None:
+        """After a tool: let a listed machine's link go once it has been idle a while."""
+        if self.listed and self.active and not self.pinned and not self.inflight and self.idle is None:
+            self.idle = asyncio.create_task(self._let_go())
+
+    async def _let_go(self) -> None:
+        await asyncio.sleep(_IDLE_RELEASE)
+        self.idle = None
+        if self.active and not self.inflight and not self.pinned:
+            await self.go_parked()
+
     async def go_parked(self) -> None:
         """Stop owning the link: gate new box tools, close the cable, then drop the
         lock, in that order, so the next owner never finds the port still open."""
         self.active = False
+        self.pinned = False
         self.epoch += 1
         watch, self.watch = self.watch, None
         if watch is not None and watch is not asyncio.current_task():
@@ -292,6 +347,7 @@ class Machine:
             raise RuntimeError(
                 f"this comrade session is PARKED for machine {self.name!r} -- it does not "
                 f"hold that DOS link ({who}). Call link_toggle to take it when it is free. "
+                + ("It is busy there: try again in a moment. " if self.listed else "") +
                 "If the user wants this session to have it now, link_toggle with "
                 "force=True takes it from the holder.")
         return self.cm
@@ -301,7 +357,9 @@ class Machine:
         if self.lock is not None:
             out["link_target"] = self.lock.target
             if not self.active:
-                out["link_held_by"] = self.lock.read_holder()
+                holder = self.lock.read_holder()
+                if not (self.listed and holder and holder["pid"] == os.getpid()):      # (let go: free)
+                    out["link_held_by"] = holder
                 if self.preempted_by:
                     out["link_taken_by_force"] = self.preempted_by
         return out
@@ -315,6 +373,9 @@ class Machine:
         me = os.getpid()
         while self.active:
             await asyncio.sleep(_PREEMPT_POLL)
+            if self.listed and not self.pinned and not self.inflight and lock.wanted():
+                await self.go_parked()          # only borrowed, and another session's turn
+                return
             req = lock.read_request()
             if req is None or req["pid"] == me:
                 continue
@@ -351,6 +412,7 @@ class Machine:
             got = lock.try_acquire(label)       # it may have let go right at the end
         if got:
             await self.go_active()
+            self.pinned = True
             return {"machine": self.name, "active": True, "action": "taken", "forced": True,
                     "from": holder, "connected": self.cm.connected.is_set(), "dos": self.cm.hello}
         now = lock.read_holder()
@@ -454,25 +516,89 @@ def _need_screen(machine: str | None = None) -> look_mod.Channel:
     return ch
 
 
-def _box_op(critical: bool = False):
+class _Listing:
+    """--machines-from: a command that prints the machines there are now, one NAME=ENDPOINT a line, for a host where
+    they come and go (emulators in a sandbox). It is run when a tool needs to know, not all the time."""
+
+    def __init__(self):
+        self.at = 0.0
+        self.lock = asyncio.Lock()
+
+    async def refresh(self, age: float = 0.0) -> None:
+        cmd = CONFIG.get("machines_from")
+        if not cmd or time.monotonic() - self.at < age:
+            return
+        async with self.lock:
+            if time.monotonic() - self.at < age:
+                return
+            try:
+                p = await asyncio.create_subprocess_shell(
+                    cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE)
+                try:
+                    out, _ = await asyncio.wait_for(p.communicate(), 10)
+                except asyncio.TimeoutError:
+                    p.kill()
+                    raise
+                if p.returncode:
+                    raise RuntimeError(f"exit code {p.returncode}")
+            except Exception as exc:  # noqa: BLE001 -- what is known already stays
+                log.warning("--machines-from gave no list: %s", exc or type(exc).__name__)
+                return
+            finally:
+                self.at = time.monotonic()
+            await self._take_over(out.decode(errors="replace"))
+
+    @staticmethod
+    async def _take_over(text: str) -> None:
+        there = {}
+        for line in text.splitlines():
+            name, sep, endpoint = line.strip().partition("=")
+            if sep and name.strip() and endpoint.strip():
+                there[name.strip()] = endpoint.strip()
+        for name, m in list(_machines.items()):
+            if m.listed and there.get(name) != m.listed and not m.inflight:     # gone, or somewhere else now
+                del _machines[name]
+                await m.stop()
+        for name, endpoint in there.items():
+            if name not in _machines:
+                try:
+                    _machines[name] = Machine(name, parse_endpoint(endpoint, CONFIG.get("baud", 115200)), listed=endpoint)
+                except ValueError as exc:
+                    log.warning("--machines-from: %s: %s", name, exc)
+
+
+_listing: _Listing | None = None
+
+
+async def _look_for_machines(age: float = 0.0) -> None:
+    if _listing is not None:
+        await _listing.refresh(age)
+
+
+def _box_op(critical: bool = False, patience: float = _BUSY_WAIT):
     """Mark a tool as driving the box.  While it runs it counts as in flight on
     its machine, so a forced takeover lets it finish within the requester's
     grace period.  A critical tool (a write) always finishes before the link is
-    handed over: a write cut in half can leave a stub over a good file."""
+    handed over: a write cut in half can leave a stub over a good file.
+    On a listed machine it also takes the link first (see Machine.use)."""
     def deco(fn):
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
+            if _state.get("cm") is None:
+                await _look_for_machines(_LIST_AGE)
             try:
                 m = None if _state.get("cm") is not None else _machine(kwargs.get("machine"))
             except Exception:                   # noqa: BLE001 -- the tool reports it
                 m = None
             if m is None:
                 return await fn(*args, **kwargs)
-            epoch = m.epoch
             m.inflight += 1
             if critical:
                 m.critical += 1
+            epoch = m.epoch
             try:
+                await m.use(patience)
+                epoch = m.epoch
                 return await fn(*args, **kwargs)
             except Exception as exc:
                 pre = m.preempted_by
@@ -486,6 +612,7 @@ def _box_op(critical: bool = False):
                 m.inflight -= 1
                 if critical:
                     m.critical -= 1
+                m.used()
         return wrapper
     return deco
 
@@ -520,12 +647,16 @@ async def _lifespan(_server: FastMCP):
         specs[DEFAULT_NAME] = {k: CONFIG[k] for k in ("transport", "host", "port", "device", "baud")}
     for name, spec in specs.items():
         await _add_machine(name, spec)
+    global _listing
+    _listing = _Listing() if CONFIG.get("machines_from") else None
+    await _look_for_machines()
     try:
         yield {"machines": _machines}
     finally:
         for m in list(_machines.values()):
             await m.stop()
         _machines.clear()
+        _listing = None
         _state["started"] = False
 
 
@@ -542,6 +673,7 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "round-trip ping when connected. `channels` says how the "
                       "machine is reached (network, serial, screen), and `screen` whether its "
                       "screen channel answers.")
+@_box_op(patience=_PEEK_WAIT)
 async def dos_status(machine: MachineArg = None) -> dict:
     if machine is None and _state.get("cm") is not None:
         cm, m = _state["cm"], None
@@ -581,13 +713,18 @@ async def dos_status(machine: MachineArg = None) -> dict:
 async def machines_list() -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
+    await _look_for_machines()
+    listed = [m for m in _machines.values() if m.listed and m.routes]
+    await asyncio.gather(*(m.use(_PEEK_WAIT) for m in listed))      # to see which have COMRADE answering
+    for m in listed:
+        m.used()
     out = []
     for name, m in sorted(_machines.items()):
         st = m.cm.status()
         st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
         if m.screen is not None:
             st["screen"] = m.screen.status()
-        if not m.active:
+        if not m.active and (m.routes or not m.listed):
             st["mode"] = "parked"
         out.append(st)
     return {"machines": out}
@@ -609,6 +746,7 @@ async def machines_list() -> dict:
 async def machine_add(name: str, endpoint: str) -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
+    await _look_for_machines()
     name = name.strip()
     if not name or len(name) > 40:
         raise ValueError("give the machine a short name")
@@ -705,6 +843,10 @@ async def link_toggle(machine: MachineArg = None, force: bool = False, grace: fl
     if m.lock is None:
         return {"machine": m.name, "managed": False, "active": True,
                 "note": "link ownership not enabled for this machine"}
+    if m.active and m.listed and not m.pinned:          # borrowed for a tool: now kept
+        m.pinned = True
+        return {"machine": m.name, "active": True, "action": "acquired",
+                "connected": m.cm.connected.is_set(), "dos": m.cm.hello}
     if m.active:
         if force:
             return {"machine": m.name, "active": True, "action": "noop",
@@ -714,6 +856,7 @@ async def link_toggle(machine: MachineArg = None, force: bool = False, grace: fl
                 "note": "link freed; another session can take it now"}
     if m.lock.try_acquire(CONFIG.get("label", "")):
         await m.go_active()
+        m.pinned = True
         return {"machine": m.name, "active": True, "action": "acquired",
                 "connected": m.cm.connected.is_set(), "dos": m.cm.hello}
     holder = m.lock.read_holder()

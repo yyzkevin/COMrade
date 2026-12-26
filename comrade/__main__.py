@@ -45,6 +45,11 @@ def main() -> int:
                          "A screen channel (86box:SOCKET, qemu:SOCKET, x11:DISPLAY/WINDOW, screen:SOCKET) goes alone or joined "
                          "with + to those. "
                          "More can be added at run time with machine_add.")
+    ap.add_argument("--machines-from", metavar="COMMAND",
+                    help="a command that prints the machines there are now, one NAME=ENDPOINT a line, for a host where they "
+                         "come and go (emulators in a sandbox). It is run again when a tool needs to know, so a machine "
+                         "started later is simply there. The link of such a machine is taken when a tool uses it and let go "
+                         "when idle, so several sessions can share them.")
     ap.add_argument("--no-default-machine", action="store_true",
                     help="start with no machines (instead of a default 'dos' machine on "
                          "/dev/ttyUSB0); add them later with machine_add. For hosts where "
@@ -97,7 +102,8 @@ def main() -> int:
                              device=args.serial or "/dev/ttyUSB0", baud=args.baud)
     server.CONFIG.update(op_timeout=args.op_timeout, chunk_max=args.chunk_max)
     server.CONFIG.update(link=args.link, label=args.label)
-    server.CONFIG["no_default"] = bool(args.no_default_machine and not (args.tcp or args.serial or args.listen))
+    server.CONFIG["machines_from"] = args.machines_from
+    server.CONFIG["no_default"] = bool((args.no_default_machine or args.machines_from) and not (args.tcp or args.serial or args.listen))
 
     server.mcp.run(transport="stdio")
     return 0
