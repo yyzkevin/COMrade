@@ -230,6 +230,8 @@ python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:
 
 **Its screen too.** `--machine vm=tcp:127.0.0.1:7777+86box:/run/vm.sock` adds a screen channel; `--machine vm=86box:/run/vm.sock` is a machine with nothing else. See [doc/SCREEN.md](doc/SCREEN.md).
 
+**Machines that come and go.** `--machines-from COMMAND` names a command that prints the machines there are now, one `NAME=ENDPOINT` a line (emulators in a sandbox, say). It is run again when a tool needs to know, so a machine started later is there without `machine_add`, and one that has gone is dropped. Several sessions share such machines: a tool takes the link when it needs it, waits its turn (up to 25 s) while another session's tool is using it, and lets it go when idle. `link_toggle` keeps it.
+
 ## Getting COMRADE onto a box with nothing but a serial cable
 
 No floppy, no network, no way to copy files over? COMRADE can install itself through the DOS console, on any DOS:

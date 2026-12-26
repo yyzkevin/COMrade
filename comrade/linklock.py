@@ -177,6 +177,25 @@ class LinkLock:
             except OSError:
                 pass
 
+    # -- waiting in turn (listed machines, server.py) ------------------------
+
+    def want(self) -> None:
+        """Say that this session waits for the link: an owner that only borrows it
+        lets go as soon as it is idle.  Repeated while waiting; it lapses in 2 s."""
+        try:
+            with open(self.path + ".want", "w", encoding="ascii") as fh:
+                fh.write(str(os.getpid()))
+        except OSError:
+            pass
+
+    def wanted(self) -> bool:
+        """Is another session waiting for the link now?"""
+        try:
+            with open(self.path + ".want", encoding="ascii") as fh:
+                return time.time() - os.fstat(fh.fileno()).st_mtime < 2 and fh.read() not in ("", str(os.getpid()))
+        except OSError:
+            return False
+
     # -- internal ---------------------------------------------------------
 
     def _load_request(self) -> dict | None:
