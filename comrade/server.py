@@ -15,6 +15,10 @@ standing in for the COM port under QEMU.  Tools map onto the control protocol:
   file_setattr  -> FILE_ATTR      (out-of-band get-modify-set of DOS attributes)
   run_command   -> KEYS_SEND + CONSOLE_GET poll loop
   dos_status    -> connection + HELLO info / ping
+  screen        -> the screen channel, or the agent (screens/look.py: press, wait, look)
+
+A machine has channels: the agent over a network and/or a serial line, and a screen channel (its picture,
+keyboard and mouse from outside, see screens/ and doc/SCREEN.md), in any mix.
 
 Link ownership.  Every MCP client (each Claude Code / Codex window, the IDE,
 the desktop app) runs its own bridge process.  So that two of them never drive
@@ -39,14 +43,17 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
 from . import console as console_mod
 from . import bootstrap as bootstrap_mod
-from . import keymap, protocol, screen
+from . import keymap, protocol, screen, screens
 from .connection import ConnectionManager, Listener
 from .routes import DualLink
 from .linklock import LinkLock
+from .screens import look as look_mod
+from .screens import strokes as strokes_mod
 
 log = logging.getLogger("comrade.server")
 
@@ -80,6 +87,24 @@ def _who(d: dict) -> str:
     return f"pid {d['pid']}{lbl}"
 
 
+class NoAgent:
+    """Stands in for the connection on a machine that has only a screen channel: there is no COMRADE to ask."""
+
+    def __init__(self, name: str):
+        self._name = name
+        self.connected = asyncio.Event()        # never set
+        self.hello = None
+
+    def status(self) -> dict:
+        return {"connected": False, "mode": "screen", "dos": None}
+
+    def __getattr__(self, attr):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        raise RuntimeError(f"machine {self._name!r} has only a screen channel, no COMRADE agent, so this tool can't work on "
+                           "it. screen, keys_send, key_down, key_up, screenshot and the mouse tools do.")
+
+
 class Machine:
     """One DOS box: its connection, and whether THIS process owns its link.
 
@@ -97,10 +122,15 @@ class Machine:
             # One machine, two routes (network first, then its serial line): see routes.py.
             self.routes = [(sp, new_cm()) for sp in spec["routes"]]
             (net_sp, net_cm), (ser_sp, ser_cm) = self.routes
-            self.cm = DualLink(net_cm, ser_cm, self.endpoint(net_sp), self.endpoint(ser_sp))
+            self.cm = DualLink(net_cm, ser_cm, self.agent_endpoint(net_sp), self.agent_endpoint(ser_sp))
+        elif spec["transport"] == "none":
+            self.cm, self.routes = NoAgent(name), []
         else:
             self.cm = new_cm()
             self.routes = [(spec, self.cm)]
+        self.screen: look_mod.Channel | None = None
+        if spec.get("screen"):
+            self.set_screen(spec["screen"])
         self.lock: LinkLock | None = LinkLock.for_target(self.target()) if lock else None
         self.active = False
         self.inflight = 0
@@ -115,10 +145,22 @@ class Machine:
         """The spec of the route that is a serial line (the only one, or a dual machine's second)."""
         return self.spec["routes"][1] if self.spec["transport"] == "dual" else self.spec
 
-    def endpoint(self, sp: dict | None = None) -> str:
+    def set_screen(self, spec: dict) -> None:
+        self.screen = look_mod.Channel(screens.make(spec), screens.show(spec))
+
+    def channels(self) -> list[str]:
+        kinds = [sp["transport"] for sp in (self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec])]
+        return (["serial" if k in ("serial", "rfc2217") else "network" for k in kinds if k != "none"]
+                + (["screen"] if self.screen else []))
+
+    def endpoint(self) -> str:
+        parts = [] if self.spec["transport"] == "none" else [self.agent_endpoint()]
+        return "+".join(parts + ([self.screen.endpoint] if self.screen else []))
+
+    def agent_endpoint(self, sp: dict | None = None) -> str:
         sp = sp or self.spec
         if sp["transport"] == "dual":
-            return "+".join(self.endpoint(r) for r in sp["routes"])
+            return "+".join(self.agent_endpoint(r) for r in sp["routes"])
         if sp["transport"] in ("tcp", "listen", "rfc2217"):
             return f"{sp['transport']}:{sp['host']}:{sp['port']}"
         return f"serial:{sp['device']}@{sp['baud']}"
@@ -126,8 +168,11 @@ class Machine:
     def target(self) -> str:
         """A stable id for the physical link, so the lock is shared only between
         sessions pointed at the SAME box (the speed is not part of it).  A machine
-        with two routes is locked by its serial line's."""
+        with two routes is locked by its serial line's, one with an agent and a screen
+        by the agent's link."""
         sp = self.serial_spec()
+        if sp["transport"] == "none":
+            return f"screen:{screens.show(self.spec['screen'])}"
         if sp["transport"] == "listen":
             return f"listen:{sp['host']}:{sp['port']}"
         if sp["transport"] in ("tcp", "rfc2217"):
@@ -229,6 +274,8 @@ class Machine:
                 pass
         for _sp, cm in self.routes:
             await cm.stop()
+        if self.screen is not None:             # a KVM or a socket may take one client only
+            await self.screen.close()
         if self.listener is not None:           # free the port for whoever owns the link next
             await self.listener.close()
             self.listener = None
@@ -325,8 +372,17 @@ _state: dict = {"started": False, "cm": None}   # "cm": a single injected link (
 def parse_endpoint(text: str, baud: int = 115200) -> dict:
     """'tcp:HOST:PORT', 'HOST:PORT', 'listen:[HOST:]PORT' (wait for COMRADE /connect),
     'rfc2217:HOST:PORT' (a serial server whose speed can be changed: RFC 2217, as ser2net speaks it),
-    'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3')."""
+    'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3'), or a screen channel (screens/: '86box:SOCKET',
+    'qemu:SOCKET', 'x11:DISPLAY/WINDOW', 'screen:SOCKET'). Joined with + for a machine with several."""
     t = text.strip()
+    parts = [x.strip() for x in t.split("+")]
+    seen = [x for x in parts if screens.is_screen(x)]
+    if seen:
+        if len(seen) > 1:
+            raise ValueError(f"can't read endpoint {text!r}: a machine has one screen channel")
+        rest = [x for x in parts if x is not seen[0]]
+        agent = parse_endpoint("+".join(rest), baud) if rest else {"transport": "none"}
+        return {**agent, "screen": screens.parse(seen[0])}
     if "+" in t:
         # Two routes to one machine: a network one (tcp:, listen:) and a serial line (serial:, rfc2217:).
         specs = [parse_endpoint(x, baud) for x in t.split("+")]
@@ -380,6 +436,22 @@ def _cm(machine: str | None = None) -> ConnectionManager:
     if machine is None and _state.get("cm") is not None:
         return _state["cm"]
     return _machine(machine).gate()
+
+
+def _screen(machine: str | None = None) -> look_mod.Channel | None:
+    """The machine's screen channel, if it has one -- refused (PARKED) like _cm."""
+    if machine is None and _state.get("cm") is not None:
+        return None
+    m = _machine(machine)
+    m.gate()
+    return m.screen
+
+
+def _need_screen(machine: str | None = None) -> look_mod.Channel:
+    ch = _screen(machine)
+    if ch is None:
+        raise RuntimeError("this machine has no screen channel: screen_attach adds one")
+    return ch
 
 
 def _box_op(critical: bool = False):
@@ -467,7 +539,9 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
 @mcp.tool(name="dos_status",
           description="Connection status to the DOS box plus its HELLO info "
                       "(screen size, protocol version, machine). Includes a "
-                      "round-trip ping when connected.")
+                      "round-trip ping when connected. `channels` says how the "
+                      "machine is reached (network, serial, screen), and `screen` whether its "
+                      "screen channel answers.")
 async def dos_status(machine: MachineArg = None) -> dict:
     if machine is None and _state.get("cm") is not None:
         cm, m = _state["cm"], None
@@ -475,6 +549,10 @@ async def dos_status(machine: MachineArg = None) -> dict:
         m = _machine(machine)
         cm = m.cm
     st = cm.status()
+    if m is not None:
+        st["channels"] = m.channels()
+        if m.screen is not None:
+            st["screen"] = m.screen.status()
     if m is not None and m.lock is not None:
         st.update(m.link_info())
         if not m.active:                  # parked: can't ping a cable we don't own
@@ -487,6 +565,8 @@ async def dos_status(machine: MachineArg = None) -> dict:
         except Exception as exc:  # noqa: BLE001
             st["rtt_ms"] = None
             st["ping_error"] = str(exc)
+    if m is not None and m.screen is not None:
+        st["screen"] = await m.screen.probe()
     return st
 
 
@@ -496,14 +576,17 @@ async def dos_status(machine: MachineArg = None) -> dict:
                       "'console' (a plain DOS prompt is on the line after CTTY COMx: use "
                       "bootstrap_agent to install and start COMRADE), or 'waiting' (nothing "
                       "answering yet), or 'parked' (another session owns that machine's link: "
-                      "see link_toggle). Pass a name as `machine` to the other tools.")
+                      "see link_toggle), or 'screen' (a screen channel only, no agent). `channels` lists "
+                      "how each is reached: network, serial, screen. Pass a name as `machine` to the other tools.")
 async def machines_list() -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
     out = []
     for name, m in sorted(_machines.items()):
         st = m.cm.status()
-        st.update(name=name, endpoint=m.endpoint(), **m.link_info())
+        st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
+        if m.screen is not None:
+            st["screen"] = m.screen.status()
         if not m.active:
             st["mode"] = "parked"
         out.append(st)
@@ -517,7 +600,10 @@ async def machines_list() -> dict:
                       "(a serial server whose speed can be changed, e.g. ser2net) or "
                       "serial:DEVICE[@BAUD] (e.g. serial:/dev/ttyUSB0@115200), or a network endpoint and a serial line joined "
                       "with + for one machine with two routes (e.g. listen:2001+serial:/dev/ttyUSB0@115200: requests "
-                      "go over the network while it answers, and on the serial line when it doesn't). The link comes up in the background and "
+                      "go over the network while it answers, and on the serial line when it doesn't). A screen "
+                      "channel (the machine's picture, keyboard and mouse from outside: 86box:SOCKET, qemu:SOCKET, "
+                      "x11:DISPLAY/WINDOW or screen:SOCKET, see screen_attach) goes alone, for a machine without an agent, or "
+                      "joined with + to the others. The link comes up in the background and "
                       "reconnects by itself; check it with machines_list. If another session "
                       "owns that link, the machine is added parked (see link_toggle).")
 async def machine_add(name: str, endpoint: str) -> dict:
@@ -531,8 +617,49 @@ async def machine_add(name: str, endpoint: str) -> dict:
     if m.active:
         await asyncio.sleep(0.5)      # let a quick HELLO or DOS prompt arrive before reporting
     st = m.cm.status()
-    st.update(name=name, endpoint=m.endpoint(), **m.link_info())
+    st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
+    if m.screen is not None:
+        st["screen"] = await m.screen.probe() if m.active else m.screen.status()
     return st
+
+
+@mcp.tool(name="screen_attach",
+          description="Give a connected machine a screen channel: its picture, keyboard and mouse from outside, "
+                      "so BIOS setup, boot menus, Windows and games can be seen and driven, agent or not. endpoint: "
+                      "86box:SOCKET (86Box's --automation socket), qemu:SOCKET (QEMU's -monitor or -qmp socket), "
+                      "x11:DISPLAY/WINDOW NAME (a window on an X display, e.g. x11::1/dosbox) or screen:SOCKET (a "
+                      "program that offers a screen itself); SOCKET is a path or HOST:PORT. Replaces the one it has. For "
+                      "a machine that has nothing else, use machine_add with this endpoint.")
+@_box_op()
+async def screen_attach(endpoint: str, machine: MachineArg = None) -> dict:
+    m = _machine(machine)
+    if not screens.is_screen(endpoint):
+        raise ValueError(f"{endpoint!r} isn't a screen endpoint: use 86box:, qemu:, x11: or screen:")
+    spec = screens.parse(endpoint)
+    m.gate()
+    old = m.screen
+    m.set_screen(spec)
+    m.spec = {**m.spec, "screen": spec}
+    if old is not None:
+        await old.close()
+    return {"machine": m.name, "channels": m.channels(), "screen": await m.screen.probe()}
+
+
+@mcp.tool(name="screen_detach",
+          description="Take a machine's screen channel away; its agent link stays. (A machine that has only a "
+                      "screen channel is let go with machine_remove.)")
+@_box_op()
+async def screen_detach(machine: MachineArg = None) -> dict:
+    m = _machine(machine)
+    m.gate()
+    if m.screen is None:
+        return {"machine": m.name, "action": "noop", "channels": m.channels()}
+    if m.spec["transport"] == "none":
+        raise ValueError(f"machine {m.name!r} has nothing but its screen channel: use machine_remove")
+    ch, m.screen = m.screen, None
+    m.spec = {k: v for k, v in m.spec.items() if k != "screen"}
+    await ch.close()
+    return {"machine": m.name, "action": "detached", "channels": m.channels()}
 
 
 @mcp.tool(name="machine_remove",
@@ -675,6 +802,13 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
 @_box_op()
 async def screen_read(annotate_cursor: bool = False, include_cells: bool = False, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    ch = _screen(machine)
+    if ch is not None and not cm.connected.is_set():
+        lines = await ch.call("text") if "text" in await ch.can() else None
+        if lines is None:
+            raise RuntimeError("no COMRADE agent answers, and the screen channel has no text to read now: "
+                               "use the screen tool, which gives the picture")
+        return {"rows": len(lines), "text": "\n".join(lines), "from": "screen"}
     payload = await cm.get_screen()
     view = screen.render(payload)
     return view.to_dict(include_cells=include_cells, annotate_cursor=annotate_cursor)
@@ -726,13 +860,36 @@ def _typing_lock(cm) -> asyncio.Lock:
                       "to the keyboard controller (a real INT 9) so it also "
                       "reaches games and full-screen apps that bypass the BIOS. "
                       "Keys are paced at ~human speed in buffer-safe batches; pass "
-                      "delay_ms to change the per-key rate (0 = send all at once).")
+                      "delay_ms to change the per-key rate (0 = send all at once). "
+                      "On a machine with a screen channel the keys go in on its own "
+                      "keyboard (via='auto'), which works everywhere -- BIOS setup, "
+                      "Windows, before the agent runs -- and takes {Alt+N} {Ctrl+Alt+Del} "
+                      "too; via='agent' or 'screen' picks one. To see what comes of the "
+                      "keys in the same step, use the screen tool.")
 @_box_op()
 async def keys_send(keys: str, method: str = "bios",
-                    delay_ms: float | None = None, machine: MachineArg = None) -> dict:
+                    delay_ms: float | None = None, via: str = "auto", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    ch = await _keyboard(machine, via, "keys")
     async with _typing_lock(cm):
+        if ch is not None:
+            st = strokes_mod.parse(keys)
+            await ch.call("keys", st)
+            return {"ok": True, "method": "screen", "keys": len(st)}
         return await _keys_send(cm, keys, method, delay_ms)
+
+
+async def _keyboard(machine: str | None, via: str, what: str) -> look_mod.Channel | None:
+    """The screen channel, when keys are to go through it; None for the agent."""
+    if via not in ("auto", "agent", "screen"):
+        raise ValueError("via is auto, agent or screen")
+    ch = _need_screen(machine) if via == "screen" else _screen(machine) if via == "auto" else None
+    if ch is None:
+        return None
+    if via == "auto" and what not in await ch.can() and _cm(machine).connected.is_set():
+        return None
+    await ch.need(what, "press keys" if what == "keys" else "hold a key down")
+    return ch
 
 
 async def _keys_send(cm, keys: str, method: str, delay_ms: float | None) -> dict:
@@ -752,10 +909,17 @@ async def _keys_send(cm, keys: str, method: str, delay_ms: float | None) -> dict
           description="Press and HOLD a key down (hardware injection, no release) "
                       "-- for games / held keys. key is a name like 'Up', 'Left', "
                       "'Space', 'Ctrl', or a single character. Release it with "
-                      "key_up. (8042 controller; needs the box to accept cmd 0xD2.)")
+                      "key_up. (8042 controller; needs the box to accept cmd 0xD2.) On a "
+                      "machine with a screen channel it is held on that keyboard, unless "
+                      "via='agent'.")
 @_box_op()
-async def key_down(key: str, machine: MachineArg = None) -> dict:
+async def key_down(key: str, via: str = "auto", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    ch = await _keyboard(machine, via, "hold")
+    if ch is not None:
+        for k in strokes_mod.name(key):
+            await ch.call("key", k, True)
+        return {"ok": True, "key": key, "event": "down", "method": "screen"}
     n = await cm.send_keys_raw(keymap.key_make(key))
     return {"ok": True, "key": key, "event": "down", "scancodes_sent": n}
 
@@ -764,10 +928,147 @@ async def key_down(key: str, machine: MachineArg = None) -> dict:
           description="Release a key previously held with key_down (hardware "
                       "injection). key as in key_down.")
 @_box_op()
-async def key_up(key: str, machine: MachineArg = None) -> dict:
+async def key_up(key: str, via: str = "auto", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    ch = await _keyboard(machine, via, "hold")
+    if ch is not None:
+        for k in reversed(strokes_mod.name(key)):
+            await ch.call("key", k, False)
+        return {"ok": True, "key": key, "event": "up", "method": "screen"}
     n = await cm.send_keys_raw(keymap.key_break(key))
     return {"ok": True, "key": key, "event": "up", "scancodes_sent": n}
+
+
+# ---- the screen: press, wait, look, in one step ----------------------------------
+
+async def _press(cm, ch, text: str, keys: str) -> None:
+    if ch is not None:
+        await ch.call("keys", strokes_mod.text(text) + strokes_mod.parse(keys))
+    else:
+        await cm.type_pairs(keymap.literal(text) + keymap.parse(keys), _KEY_DELAY_MS, _KEY_BATCH)
+
+
+def _beat(machine: str | None):
+    """While a tool waits: stop if the link is taken away, and give a sign of life every 5 s to a client that
+    gives up on a quiet tool."""
+    t0 = last = time.monotonic()
+
+    async def beat():
+        nonlocal last
+        _cm(machine)
+        if time.monotonic() - last >= 5:
+            last = time.monotonic()
+            try:
+                await mcp.get_context().report_progress(round(last - t0))
+            except Exception:  # noqa: BLE001 -- called outside a request, or the client doesn't want it
+                pass
+    return beat
+
+
+def _picture(png: bytes) -> ImageContent:
+    return ImageContent(type="image", mimeType="image/png", data=base64.b64encode(png).decode())
+
+
+@mcp.tool(name="screen",
+          description="Look at a machine's screen, after typing or pressing keys and waiting for what comes, in one step: use "
+                      "it instead of keys_send, a pause and a second look. Text screens come back as text, others as the "
+                      "picture. `type` is typed as it is (a line break is Enter), then `keys` are pressed, in keys_send's "
+                      "notation: {Enter} {Alt+N} {Ctrl+Alt+Del} {F8}. `until` is what to wait for: a text on the screen "
+                      "(\"Finish|Restart\": either one), \"change\", or \"settle\" (nothing moves). By default it waits until "
+                      "the screen has settled after keys, and not at all without them. `gone`: wait until this text is no "
+                      "longer there. It returns as soon as that happens, so give `seconds` generously (default 15 after keys, 120 with "
+                      "until or gone; at most 600). On a picture, wait for whole words, not for C:\\>. picture=true gives the "
+                      "picture of a text screen too; words=true adds the words read from a picture; fast=true runs an "
+                      "emulator that can (86Box) at full speed while waiting. Works through the machine's screen "
+                      "channel, and on text screens through the COMRADE agent alone.")
+@_box_op()
+async def screen_step(type: str = "", keys: str = "", until: str = "", gone: str = "", seconds: float | None = None,
+                      still: float | None = None, picture: bool = False, words: bool = False, fast: bool = False,
+                      machine: MachineArg = None):
+    cm = _cm(machine)
+    ch = _screen(machine)
+    agent = cm if cm.connected.is_set() else None
+    source = look_mod.Source(ch, agent, picture)
+    press = None
+    if type or keys:
+        kb = await _keyboard(machine, "auto", "keys")
+        strokes_mod.text(type), strokes_mod.parse(keys)     # a key that isn't there is said before anything is typed
+        press = lambda: _press(cm, kb, type, keys)          # noqa: E731
+    args = dict(until=until, gone=gone, seconds=seconds, still=still, beat=_beat(machine))
+    fast = fast and ch is not None and "fast" in await ch.can()
+    if press is None:
+        return _shown(*await _looking(ch, fast, source, None, args), words)
+    async with _typing_lock(cm):            # kept while waiting, so the next keys aren't typed into this
+        return _shown(*await _looking(ch, fast, source, press, args), words)
+
+
+async def _looking(ch, fast: bool, source, press, args) -> tuple:
+    if not fast:
+        return await look_mod.wait(source, press, **args)
+    await ch.call("fast", True)
+    try:
+        return await look_mod.wait(source, press, **args)
+    finally:
+        try:
+            await ch.call("fast", False)
+        except Exception as exc:  # noqa: BLE001 -- it may have been switched off meanwhile
+            log.warning("couldn't set the machine back to its own speed: %s", exc)
+
+
+def _shown(ok: bool, what: str, look: look_mod.Look, words: bool) -> list:
+    if look.lines is not None:
+        by = " (read by the agent)" if look.by_agent else ""
+        return [TextContent(type="text", text=f"{what}. Text screen{by}:\n" + ("\n".join(look.lines).rstrip() or "(blank)"))]
+    text = f"{what}. The picture ({look_mod.size(look.png)}):"
+    if words:
+        text += "\nWords on it:\n" + "\n".join(look.words())
+    return [TextContent(type="text", text=text), _picture(look.png)]
+
+
+@mcp.tool(name="screenshot",
+          description="The machine's screen now as a picture (PNG), from its screen channel, text mode or not. The screen "
+                      "tool does the same after pressing keys and waiting.")
+@_box_op()
+async def screenshot(machine: MachineArg = None):
+    ch = _need_screen(machine)
+    await ch.need("picture", "give a picture")
+    return [_picture(await ch.call("grab"))]
+
+
+@mcp.tool(name="mouse_move",
+          description="Move the mouse through the machine's screen channel: to a pixel of the picture, or with "
+                      "relative=true by a distance (an ordinary PC mouse only knows distances, and the system it is on may "
+                      "speed them up: move, look, correct).")
+@_box_op()
+async def mouse_move(x: int, y: int, relative: bool = False, machine: MachineArg = None) -> dict:
+    ch = _need_screen(machine)
+    if relative:
+        await ch.need("mouse-relative", "move the mouse by a distance")
+        await ch.call("mouse", dx=x, dy=y)
+    else:
+        await ch.need("mouse", "put the mouse on a pixel")
+        await ch.call("mouse", x, y)
+    return {"ok": True, "x": x, "y": y, "relative": relative}
+
+
+@mcp.tool(name="mouse_click",
+          description="Click through the machine's screen channel: at a pixel of the picture, or where the mouse is when "
+                      "x and y are left out. button: left, right or middle.")
+@_box_op()
+async def mouse_click(x: int | None = None, y: int | None = None, button: str = "left", double: bool = False,
+                      machine: MachineArg = None) -> dict:
+    if button not in ("left", "right", "middle"):
+        raise ValueError("button is left, right or middle")
+    if (x is None) != (y is None):
+        raise ValueError("give both x and y, or neither")
+    ch = _need_screen(machine)
+    if x is None:
+        if not {"mouse", "mouse-relative"} & await ch.can():
+            await ch.need("mouse", "use the mouse")
+    else:
+        await ch.need("mouse", "put the mouse on a pixel")
+    await ch.call("click", x, y, button, double)
+    return {"ok": True, "x": x, "y": y, "button": button, "double": double}
 
 
 # Direct disk<->disk transfers read/write the BRIDGE HOST's filesystem, so the

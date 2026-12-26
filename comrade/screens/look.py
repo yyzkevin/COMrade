@@ -1,0 +1,323 @@
+"""
+look.py - looking at a machine's screen and waiting for something on it, once for every kind of screen.
+
+A Source takes one Look after another: the screen channel's own text if it has it, or the agent's exact text
+screen, or the picture. wait() presses keys, then looks until a text is there or gone, the screen has changed,
+or it stands still. What makes that reliable:
+  - the first look is taken before the keys go out, so what came of them is never missed;
+  - after keys the screen counts as settled only once something has moved, or nothing has for the driver's `lag`:
+    a picture taken too soon still shows the old screen;
+  - a blinking cursor isn't a change;
+  - a screen that is away for a moment (a restart) is looked at again, not reported as an error.
+
+Pillow is needed to compare pictures, and the tesseract program to read words from them. Text screens need neither.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import re
+import shutil
+import subprocess
+import time
+
+from .. import screen as agent_screen
+from .base import Screen, ScreenError, png_size
+
+MAX_SECONDS = 600.0
+NEEDS_PILLOW = "comparing pictures of the screen needs Pillow on the bridge's computer: pip install 'comrade[screen]'"
+_TEXT_MODES = (0, 1, 2, 3, 7)
+
+
+def _pillow():
+    try:
+        from PIL import Image, ImageChops
+    except ImportError as exc:
+        raise ScreenError(NEEDS_PILLOW) from exc
+    return Image, ImageChops
+
+
+def _tesseract() -> None:
+    if not shutil.which("tesseract"):
+        raise ScreenError("reading text from a picture needs the tesseract program on the bridge's computer; without it, wait "
+                          "with until='change' or 'settle' and look at the picture")
+
+
+def ocr(img) -> list[str]:
+    """The words in a picture, read by Tesseract."""
+    _tesseract()
+    Image, _ = _pillow()
+    k = 4 if img.width <= 800 else 2        # black or white, then larger: old systems' small letters read best so
+    g = img.convert("L").point(lambda v: 255 if v > 127 else 0)
+    b = io.BytesIO()
+    g.resize((g.width * k, g.height * k), Image.LANCZOS).save(b, "PNG")
+    try:
+        r = subprocess.run(["tesseract", "-", "-", "--psm", "11"], input=b.getvalue(), capture_output=True, timeout=30,
+                           env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    except subprocess.TimeoutExpired:
+        return []
+    return [x.strip() for x in r.stdout.decode(errors="replace").split("\n") if re.search(r"[^\W_]{2}", x)]
+
+
+def _either(what: str) -> list[str]:
+    return [w.strip() for w in what.split("|") if w.strip()]
+
+
+def _flat(s: str) -> str:
+    return re.sub(r"\s+", " ", s).lower().strip()
+
+
+class Look:
+    """One look at the screen: its text lines, or its picture."""
+
+    def __init__(self, lines: list[str] | None = None, png: bytes | None = None, by_agent: bool = False):
+        self.lines, self.png, self.by_agent = lines, png, by_agent
+        self._img = None
+        self._words: list[str] | None = None
+
+    @property
+    def img(self):
+        if self._img is None:
+            Image, _ = _pillow()
+            try:
+                with Image.open(io.BytesIO(self.png)) as i:
+                    self._img = i.convert("RGB")
+            except (OSError, ValueError, SyntaxError) as exc:
+                raise ScreenError(f"the screen's picture can't be read: {exc}") from exc
+        return self._img
+
+    def moved(self, other: "Look") -> bool:
+        """Does it differ from another look by more than a blinking cursor?"""
+        if (self.lines is None) != (other.lines is None):
+            return True
+        if self.lines is not None:
+            return self.lines != other.lines
+        if self.png == other.png:
+            return False
+        a, b = self.img, other.img
+        if a.size != b.size:
+            return True
+        _, chops = _pillow()
+        box = chops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
+        if not box:
+            return False
+        s = a.width / 640
+        w, h = box[2] - box[0], box[3] - box[1]
+        return not ((w <= 4 * s and h <= 28 * s) or (w <= 12 * s and h <= 4 * s))
+
+    def same_as(self, other: "Look") -> None:
+        """Nothing moved since `other`: its words still hold (reading them takes a second or more)."""
+        if self.lines is None and other.lines is None:
+            self._words = other._words
+
+    def words(self) -> list[str]:
+        if self.lines is not None:
+            return self.lines
+        if self._words is None:
+            self._words = ocr(self.img)
+        return self._words
+
+    def can_tell(self, what: str) -> None:
+        """Refuse a text that couldn't be found for sure on this screen."""
+        if self.lines is None:
+            if any(len(re.findall(r"[^\W_]", w)) < 3 for w in _either(what)):
+                raise ScreenError(f'"{what}" can\'t be told for sure on this screen, which is a picture: wait for whole words '
+                                  "of three letters or more, or for 'settle'")
+            _tesseract()
+
+    def has(self, what: str) -> str | None:
+        """Which of the texts "a|b" is on the screen."""
+        self.can_tell(what)
+        here = _flat(" ".join(self.words()))
+        return next((w for w in _either(what) if _flat(w) in here), None)
+
+
+class Source:
+    """Where a machine's looks come from during one call. `channel` is its screen driver behind an async
+    `call(method, *args)`, `agent` its connection when COMRADE answers on it; either may be None."""
+
+    def __init__(self, channel=None, agent=None, picture: bool = False):
+        self.channel, self.picture = channel, picture
+        self.agent = None if picture and channel is not None else agent
+
+    @property
+    def poll(self) -> tuple[float, float]:
+        return self.channel.driver.poll if self.channel else (0.3, 1.0)
+
+    @property
+    def lag(self) -> float:
+        return self.channel.driver.lag if self.channel else 2.0
+
+    async def look(self) -> Look:
+        can: frozenset = await self.channel.can() if self.channel else frozenset()
+        if "text" in can and not (self.picture and "picture" in can):
+            lines = await self.channel.call("text")
+            if lines is not None:
+                return Look(lines)
+            if "picture" in can:
+                return Look(png=await self.channel.call("grab"))
+        if self.agent is not None:
+            try:
+                view = agent_screen.render(await self.agent.get_screen(timeout=3 if self.channel else None))
+                if view.mode in _TEXT_MODES:
+                    return Look(view.text.split("\n"), by_agent=True)
+                if self.channel is None:
+                    raise ScreenError(f"this machine is in graphics mode {view.mode:#x}, and it has no screen channel to take a "
+                                      "picture with (screen_attach adds one)")
+            except (OSError, TimeoutError, asyncio.TimeoutError, ValueError):
+                if self.channel is None:
+                    raise
+                self.agent = None               # it went away: pictures from here on
+        if self.channel is None:
+            raise ScreenError("this machine has no screen channel, and no COMRADE agent answers on it")
+        if "picture" not in can:
+            raise ScreenError("the screen isn't in a text mode, and this channel has no picture")
+        return Look(png=await self.channel.call("grab"))
+
+
+async def wait(source: Source, press=None, until: str = "", gone: str = "", seconds: float | None = None,
+               still: float | None = None, beat=None) -> tuple[bool, str, Look]:
+    """Look, `press` (an async function that sends the keys), and wait. (did it come, what happened, the last look).
+
+    until: a text ("Finish|Restart": either), "change", "settle", or "" (settled, after keys). gone: a text."""
+    until, gone = until.strip(), gone.strip()
+    if gone and until in ("change", "settle"):
+        until = ""
+    did = press is not None
+    if not (did or until or gone):
+        return True, "the screen now", await source.look()
+    limit = 120.0 if until or gone else 15.0
+    if seconds is not None:
+        limit = max(0.0, min(MAX_SECONDS, float(seconds)))
+    settle = until in ("", "settle") and not gone
+    quiet_for = max(0.3, float(still)) if still is not None else 2.0 if until == "settle" else 1.0
+    first = prev = await source.look()
+    if first.lines is None:
+        _pillow()                                       # say so before any key goes out
+    for w in (until, gone):
+        if w not in ("", "change", "settle"):
+            first.can_tell(w)
+    if did:
+        await press()
+    start = since = time.monotonic()
+    moved: float | None = None                          # when something last moved
+    down = 0
+    while True:
+        await asyncio.sleep(source.poll[0] if time.monotonic() - start < 5 else source.poll[1])
+        if beat is not None:
+            await beat()
+        try:
+            now = await source.look()
+            down = 0
+        except (ScreenError, OSError, TimeoutError, asyncio.TimeoutError):
+            down += 1                                   # restarting, or its page is away for a moment
+            if (source.channel is not None and down > 10) or time.monotonic() - start >= limit:
+                raise
+            await asyncio.sleep(1)
+            continue
+        if prev.by_agent and not now.by_agent and source.agent is None:
+            first = prev = now                          # the agent stopped answering: not a change on the screen
+            since = time.monotonic()
+            continue
+        t = time.monotonic() - start
+        if now.moved(prev):
+            moved, since = t, time.monotonic()
+        else:
+            now.same_as(prev)
+        quiet = time.monotonic() - since
+        if settle:
+            # After keys: once something has come of them and stands still, or nothing has moved for a while.
+            if quiet >= quiet_for and (not did or moved is not None or t >= source.lag):
+                return True, (f"settled after {moved:.1f} s" if moved is not None else
+                              f"nothing changed in {t:.0f} s" + (" after the keys" if did else "")), now
+        elif until == "change":
+            if moved is not None or now.moved(first):
+                return True, f"changed after {t:.1f} s", now
+        else:
+            hit = now.has(until) if until else None
+            if hit:
+                return True, f'"{hit}" is there after {t:.0f} s', now
+            if gone and not now.has(gone):
+                return True, f'"{gone}" is gone after {t:.0f} s', now
+        if t >= limit:
+            what = "it is still changing" if quiet < quiet_for else f"nothing has changed for the last {quiet:.0f} s"
+            if until not in ("", "settle", "change"):
+                what += f', and "{until}" isn\'t there'
+            elif gone:
+                what += f', and "{gone}" is still there'
+            return False, f"waited {t:.0f} s: {what}", now
+        prev = now
+
+
+def size(png: bytes) -> str:
+    return "%dx%d" % png_size(png)
+
+
+class Channel:
+    """A driver, as the bridge uses it: off the event loop, one call at a time."""
+
+    def __init__(self, driver: Screen, endpoint: str):
+        self.driver, self.endpoint = driver, endpoint
+        self.lock = asyncio.Lock()
+        self.error: str | None = None
+
+    async def call(self, method: str, *args, **kw):
+        def run():
+            self.driver.open()
+            return getattr(self.driver, method)(*args, **kw)
+        async with self.lock:
+            try:
+                r = await self._thread(run)
+            except Exception as exc:
+                self.error = str(exc) or type(exc).__name__
+                raise
+            self.error = None
+            return r
+
+    @staticmethod
+    async def _thread(fn):
+        """to_thread, but a cancelled caller still leaves the driver only once its call has ended."""
+        task = asyncio.ensure_future(asyncio.to_thread(fn))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.wait([task])
+            if not task.cancelled():
+                task.exception()
+            raise
+
+    async def can(self) -> frozenset:
+        if not self.driver.can:
+            await self.call("open")
+        return self.driver.can
+
+    async def need(self, what: str, sentence: str) -> None:
+        if what not in await self.can():
+            raise ScreenError(f"this screen channel ({self.endpoint}) can't {sentence}")
+
+    async def close(self) -> None:
+        async with self.lock:
+            await self._thread(self.driver.close)
+
+    async def probe(self) -> dict:
+        """Does it answer, and with what? One look."""
+        out = self.status()
+        try:
+            can = await self.can()
+            out["can"] = sorted(can)
+            lines = await self.call("text") if "text" in can else None
+            if lines is not None:
+                out.update(answers=True, showing=f"text, {len(lines)} rows")
+            elif "picture" in can:
+                out.update(answers=True, showing="picture, " + size(await self.call("grab")))
+            else:
+                out.update(answers=True, showing="graphics, no picture")
+            out.pop("error", None)
+        except Exception as exc:  # noqa: BLE001 -- the reason is the answer
+            out.update(answers=False, error=str(exc) or type(exc).__name__)
+        return out
+
+    def status(self) -> dict:
+        return {"endpoint": self.endpoint, "can": sorted(self.driver.can), **({"error": self.error} if self.error else {})}

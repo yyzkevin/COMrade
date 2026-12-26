@@ -173,6 +173,13 @@ def to_scancode_keys(s: str) -> list:
     return [to_scancodes(ch) for ch in s]
 
 
+def literal(s: str):
+    """(scancode, ascii) pairs that type text as it is: no brace tokens, no ^C."""
+    named = {"\n": "enter", "\t": "tab"}
+    return [_NAMED[named[c]] if c in named else (_scan_for(c), ord(c) & 0xFF)
+            for c in s.replace("\r\n", "\n").replace("\r", "\n")]
+
+
 def parse(s: str):
     """Return a list of (scancode, ascii) byte pairs."""
     pairs = []

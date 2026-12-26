@@ -25,6 +25,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Live screen snapshots.** B800 text-mode reads — chars, per-cell attributes, and cursor — for TUIs/editors and driving text menus.
 - **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved. Files can also stream **disk-to-disk** between the box and the bridge host (`file_read dest_path` / `file_write src_path`) without ever entering the model's context — verified end-to-end with a whole-file CRC-32 and retried on mismatch.
+- **See and drive it from outside.** A machine can also have a *screen channel*: its picture, keyboard and mouse through 86Box's or QEMU's control socket, an X window (DOSBox-X), or any program that speaks a small socket protocol. It works in BIOS setup, Windows and games, with or without the agent. The `screen` tool types, waits for a text, a change or stillness, and gives the screen back in one step. See **[doc/SCREEN.md](doc/SCREEN.md)**.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
 - **Squeezed for the wire, if you want.** With `/LZ` replies are LZSS-compressed (~3× on real output), worth it when 115200 baud is the bottleneck; it costs ~15 KB of memory, so it is off by default.
@@ -50,6 +51,9 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) |
 | | `key_down` / `key_up` | hold / release a key (hardware) — for games |
 | | `run_command` | type a command, run it, return its output once idle |
+| **Screen** | `screen` | type or press keys, wait for a text / a change / stillness, get the screen back (text or picture) in one step |
+| | `screenshot`, `mouse_move`, `mouse_click` | the picture and the mouse, through the machine's screen channel |
+| | `screen_attach` / `screen_detach` | give a machine a screen channel (`86box:`, `qemu:`, `x11:`, `screen:`) or take it away |
 | **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) |
 | | `dir_list` | directory listing — names, sizes, attributes, timestamps |
 | | `file_stat` | stat a single file/dir |
@@ -60,7 +64,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |
 | | `reboot` | warm-boot the box |
 | **Machines** | `machines_list` | every DOS box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link) |
-| | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT` or `serial:DEVICE[@BAUD]`) or let one go |
+| | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT`, `serial:DEVICE[@BAUD]`, a screen like `86box:SOCKET`, or several joined with `+`) or let one go |
 | | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port |
 | **Link** | `link_status` | does THIS session own a machine's link? who holds it if not |
 | | `link_toggle` | take the link (if free, or `force=True` from its holder) / release it |
@@ -224,6 +228,8 @@ python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:
 
 **One machine, two routes.** A PC on both its network card and its serial cable (`COMRADE /com1 /connect 192.168.1.10:2001`; it answers each request on the link it came in on) is one machine with both endpoints joined by `+`: `--machine pc=listen:2001+serial:/dev/ttyUSB0@115200`. Requests go over the network while it answers. A request that gets no answer there is sent again on the serial line; after two misses in a row the network is left alone for 30 s, then tried again. `dos_status` shows the route in use and both routes' state. The link lock is the serial line's.
 
+**Its screen too.** `--machine vm=tcp:127.0.0.1:7777+86box:/run/vm.sock` adds a screen channel; `--machine vm=86box:/run/vm.sock` is a machine with nothing else. See [doc/SCREEN.md](doc/SCREEN.md).
+
 ## Getting COMRADE onto a box with nothing but a serial cable
 
 No floppy, no network, no way to copy files over? COMRADE can install itself through the DOS console, on any DOS:
@@ -259,7 +265,9 @@ prompt), and `dos_status` says so.
 | `comrade/` | the Python MCP bridge (`bootstrap.py`: installing COMRADE over a CTTY console) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
+| `comrade/screens/` | the screen channel: its drivers, and the waiting they share |
 | `doc/PROTOCOL.md` | wire protocol spec |
+| `doc/SCREEN.md` | the screen channel: endpoints, tools, the socket protocol, writing a driver |
 | `STATUS.md` | architecture, design rationale, hardware bring-up |
 | `tests/` | Python unit suite + the QEMU end-to-end harness |
 
