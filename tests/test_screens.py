@@ -410,6 +410,32 @@ async def test_until_and_gone_on_a_text_screen():
     assert not ok and "\"Finish\" isn't there" in what
 
 
+async def test_a_wait_for_words_gives_up_on_a_screen_that_stands_still():
+    t0 = time.monotonic()
+    ok, what, look = await run_wait(Script(["Copying"], (0.3, ["Insert disk 2"])), until="Finish", seconds=30, stall=0.6)
+    assert not ok and look.lines == ["Insert disk 2"] and time.monotonic() - t0 < 10
+    assert "nothing on the screen has changed" in what and "\"Finish\" isn't there" in what
+    ok, what, _ = await run_wait(Script(["Please wait"]), press=False, gone="please wait", seconds=30, stall=0.4)
+    assert not ok and "is still there" in what
+    busy = Script(lambda: ["Copying", str(int(time.monotonic() * 5))])      # something moves: it isn't stuck
+    ok, what, _ = await run_wait(busy, until="Finish", seconds=1.5, stall=0.6)
+    assert not ok and "still changing" in what
+    ok, what, _ = await run_wait(Script(["Copying"]), until="Finish", seconds=1.2, stall=0)
+    assert not ok and what.startswith("waited")
+
+
+async def test_news_ends_a_wait(tmp_path, monkeypatch):
+    news = tmp_path / "news"
+    monkeypatch.setenv("COMRADE_NEWS_FILE", str(news))
+    waiting = asyncio.ensure_future(run_wait(Script(["Copying"]), until="Finish", seconds=30))
+    await asyncio.sleep(0.5)
+    news.touch()
+    ok, what, look = await asyncio.wait_for(waiting, 5)
+    assert not ok and "there is news" in what and look.lines == ["Copying"]
+    ok, what, _ = await run_wait(Script(["Copying"]), until="Finish", seconds=0.5)       # old news doesn't end the next one
+    assert not ok and what.startswith("waited")
+
+
 async def test_until_on_a_picture_reads_its_words(monkeypatch):
     read = []
     monkeypatch.setattr(look_mod, "_tesseract", lambda: None)

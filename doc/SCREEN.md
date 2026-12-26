@@ -65,6 +65,10 @@ How it waits, the same for every kind of screen:
 - The first look is taken before the keys go out. After keys the screen counts as settled once something has moved and then stood
   still, or when nothing has moved for a few seconds, so a picture of the old screen isn't taken for the new one.
 - A blinking cursor isn't a change.
+- Waiting for words (`until`, `gone`), it also comes back when nothing on the screen has changed for a minute: the machine may be
+  asking something nobody expected, or hang. `stall` sets that time; `stall=0` waits the whole `seconds`.
+- A program that runs the bridge can end a wait early: set `COMRADE_NEWS_FILE` to a file's path and touch that file. The tool then
+  returns at once and says that there is news.
 - A screen that is away for a moment (a restart) is looked at again.
 - On a picture, words are found by OCR: wait for whole words of three letters or more, not for `C:\>`.
 

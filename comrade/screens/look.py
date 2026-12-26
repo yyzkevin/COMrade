@@ -8,7 +8,10 @@ or it stands still. What makes that reliable:
   - after keys the screen counts as settled only once something has moved, or nothing has for the driver's `lag`:
     a picture taken too soon still shows the old screen;
   - a blinking cursor isn't a change;
-  - a screen that is away for a moment (a restart) is looked at again, not reported as an error.
+  - a screen that is away for a moment (a restart) is looked at again, not reported as an error;
+  - a wait for a text gives up on a screen that stands still for a minute (STALL_SECONDS), instead of sitting out its
+    whole time in front of a question nobody expected or a machine that hangs;
+  - a wait ends when COMRADE_NEWS_FILE, if that is set, is touched: how the program around the bridge gets a word in.
 
 Pillow is needed to compare pictures, and the tesseract program to read words from them. Text screens need neither.
 """
@@ -27,6 +30,7 @@ from .. import screen as agent_screen
 from .base import Screen, ScreenError, png_size
 
 MAX_SECONDS = 600.0
+STALL_SECONDS = 60.0
 NEEDS_PILLOW = "comparing pictures of the screen needs Pillow on the bridge's computer: pip install 'comrade[screen]'"
 _TEXT_MODES = (0, 1, 2, 3, 7)
 
@@ -177,11 +181,20 @@ class Source:
         return Look(png=await self.channel.call("grab"))
 
 
+def _news() -> float:
+    """When the file that says there's news was last touched (0: never, or there is none)."""
+    try:
+        return os.stat(os.environ["COMRADE_NEWS_FILE"]).st_mtime_ns if os.environ.get("COMRADE_NEWS_FILE") else 0
+    except OSError:
+        return 0
+
+
 async def wait(source: Source, press=None, until: str = "", gone: str = "", seconds: float | None = None,
-               still: float | None = None, beat=None) -> tuple[bool, str, Look]:
+               still: float | None = None, stall: float | None = None, beat=None) -> tuple[bool, str, Look]:
     """Look, `press` (an async function that sends the keys), and wait. (did it come, what happened, the last look).
 
-    until: a text ("Finish|Restart": either), "change", "settle", or "" (settled, after keys). gone: a text."""
+    until: a text ("Finish|Restart": either), "change", "settle", or "" (settled, after keys). gone: a text.
+    stall: a wait for a text gives up when nothing has moved for this long (0: never)."""
     until, gone = until.strip(), gone.strip()
     if gone and until in ("change", "settle"):
         until = ""
@@ -193,6 +206,8 @@ async def wait(source: Source, press=None, until: str = "", gone: str = "", seco
         limit = max(0.0, min(MAX_SECONDS, float(seconds)))
     settle = until in ("", "settle") and not gone
     quiet_for = max(0.3, float(still)) if still is not None else 2.0 if until == "settle" else 1.0
+    give_up = STALL_SECONDS if stall is None else max(0.0, float(stall))
+    news = _news()
     first = prev = await source.look()
     if first.lines is None:
         _pillow()                                       # say so before any key goes out
@@ -222,6 +237,8 @@ async def wait(source: Source, press=None, until: str = "", gone: str = "", seco
             since = time.monotonic()
             continue
         t = time.monotonic() - start
+        if _news() != news:
+            return False, f"stopped waiting after {t:.0f} s: there is news for you", now
         if now.moved(prev):
             moved, since = t, time.monotonic()
         else:
@@ -241,6 +258,10 @@ async def wait(source: Source, press=None, until: str = "", gone: str = "", seco
                 return True, f'"{hit}" is there after {t:.0f} s', now
             if gone and not now.has(gone):
                 return True, f'"{gone}" is gone after {t:.0f} s', now
+            if give_up and quiet >= give_up and t < limit:
+                missing = f'"{until}" isn\'t there' if until else f'"{gone}" is still there'
+                return False, (f"stopped waiting after {t:.0f} s: nothing on the screen has changed for {quiet:.0f} s, and {missing}. "
+                               "Look at it: it may be asking something, be finished, or hang. If it is only slow, wait again"), now
         if t >= limit:
             what = "it is still changing" if quiet < quiet_for else f"nothing has changed for the last {quiet:.0f} s"
             if until not in ("", "settle", "change"):
