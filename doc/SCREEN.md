@@ -50,7 +50,7 @@ What each needs on the bridge's computer:
 
 ```
 screen(keys="{Del}", until="setup utility")          press Del, wait until SETUP is there
-screen(type="FORMAT C: /S\n", until="Proceed")       type, wait for the question
+screen(text="FORMAT C: /S\n", until="Proceed")       type, wait for the question
 screen(keys="Y{Enter}", until="complete|failed", seconds=600)
 screen(keys="{Alt+N}")                               press, wait until the screen has settled
 screen(gone="Please wait")                           wait until that text is gone

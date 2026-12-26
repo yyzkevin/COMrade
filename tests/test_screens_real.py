@@ -55,7 +55,7 @@ async def test_qemu(tmp_path, kind):
     async def do():
         out = await server.screen_step(until="Booting from Floppy", seconds=60)
         assert "is there" in text_of(out), text_of(out)
-        out = await server.screen_step(type="\nHELLO Screen (channel): 'works' {again}", until="hello screen", seconds=20, words=True)
+        out = await server.screen_step(text="\nHELLO Screen (channel): 'works' {again}", until="hello screen", seconds=20, words=True)
         assert "is there" in text_of(out) and out[1].type == "image", text_of(out)
         out = await server.screen_step(until="works", seconds=20, words=True)
         assert "is there" in text_of(out) and "again" in text_of(out), text_of(out)
@@ -95,9 +95,9 @@ async def test_dosbox_x(tmp_path):
     async def do():
         out = await server.screen_step(until="settle", still=2, seconds=60)
         assert "settled" in text_of(out) or "nothing changed" in text_of(out)
-        out = await server.screen_step(type="CLS\nECHO Typed: Hello, \"Screen Channel\"\n", until="command|hello, \"screen", seconds=30, words=True)
+        out = await server.screen_step(text="CLS\nECHO Typed: Hello, \"Screen Channel\"\n", until="command|hello, \"screen", seconds=30, words=True)
         assert "is there" in text_of(out), text_of(out)
-        out = await server.screen_step(type="CLS\n", gone="hello, \"screen", seconds=20)
+        out = await server.screen_step(text="CLS\n", gone="hello, \"screen", seconds=20)
         assert "is gone" in text_of(out), text_of(out)
         await server.key_down(key="b")
         await asyncio.sleep(0.2)
@@ -115,11 +115,11 @@ async def test_dosbox_x(tmp_path):
 @pytest.mark.skipif("COMRADE_TEST_86BOX" not in os.environ, reason="needs COMRADE_TEST_86BOX, a running 86Box's endpoint")
 async def test_86box():
     async def do():
-        out = await server.screen_step(type="Hello, (86Box) \\ World", until="hello, (86box) \\ world", seconds=30)
+        out = await server.screen_step(text="Hello, (86Box) \\ World", until="hello, (86box) \\ world", seconds=30)
         assert "is there" in text_of(out) and "Text screen" in text_of(out), text_of(out)
         out = await server.screen_step(picture=True, fast=True)
         assert out[1].type == "image"
-        out = await server.screen_step(type="~", until="change", seconds=20)        # text to graphics
+        out = await server.screen_step(text="~", until="change", seconds=20)        # text to graphics
         assert "changed" in text_of(out) and out[1].type == "image", text_of(out)
         await server.mouse_move(x=5, y=5, relative=True)
     await on(os.environ["COMRADE_TEST_86BOX"], do)

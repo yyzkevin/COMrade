@@ -1115,7 +1115,7 @@ def _picture(png: bytes) -> ImageContent:
 @mcp.tool(name="screen",
           description="Look at a machine's screen, after typing or pressing keys and waiting for what comes, in one step: use "
                       "it instead of keys_send, a pause and a second look. Text screens come back as text, others as the "
-                      "picture. `type` is typed as it is (a line break is Enter), then `keys` are pressed, in keys_send's "
+                      "picture. `text` is typed as it is (a line break is Enter), then `keys` are pressed, in keys_send's "
                       "notation: {Enter} {Alt+N} {Ctrl+Alt+Del} {F8}. `until` is what to wait for: a text on the screen "
                       "(\"Finish|Restart\": either one), \"change\", or \"settle\" (nothing moves). By default it waits until "
                       "the screen has settled after keys, and not at all without them. `gone`: wait until this text is no "
@@ -1125,18 +1125,26 @@ def _picture(png: bytes) -> ImageContent:
                       "emulator that can (86Box) at full speed while waiting. Works through the machine's screen "
                       "channel, and on text screens through the COMRADE agent alone.")
 @_box_op()
-async def screen_step(type: str = "", keys: str = "", until: str = "", gone: str = "", seconds: float | None = None,
-                      still: float | None = None, picture: bool = False, words: bool = False, fast: bool = False,
-                      machine: MachineArg = None):
+async def screen_step(
+        text: Annotated[str, Field(description="Text to type, e.g. \"VER\\n\" (a line break is Enter)")] = "",
+        keys: Annotated[str, Field(description="Keys to press after the text, e.g. \"{Alt+N}{Enter}\"")] = "",
+        until: Annotated[str, Field(description="What to wait for: words on the screen, \"change\" or \"settle\"")] = "",
+        gone: Annotated[str, Field(description="Wait until these words are no longer on the screen")] = "",
+        seconds: Annotated[float | None, Field(description="The longest to wait, at most 600")] = None,
+        still: Annotated[float | None, Field(description="Seconds without movement that count as settled")] = None,
+        picture: Annotated[bool, Field(description="The picture of a text screen too")] = False,
+        words: Annotated[bool, Field(description="Also the words read from a picture")] = False,
+        fast: Annotated[bool, Field(description="Full speed while waiting, on an emulator that can")] = False,
+        machine: MachineArg = None):
     cm = _cm(machine)
     ch = _screen(machine)
     agent = cm if cm.connected.is_set() else None
     source = look_mod.Source(ch, agent, picture)
     press = None
-    if type or keys:
+    if text or keys:
         kb = await _keyboard(machine, "auto", "keys")
-        strokes_mod.text(type), strokes_mod.parse(keys)     # a key that isn't there is said before anything is typed
-        press = lambda: _press(cm, kb, type, keys)          # noqa: E731
+        strokes_mod.text(text), strokes_mod.parse(keys)     # a key that isn't there is said before anything is typed
+        press = lambda: _press(cm, kb, text, keys)          # noqa: E731
     args = dict(until=until, gone=gone, seconds=seconds, still=still, beat=_beat(machine))
     fast = fast and ch is not None and "fast" in await ch.can()
     if press is None:
@@ -1694,3 +1702,23 @@ def _looks_like_reload(command: str) -> bool:
     """A command that replaces or unloads the resident agent (COMRADE /R, /U): its link may drop meanwhile."""
     c = command.upper()
     return "COMRADE" in c and ("/R" in c or "/U" in c)
+
+
+def _refuse_unknown_arguments() -> None:
+    """A tool called with an argument it doesn't have says so and does nothing. FastMCP drops such arguments, and then a
+    misspelt one looks like a tool that does nothing: a model that wrote `type_` saw the screen, but nothing was typed."""
+    tools = mcp._tool_manager
+    call = tools.call_tool
+
+    async def checked(name, arguments, *args, **kwargs):
+        tool = tools.get_tool(name)
+        known = list((tool.parameters.get("properties") or {}) if tool else {})
+        extra = [a for a in (arguments or {}) if a not in known]
+        if tool and extra:
+            raise ValueError(f"{name} has no argument {', '.join(map(repr, extra))}; it takes "
+                             f"{', '.join(known) or 'none'}. Nothing was done.")
+        return await call(name, arguments, *args, **kwargs)
+    tools.call_tool = checked
+
+
+_refuse_unknown_arguments()

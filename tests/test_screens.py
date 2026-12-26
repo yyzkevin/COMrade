@@ -463,7 +463,7 @@ async def test_a_machine_with_only_a_screen(bridge, sock):
     scr.after = after
     st = await server.machine_add(name="vm", endpoint="screen:" + s.path)
     assert st["channels"] == ["screen"] and st["screen"]["answers"] and st["mode"] == "screen" and st["link_active"]
-    out = await server.screen_step(type="a{", keys="{Del}", until="setup", still=0.3)
+    out = await server.screen_step(text="a{", keys="{Del}", until="setup", still=0.3)
     assert len(out) == 1 and "SETUP\nExit" in out[0].text
     assert scr.did == [{"op": "keys", "strokes": [["a"], ["shift", "["], ["del"]]}]
     scr.after = lambda q: None
@@ -496,7 +496,7 @@ async def test_an_agent_and_a_screen(bridge, sock):
         await server.machine_add(name="box", endpoint=f"tcp:{dos.host}:{dos.port}")
         await connected("box")
         # The agent alone: its text screen, its keyboard.
-        out = await server.screen_step(type="ver", keys="{Enter}", still=0.3)
+        out = await server.screen_step(text="ver", keys="{Enter}", still=0.3)
         assert "read by the agent" in out[0].text and scr.did == []
         with pytest.raises(RuntimeError, match="screen_attach"):
             await server.screenshot()
@@ -609,3 +609,9 @@ async def test_over_mcp_as_an_agent_sees_it(sock):
         assert "waited 7 s" in out.content[0].text and beats
         out = await c.call_tool("screen", {"keys": "{Nope}"})
         assert out.isError and "unknown key" in out.content[0].text
+        did = len(scr.did)
+        out = await c.call_tool("screen", {"type_": "VER\n", "still": 0.3})       # a name it doesn't have: said, not dropped
+        assert out.isError and "'type_'" in out.content[0].text and "text, keys" in out.content[0].text
+        assert len(scr.did) == did
+        out = await c.call_tool("screen", {"text": "v", "still": 0.3, "seconds": 5})
+        assert not out.isError and scr.did[-1] == {"op": "keys", "strokes": [["v"]]}
