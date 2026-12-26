@@ -1120,7 +1120,8 @@ def _picture(png: bytes) -> ImageContent:
                       "(\"Finish|Restart\": either one), \"change\", or \"settle\" (nothing moves). By default it waits until "
                       "the screen has settled after keys, and not at all without them. `gone`: wait until this text is no "
                       "longer there. It returns as soon as that happens, so give `seconds` generously (default 15 after keys, 120 with "
-                      "until or gone; at most 600). On a picture, wait for whole words, not for C:\\>. picture=true gives the "
+                      "until or gone; at most 600). Waiting for words, it also comes back when nothing on the screen has "
+                      "changed for a minute (`stall`): then look at what it shows before you wait again. On a picture, wait for whole words, not for C:\\>. picture=true gives the "
                       "picture of a text screen too; words=true adds the words read from a picture; fast=true runs an "
                       "emulator that can (86Box) at full speed while waiting. Works through the machine's screen "
                       "channel, and on text screens through the COMRADE agent alone.")
@@ -1132,6 +1133,8 @@ async def screen_step(
         gone: Annotated[str, Field(description="Wait until these words are no longer on the screen")] = "",
         seconds: Annotated[float | None, Field(description="The longest to wait, at most 600")] = None,
         still: Annotated[float | None, Field(description="Seconds without movement that count as settled")] = None,
+        stall: Annotated[float | None, Field(description="Waiting for words: come back after this many seconds without "
+                                                         "any change (default 60; 0: never)")] = None,
         picture: Annotated[bool, Field(description="The picture of a text screen too")] = False,
         words: Annotated[bool, Field(description="Also the words read from a picture")] = False,
         fast: Annotated[bool, Field(description="Full speed while waiting, on an emulator that can")] = False,
@@ -1145,7 +1148,7 @@ async def screen_step(
         kb = await _keyboard(machine, "auto", "keys")
         strokes_mod.text(text), strokes_mod.parse(keys)     # a key that isn't there is said before anything is typed
         press = lambda: _press(cm, kb, text, keys)          # noqa: E731
-    args = dict(until=until, gone=gone, seconds=seconds, still=still, beat=_beat(machine))
+    args = dict(until=until, gone=gone, seconds=seconds, still=still, stall=stall, beat=_beat(machine))
     fast = fast and ch is not None and "fast" in await ch.can()
     if press is None:
         return _shown(*await _looking(ch, fast, source, None, args), words)
