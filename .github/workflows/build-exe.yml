@@ -7,9 +7,9 @@ name: Build COMRADE.EXE
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+    paths: ['src/**', 'build.sh', 'tools/exejoin.py', '.github/workflows/build-exe.yml']
   pull_request:
-    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+    paths: ['src/**', 'build.sh', 'tools/exejoin.py', '.github/workflows/build-exe.yml']
   workflow_dispatch:
 
 permissions:

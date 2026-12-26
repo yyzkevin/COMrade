@@ -21,7 +21,21 @@ extern void serial_ctl_fill( tsr_ctl __far *c );            /* serial.cpp */
 extern void capture_ctl_fill( tsr_ctl __far *c );           /* capture.cpp */
 extern void timer_ctl_fill( tsr_ctl __far *c );             /* serial.cpp */
 
+extern "C" void __far int2f_stub( void );                   /* isr.asm */
+
 static tsr_ctl g_ctl;
+static TSRVEC  g_old2f = 0;                                  /* 0: INT 2Fh not hooked */
+
+void win_install( const char __far *file, unsigned uartBase )
+{
+  win_blk_t __far *w = &win_blk;
+  g_old2f    = _dos_getvect( 0x2F );
+  w->old2f   = g_old2f;
+  w->sisFile = file;
+  w->uartBase = uartBase;
+  w->sisRef  = ( (uint32_t)FP_SEG( w ) << 4 ) + FP_OFF( w );
+  _dos_setvect( 0x2F, (TSRVEC)int2f_stub );
+}
 
 /* INT 21h AH=52h: segment of the first memory control block (ES:[BX-2]). */
 extern unsigned first_mcb( void );
@@ -81,6 +95,8 @@ void tsr_publish( unsigned psp, uint16_t divisor )
     timer_ctl_fill( c );
     c->nstat = &g_nstat;
   } else c->nstat = 0;
+  c->isr2f = g_old2f ? (TSRVEC)int2f_stub : (TSRVEC)0;
+  c->old2f = g_old2f;
   tsr_set_ctl( FP_SEG( c ), FP_OFF( c ) );
 }
 
@@ -216,6 +232,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
 
   if ( ser && !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
   if ( net && !vec_is( 0x08, c->isr08 ) ) { *vec = 0x08; return 1; }
+  if ( TSR_HAS_WIN( c ) && !vec_is( 0x2F, c->isr2f ) ) { *vec = 0x2F; return 1; }
   if ( !vec_is( 0x28, c->isr28 ) ) { *vec = 0x28; return 1; }
   if ( !vec_is( 0x29, c->isr29 ) ) { *vec = 0x29; return 1; }
 
@@ -235,6 +252,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
     _enable( );
     if ( oU ) _dos_setvect( uv, oU );
   }
+  if ( TSR_HAS_WIN( c ) ) _dos_setvect( 0x2F, c->old2f );
   if ( o28 ) _dos_setvect( 0x28, o28 );
   if ( o29 ) _dos_setvect( 0x29, o29 );
 

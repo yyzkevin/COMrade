@@ -26,6 +26,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved. Files can also stream **disk-to-disk** between the box and the bridge host (`file_read dest_path` / `file_write src_path`) without ever entering the model's context — verified end-to-end with a whole-file CRC-32 and retried on mismatch.
 - **See and drive it from outside.** A machine can also have a *screen channel*: its picture, keyboard and mouse through 86Box's or QEMU's control socket, an X window (DOSBox-X), or any program that speaks a small socket protocol. It works in BIOS setup, Windows and games, with or without the agent. The `screen` tool types, waits for a text, a change or stillness, and gives the screen back in one step. See **[doc/SCREEN.md](doc/SCREEN.md)**.
+- **Stays with you into Windows.** COMRADE keeps its link while Windows runs. In 386 enhanced mode (Windows 3.1; Windows 95 is planned) Windows loads COMRADE's own device from the same EXE, and the screen, keyboard and mouse tools work on Windows itself, with nothing installed there. See **[doc/WINDOWS.md](doc/WINDOWS.md)**.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
 - **Squeezed for the wire, if you want.** With `/LZ` replies are LZSS-compressed (~3× on real output), worth it when 115200 baud is the bottleneck; it costs ~15 KB of memory, so it is off by default.
@@ -263,13 +264,14 @@ prompt), and `dos_status` says so.
 
 | Path | What |
 |---|---|
-| `src/` | the DOS agent (C++/asm, Open Watcom) |
+| `src/` | the DOS agent (C++/asm, Open Watcom); `src/vxd/`: its device for Windows' 386 enhanced mode |
 | `comrade/` | the Python MCP bridge (`bootstrap.py`: installing COMRADE over a CTTY console) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
 | `comrade/screens/` | the screen channel: its drivers, and the waiting they share |
 | `doc/PROTOCOL.md` | wire protocol spec |
 | `doc/SCREEN.md` | the screen channel: endpoints, tools, the socket protocol, writing a driver |
+| `doc/WINDOWS.md` | COMRADE while Windows runs: what works, how the device (`src/vxd/`) is loaded and reached |
 | `STATUS.md` | architecture, design rationale, hardware bring-up |
 | `tests/` | Python unit suite + the QEMU end-to-end harness |
 

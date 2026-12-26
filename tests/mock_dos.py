@@ -38,6 +38,7 @@ class MockDos:
         self.drop_file_reads = 0          # test hook: drop the next N FILE_READ replies
         self.silent = False               # test hook: ignore everything (dead/half-open link)
         self.connections = 0              # streams accepted so far
+        self.windows = None               # Windows with COMRADE's device in it: an object with request(op, payload)
         self._line = bytearray()
         self.commands: dict[str, str] = {}   # cmd (lower) -> canned output
         self.default_output = "[ran {cmd}]\r\nA.TXT\r\nB.TXT\r\n\r\nC:\\>"
@@ -114,8 +115,7 @@ class MockDos:
         self._writer = writer
         self.connections += 1
         if not self.silent:
-            await self._send(Op.HELLO, 0,
-                             protocol.pack_hello(self.cols, self.rows, self.chunk_max, self.machine))
+            await self._send(Op.HELLO, 0, self._hello())
         framer = protocol.SerialFramer()
         try:
             while True:
@@ -129,14 +129,22 @@ class MockDos:
         except (ConnectionError, asyncio.CancelledError):
             pass
 
+    def _hello(self) -> bytes:
+        """HELLO as the agent sends it; with Windows running, also that COMRADE's device answers there (3.10)."""
+        hello = protocol.pack_hello(self.cols, self.rows, self.chunk_max, self.machine)
+        if self.windows is not None:
+            hello += bytes([5]) + bytes(10) + bytes([2, 0x0A, 0x03])
+        return hello
+
     async def _send(self, op, rid, payload=b""):
         self._writer.write(protocol.encode_serial(op, rid, payload))
         await self._writer.drain()
 
     async def _dispatch(self, op, rid, p):
         if op == Op.PING:                          # PING -> HELLO, like COMRADE
-            await self._send(Op.HELLO, rid,
-                             protocol.pack_hello(self.cols, self.rows, self.chunk_max, self.machine))
+            await self._send(Op.HELLO, rid, self._hello())
+        elif 0x20 <= op < 0x30 and self.windows is not None:   # passed down to the device in Windows
+            await self._send(*(lambda r: (r[0], rid, r[1]))(await self.windows.request(op, p)))
         elif op == Op.SCREEN_GET:
             col, row = self.cursor
             await self._send(Op.SCREEN_DATA, rid, protocol.pack_screen_data(

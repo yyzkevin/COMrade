@@ -54,6 +54,7 @@ from .routes import DualLink
 from .linklock import LinkLock
 from .screens import look as look_mod
 from .screens import strokes as strokes_mod
+from .screens.winagent import WinAgent
 
 log = logging.getLogger("comrade.server")
 
@@ -143,6 +144,7 @@ class Machine:
         self.screen: look_mod.Channel | None = None
         if spec.get("screen"):
             self.set_screen(spec["screen"])
+        self.win: look_mod.Channel | None = None    # Windows' screen through the agent, while it's there (see _windows)
         self.lock: LinkLock | None = LinkLock.for_target(self.target()) if lock else None
         self.active = False
         self.inflight = 0
@@ -167,7 +169,7 @@ class Machine:
     def channels(self) -> list[str]:
         kinds = [sp["transport"] for sp in (self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec])]
         return (["serial" if k in ("serial", "rfc2217") else "network" for k in kinds if k != "none"]
-                + (["screen"] if self.screen else []))
+                + (["screen"] if self.screen or self.win else []))
 
     def endpoint(self) -> str:
         parts = [] if self.spec["transport"] == "none" else [self.agent_endpoint()]
@@ -506,7 +508,29 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
         return None
     m = _machine(machine)
     m.gate()
-    return m.screen
+    return m.screen or m.win
+
+
+# Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
+_SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
+                           "mouse_move", "mouse_click"})
+
+
+async def _windows(m: Machine) -> None:
+    """While Windows runs in 386 enhanced mode with COMRADE's device in it, the agent's own screen and keyboard are
+    the system VM's, which nobody sees: the machine then gets a screen channel through the device (screens/winagent.py),
+    unless it was given one of its own. One PING tells (its HELLO says how Windows stands)."""
+    if m.screen is not None or not m.routes or not m.cm.connected.is_set():
+        m.win = None
+        return
+    try:
+        there = ((await m.cm.probe()).get("windows") or {}).get("device")
+    except (OSError, TimeoutError, asyncio.TimeoutError, protocol.ProtocolError):
+        return                                  # the tool itself says what is wrong with the link
+    if not there:
+        m.win = None
+    elif m.win is None:
+        m.win = look_mod.Channel(WinAgent(m.cm, asyncio.get_running_loop()), "windows (through COMRADE's device)")
 
 
 def _need_screen(machine: str | None = None) -> look_mod.Channel:
@@ -599,6 +623,8 @@ def _box_op(critical: bool = False, patience: float = _BUSY_WAIT):
             try:
                 await m.use(patience)
                 epoch = m.epoch
+                if fn.__name__ in _SCREEN_TOOLS:
+                    await _windows(m)
                 return await fn(*args, **kwargs)
             except Exception as exc:
                 pre = m.preempted_by
@@ -685,6 +711,8 @@ async def dos_status(machine: MachineArg = None) -> dict:
         st["channels"] = m.channels()
         if m.screen is not None:
             st["screen"] = m.screen.status()
+        elif m.win is not None:
+            st["screen"] = m.win.status()
     if m is not None and m.lock is not None:
         st.update(m.link_info())
         if not m.active:                  # parked: can't ping a cable we don't own
@@ -946,10 +974,12 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
 async def screen_read(annotate_cursor: bool = False, include_cells: bool = False, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     ch = _screen(machine)
-    if ch is not None and not cm.connected.is_set():
+    in_windows = ch is not None and isinstance(ch.driver, WinAgent)     # the agent's own screen is the system VM's there
+    if ch is not None and (in_windows or not cm.connected.is_set()):
         lines = await ch.call("text") if "text" in await ch.can() else None
         if lines is None:
-            raise RuntimeError("no COMRADE agent answers, and the screen channel has no text to read now: "
+            raise RuntimeError("Windows is showing graphics: use the screen tool, which gives the picture" if in_windows else
+                               "no COMRADE agent answers, and the screen channel has no text to read now: "
                                "use the screen tool, which gives the picture")
         return {"rows": len(lines), "text": "\n".join(lines), "from": "screen"}
     payload = await cm.get_screen()

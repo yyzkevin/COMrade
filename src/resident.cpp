@@ -34,6 +34,7 @@
 #include "dossafe.h"
 #include "lzss.h"
 #include "net.h"
+#include "tsr.h"
 
 #define SYNC      0xAB            /* CRC-16 framing (0xAA was the additive-checksum era) */
 #define CHUNK_MAX 1024u
@@ -177,7 +178,11 @@ static void send_hello( unsigned reqId )
     if ( net_connected( ) ) p[0] |= 8;
     if ( net_paired( ) )    p[0] |= 16;
   }
-  send_payload( OP_HELLO, reqId, 7 + ml + 11 );
+  /* Then Windows: 0 none, 1 standard mode, 2 386 enhanced; and its VMM
+     version (030Ah, 0400h) when our device is loaded and answering there. */
+  p[11] = win_blk.mode;
+  wr16( p + 12, win_blk.vmm );
+  send_payload( OP_HELLO, reqId, 7 + ml + 14 );
 }
 
 /* ---------------------------------------------------------- dispatch */
@@ -375,6 +380,33 @@ static void defer_file( uint8_t op, unsigned reqId, const uint8_t *p, unsigned p
   g_pend_op  = op;                               /* set last: arms the idle hook */
 }
 
+/* A request this copy does not know: pass it down to COMRADE's Windows device,
+   if Windows runs and loaded it (isr.asm).  It writes the answer's payload
+   straight into outbuf; 0 if nobody took the request. */
+extern "C" int      vxd_call( void __far *req );
+#pragma aux vxd_call parm [dx ax] value [ax] modify [cx];
+
+static struct {
+  uint16_t op, plen;
+  const uint8_t __far *in;
+  uint8_t __far *out;
+  uint16_t cap, rop, rlen;
+} g_vxd;
+
+static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+{
+  g_vxd.op   = op;
+  g_vxd.plen = plen;
+  g_vxd.in   = p;
+  g_vxd.out  = outbuf + 6;
+  g_vxd.cap  = OUTBUF_SZ - 8;
+  g_vxd.rop  = 0;
+  g_vxd.rlen = 0;
+  if ( !vxd_call( &g_vxd ) || !g_vxd.rop || g_vxd.rlen > g_vxd.cap ) return 0;
+  send_payload( (uint8_t)g_vxd.rop, reqId, g_vxd.rlen );
+  return 1;
+}
+
 static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
   switch ( op ) {
@@ -423,7 +455,7 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
     case OP_IO_OUT:    emit_io_out( reqId, p );    break;
     case OP_REBOOT:    do_reboot( );               break;   /* never returns */
     default:
-      send_error( reqId, ST_BAD_ARGS );
+      if ( !vxd_pass( op, reqId, p, plen ) ) send_error( reqId, ST_BAD_ARGS );
       break;
   }
 }

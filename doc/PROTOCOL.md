@@ -75,6 +75,12 @@ frame and one brief DOS-safe window.
 | 0x0D | KEYS_RAW    | host→DOS | KEYS_RAW_OK |
 | 0x0E | REBOOT      | host→DOS | *(none — the box warm-boots; no reply)* |
 | 0x10 | FILE_HASH   | host→DOS | FILE_HASH_OK |
+| 0x20 | WIN_INFO    | host→DOS | WIN_INFO_OK (0x20-0x25: answered by COMRADE's device in Windows, see below) |
+| 0x21 | WIN_KEYS    | host→DOS | WIN_KEYS_OK |
+| 0x22 | WIN_VGA     | host→DOS | WIN_VGA_OK |
+| 0x23 | WIN_DAC     | host→DOS | WIN_DAC_OK |
+| 0x24 | WIN_VMEM    | host→DOS | WIN_VMEM_OK |
+| 0x25 | WIN_MOUSE   | host→DOS | WIN_MOUSE_OK |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
 | 0x82 | SCREEN_DATA | DOS→host | |
@@ -91,6 +97,7 @@ frame and one brief DOS-safe window.
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 | 0x90 | FILE_HASH_OK| DOS→host | |
+| 0xA0-0xA5 | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
 
@@ -184,6 +191,29 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 
 `date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
 `time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
+
+## Windows (0x20-0x25)
+
+While Windows runs in 386 enhanced mode, the agent passes every request it doesn't know itself down to COMRADE's
+device there (doc/WINDOWS.md), which answers with the request's opcode | 0x80 and a payload that starts with a
+status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says whether it is there: after
+`flags | ip | peer | port` come `windows:1` (0 none, 1 standard mode, 2 386 enhanced) and `vmm:2` (the VMM's version,
+030Ah or 0400h, once the device answers; else 0).
+
+- **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1 | mouse_waiting:1`. The VM the
+  agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is
+  mapped, 2 a PS/2 mouse interrupt is on, 4 WIN_VMEM can pack.
+- **WIN_KEYS** `count:2 | scancodes` → `status:1 | taken:2`. Set-1 makes and breaks, typed into the VM with the keyboard.
+  `taken` may be less: send the rest again. A DOS box takes them into the BIOS's 15-key buffer, so pace them.
+- **WIN_VGA** → `status:1 | misc:1 | sequencer 0-4 | graphics 0-8 | CRTC 0-18h | attribute 0-14h` (62 bytes).
+- **WIN_DAC** → `status:1 | 256 x (r, g, b)`, 6 bits each.
+- **WIN_VMEM** `offset:4 | length:2 | plane:1` → `status:1 | bytes`. Display memory from A0000 + offset (up to BFFFF);
+  plane 0-3 of a planar mode, or FFh for the memory as it reads (text, 256 colours).
+  With a fourth field `1`: → `status:1 | taken:2 | packed`, the first `taken` bytes (8192 at most, fewer when the answer
+  is full), run-length packed as control bytes: 00-7F, that many + 1 bytes follow as they are; 81-FF, the next byte
+  repeats (control - 7Eh) times.
+- **WIN_MOUSE** `count:1 | bytes` → `status:1 | taken:1`. PS/2 mouse packets (`buttons and signs | x | y`), given to the
+  keyboard controller as if from the mouse. `OTHER` when no PS/2 mouse interrupt is on.
 
 ## Console capture cursor model
 

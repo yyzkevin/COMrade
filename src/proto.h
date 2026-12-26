@@ -43,6 +43,15 @@
 #define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
 #define OP_REBOOT       0x0E     /* warm-boot the box (no reply; used for self-update) */
 #define OP_FILE_HASH    0x10     /* CRC-32 of a whole file (end-to-end transfer verify) */
+/* host -> DOS, answered by COMRADE's Windows device (src/vxd/comvxd.asm): the
+   resident part passes every request it does not know down to it, and says
+   ST_BAD_ARGS itself when the device is not there (no Windows, standard mode). */
+#define OP_WIN_INFO     0x20     /* which Windows, which VM has the keyboard */
+#define OP_WIN_KEYS     0x21     /* [count:2][scan codes] typed into the VM with the keyboard */
+#define OP_WIN_VGA      0x22     /* the display's registers */
+#define OP_WIN_DAC      0x23     /* its 256 colours */
+#define OP_WIN_VMEM     0x24     /* [offset:4 from A0000][len:2][plane] a piece of its memory */
+#define OP_WIN_MOUSE    0x25     /* [count:1][bytes] as if from a PS/2 mouse */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81
@@ -60,6 +69,13 @@
 #define OP_KEYS_RAW_OK  0x8D
 #define OP_ERROR        0x8F
 #define OP_FILE_HASH_OK 0x90     /* [status:1][length:4][crc32:4] */
+/* the Windows device's answers: the request's opcode | 0x80, payload [status:1]... */
+#define OP_WIN_INFO_OK  0xA0
+#define OP_WIN_KEYS_OK  0xA1
+#define OP_WIN_VGA_OK   0xA2
+#define OP_WIN_DAC_OK   0xA3
+#define OP_WIN_VMEM_OK  0xA4
+#define OP_WIN_MOUSE_OK 0xA5
 
 /* status codes */
 #define ST_OK            0

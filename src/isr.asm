@@ -108,6 +108,102 @@ int28_stub_     proc    far
 int28_stub_     endp
 
 ;-----------------------------------------------------------------------
+; Windows (386 enhanced mode).  COMRADE keeps its link while Windows runs.
+; When Windows starts it asks every resident program, with INT 2Fh AX=1605h,
+; for devices to load; we name our own file, whose second half is COMRADE's
+; virtual device (src/vxd/comvxd.asm).  The device finds this block through
+; the reference data, and stores in it the address we call to pass a request
+; down (resident.cpp, vxd_pass).  Layout fixed: the device reads it, and C
+; does too (win_blk in tsr.h).
+        public  _win_blk
+_win_blk        label   byte
+                db      'COMRADEW'
+                dw      1               ; +8  layout version
+win_vmm         dw      0               ; +10 Windows' VMM version, set by the device (0: no device)
+win_entry       dd      0               ; +12 the device's entry (a V86 callback), 0: none
+win_sis         db      3, 10           ; +16 Win386_Startup_Info_Struc: version 3.10
+win_sis_next    dd      0               ;     the next program's
+win_sis_file    dd      0               ;     the device's file, 0: nothing to offer
+win_sis_ref     dd      0               ;     reference data: this block's linear address
+win_sis_inst    dd      0               ;     no instance data
+old2f           dd      0
+win_mode        db      0               ; +38 0 no Windows, 1 standard mode, 2 386 enhanced
+                db      0
+win_uart        dw      0               ; +40 the serial link's UART (0: none), for the device:
+                                        ;     Windows has to leave that port to us
+win_note        dd      0               ; +42 the device's notes on how that went (comvxd.asm)
+
+        public  int2f_stub_
+int2f_stub_     proc    far
+        cmp     ah, 16h
+        jne     i2f_chain
+        cmp     al, 05h
+        je      i2f_start
+        cmp     al, 06h
+        jne     i2f_chain
+        call    win_gone                ; Windows is leaving
+i2f_chain:
+        jmp     dword ptr cs:old2f
+i2f_start:
+        pushf
+        call    dword ptr cs:old2f      ; the others first: ES:BX = their list
+        or      cx, cx
+        jnz     i2f_ret                 ; one of them refused: Windows won't start
+        call    win_gone
+        mov     cs:win_mode, 1
+        test    dl, 1
+        jnz     i2f_ret                 ; standard mode loads no devices
+        mov     cs:win_mode, 2
+        cmp     word ptr cs:win_sis_file+2, 0
+        je      i2f_ret
+        mov     word ptr cs:win_sis_next, bx
+        mov     word ptr cs:win_sis_next+2, es
+        push    cs
+        pop     es
+        mov     bx, offset win_sis
+i2f_ret:
+        iret
+int2f_stub_     endp
+
+win_gone        proc    near
+        mov     cs:win_mode, 0
+        mov     cs:win_vmm, 0
+        mov     word ptr cs:win_entry, 0
+        mov     word ptr cs:win_entry+2, 0
+        ret
+win_gone        endp
+
+; int vxd_call( void far *request ): pass a request block (DX:AX) down to the
+; device.  Returns 0 if there is none.  The entry only means something while
+; Windows runs: should Windows have gone without saying so, the processor is
+; back in real mode, and the entry is dropped instead of called.
+        public  vxd_call_
+vxd_call_       proc    far
+        mov     cx, word ptr cs:win_entry
+        or      cx, word ptr cs:win_entry+2
+        jz      vc_none
+        push    ax
+        db      0Fh, 01h, 0E0h          ; smsw ax (a device set the entry: a 386 at least)
+        test    al, 1
+        pop     ax
+        jz      vc_gone
+        push    es
+        push    bx
+        mov     es, dx
+        mov     bx, ax
+        call    dword ptr cs:win_entry
+        pop     bx
+        pop     es
+        mov     ax, 1
+        ret
+vc_gone:
+        call    win_gone
+vc_none:
+        xor     ax, ax
+        ret
+vxd_call_       endp
+
+;-----------------------------------------------------------------------
 ; Setters (watcall: 1st arg in AX, 2nd in DX).
         public  cap_set_old29_         ; (uint16 seg, uint16 off)
 cap_set_old29_  proc    far

@@ -7,7 +7,7 @@
    before int29_stub and int28_stub (isr.asm).  A new COMRADE follows the
    current INT 29h / INT 28h vector back to them. */
 #define TSR_SIG      "COMRADE1"
-#define TSR_CTL_VER  3               /* 2 adds the link flags + network fields; 3 the link state */
+#define TSR_CTL_VER  4               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows */
 
 typedef void ( __interrupt __far *TSRVEC )( );
 
@@ -34,12 +34,49 @@ typedef struct {
   TSRVEC    isr08, old08;              /* its timer hook */
   /* version 3 */
   struct net_status_s __far *nstat;    /* the network link as it stands (0: no network) */
+  /* version 4 */
+  TSRVEC    isr2f, old2f;              /* our INT 2Fh hook (Windows' start and exit), 0: none */
 } tsr_ctl;
 
 /* A version 1 copy is serial-only. */
 #define TSR_HAS_SERIAL( c )  ( (c)->ver < 2 || (c)->serial )
 #define TSR_HAS_NET( c )     ( (c)->ver >= 2 && (c)->net )
 #define TSR_NSTAT( c )       ( (c)->ver >= 3 && (c)->net ? (c)->nstat : 0 )
+
+/* isr.asm's block for Windows: read by COMRADE's device there, which sets
+   vmm and entry.  It sits in the code segment of the INT 2Fh stub. */
+#pragma pack( push, 1 )
+typedef struct {
+  char      sig[ 8 ];                  /* "COMRADEW" */
+  uint16_t  ver;
+  uint16_t  vmm;                       /* Windows' VMM version (030Ah, 0400h); 0: our device is not there */
+  uint32_t  entry;                     /* the device's entry point, 0: none */
+  uint8_t   sisVer[ 2 ];               /* what Windows is handed at INT 2Fh AX=1605h: */
+  void __far *sisNext;
+  const char __far *sisFile;           /*   the device's file, 0: offer nothing */
+  uint32_t  sisRef;                    /*   this block's linear address */
+  uint32_t  sisInst;
+  TSRVEC    old2f;
+  uint8_t   mode;                      /* 0 no Windows, 1 standard mode, 2 386 enhanced */
+  uint8_t   rsv;
+  uint16_t  uartBase;                  /* the serial link's UART, 0: none */
+  uint32_t  note;                      /* the device's notes on freeing that port (comvxd.asm, free_port) */
+} win_blk_t;
+#pragma pack( pop )
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern win_blk_t __far win_blk;
+#ifdef __cplusplus
+}
+#endif
+
+#define TSR_HAS_WIN( c )     ( (c)->ver >= 4 && (c)->isr2f )
+
+/* Hook INT 2Fh, to have Windows load the device in `file` (our own EXE) when
+   it starts in 386 enhanced mode.  uartBase: the serial link's UART (0: no
+   serial link), which the device has Windows leave alone.  Before tsr_publish. */
+void win_install( const char __far *file, unsigned uartBase );
 
 /* Fill our control block and link it to the stubs (after every hook is in). */
 void tsr_publish( unsigned psp, uint16_t divisor );

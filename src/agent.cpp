@@ -23,12 +23,21 @@
      COMRADE /U                          unload the resident copy
      COMRADE ... /LZ                     compress replies (~15 KB more memory;
                                          worth it on a slow serial line)
+     COMRADE ... /NOWIN                  don't have Windows load COMRADE's
+                                         device (see "Windows" below)
      /b N, /bN, /b:N, /baudN             same as /baud N
      COMRADE /?                          help
    Defaults: COM1, 115200 baud, 8N1.  /comN picks the standard address + IRQ
    (COM1 3F8/4, COM2 2F8/3, COM3 3E8/4, COM4 2E8/3); /base and /irq override
    either one, for cards mapped elsewhere (e.g. a PCMCIA serial card).  With
    /listen or /connect the serial link is off unless a port is also given.
+
+   Windows.  COMRADE stays resident, and keeps its link, while Windows runs.
+   In 386 enhanced mode (Windows 3.1, Windows 95) Windows also loads
+   COMRADE's virtual device, which sits after the DOS program in COMRADE.EXE
+   (src/vxd/comvxd.asm): the resident part hooks INT 2Fh and names its own
+   file when Windows asks for devices.  The device answers the requests that
+   need to be inside Windows: its keyboard, its mouse, its picture.
 
    Memory.  This module (with its strings, -zc) and the installer half of
    tsr.cpp are built into INIT_TEXT, the network stack into NET_TEXT; the link
@@ -253,7 +262,8 @@ static void usage( void )
        "  /dns A.B.C.D          name server (default: DHCP's, or mTCP's)\r\n"
        "  /ip A.B.C.D [/mask M] [/gw G]   static address (default DHCP)\r\n"
        "  /pkt HEX              packet driver interrupt (default: search)\r\n"
-       "  none of /ip /mask /gw /pkt: taken from mTCP's MTCPCFG file if set\r\n" );
+       "  none of /ip /mask /gw /pkt: taken from mTCP's MTCPCFG file if set\r\n"
+       "  /NOWIN   don't have Windows (386 enhanced mode) load COMRADE's device\r\n" );
 }
 
 /* ------------------------------------------------------------ ports */
@@ -465,6 +475,56 @@ static int mtcp_read( unsigned psp, mtcp_cfg *m, char *path, unsigned pathsize )
   return 1;
 }
 
+/* ------------------------------------------------------------ Windows */
+
+/* INT 21h AX=4200h: move handle BX's file pointer to CX:DX.  1 if it went. */
+extern int dos_seek( int h, unsigned hi, unsigned lo );
+#pragma aux dos_seek =      \
+  "mov ax,0x4200"           \
+  "int 0x21"                \
+  "mov ax,0"                \
+  "jc  short fail"          \
+  "inc ax"                  \
+  "fail:"                   \
+  parm [bx] [cx] [dx]       \
+  modify [ax dx]            \
+  value [ax];
+
+/* The full path this program was started from: DOS 3+ puts it after the
+   environment's strings.  It stays where it is (the environment is kept). */
+static const char __far *own_path( unsigned psp )
+{
+  unsigned          seg = PEEKW( psp, 0x2C );
+  const char __far *e   = (const char __far *)MK_FP( seg, 0 );
+  unsigned          i   = 0;
+  if ( !seg ) return 0;
+  while ( e[ i ] || e[ i + 1 ] ) if ( ++i > 0x7FF0u ) return 0;
+  i += 2;
+  if ( *(const uint16_t __far *)( e + i ) != 1 || !e[ i + 2 ] ) return 0;
+  return e + i + 2;
+}
+
+/* Does that file carry COMRADE's Windows device after the DOS program (an
+   "LE" image where the EXE header says the new header is)? */
+static int has_device( const char __far *path )
+{
+  uint8_t  hdr[ 0x40 ];
+  char     name[ 80 ];
+  int      h, ok = 0;
+  unsigned n, i;
+  for ( i = 0; path[ i ] && i < sizeof( name ) - 1; i++ ) name[ i ] = path[ i ];
+  name[ i ] = 0;
+  if ( path[ i ] || _dos_open( name, 0, &h ) ) return 0;
+  if ( !_dos_read( h, (void __far *)hdr, sizeof( hdr ), &n ) && n == sizeof( hdr )
+       && hdr[ 0 ] == 'M' && hdr[ 1 ] == 'Z'
+       && dos_seek( h, *(uint16_t *)( hdr + 0x3E ), *(uint16_t *)( hdr + 0x3C ) )
+       && !_dos_read( h, (void __far *)hdr, 2, &n ) && n == 2
+       && hdr[ 0 ] == 'L' && hdr[ 1 ] == 'E' )
+    ok = 1;
+  _dos_close( h );
+  return ok;
+}
+
 static int fail( const char *what, const char *arg, const char *hint )
 {
   say( "COMRADE: bad %s '%s' (%s)\n", what, arg, hint );
@@ -486,6 +546,7 @@ int main( void )
   const char   *q;
   int           i, e;
   int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 1, status = 0;
+  int           nowin = 0;
   int           serial = 1, net = 0, addrSet = 0;
   unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
@@ -590,6 +651,7 @@ int main( void )
     else if ( opt_is( a, "/s", 1 ) ) status = 1;
     else if ( opt_is( a, "/lz", 1 ) ) nolz = 0;
     else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;        /* the old default's off switch: still taken */
+    else if ( opt_is( a, "/nowin", 1 ) ) nowin = 1;
     else if ( opt_is( a, "/?", 1 ) || opt_is( a, "-h", 1 ) ) { usage( ); return 0; }
     else {
       say( "COMRADE: unknown option '%s'\n", a );
@@ -741,6 +803,14 @@ int main( void )
     serial_install( base, (uint8_t)irq, divisor );
   }
   resident_setup( psp );
+  if ( !nowin ) {
+    /* Windows: name our own file as a device for it to load (isr.asm). */
+    const char __far *me = own_path( psp );
+    if ( me && has_device( me ) ) {
+      win_install( me, serial ? base : 0 );
+      say( "COMRADE: stays reachable in Windows (386 enhanced mode).\n" );
+    }
+  }
 
   if ( net ) {
     uint32_t t0, ip, mask, gw, lease;

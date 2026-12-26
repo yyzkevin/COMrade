@@ -59,6 +59,13 @@ class Op(IntEnum):
     KEYS_RAW = 0x0D
     REBOOT = 0x0E
     FILE_HASH = 0x10
+    # host -> COMRADE's Windows device (386 enhanced mode; the resident agent passes them down)
+    WIN_INFO = 0x20
+    WIN_KEYS = 0x21
+    WIN_VGA = 0x22
+    WIN_DAC = 0x23
+    WIN_VMEM = 0x24
+    WIN_MOUSE = 0x25
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -76,6 +83,12 @@ class Op(IntEnum):
     KEYS_RAW_OK = 0x8D
     ERROR = 0x8F
     FILE_HASH_OK = 0x90
+    WIN_INFO_OK = 0xA0
+    WIN_KEYS_OK = 0xA1
+    WIN_VGA_OK = 0xA2
+    WIN_DAC_OK = 0xA3
+    WIN_VMEM_OK = 0xA4
+    WIN_MOUSE_OK = 0xA5
 
 
 class Status(IntEnum):
@@ -428,6 +441,90 @@ def unpack_io_ok(p: bytes) -> dict:
     return {"status": p[0]}
 
 
+# ---- COMRADE's Windows device (src/vxd/comvxd.asm). Every answer starts with a status byte. ----
+
+VGA_BYTES = 0x20000        # the display memory WIN_VMEM reads: A0000-BFFFF
+WIN_VMEM_MAX = 4096        # bytes per WIN_VMEM request (the agent's reply buffer holds a little more)
+
+
+def _win_status(p: bytes, what: str) -> None:
+    if not p:
+        raise ProtocolError(f"{what}: empty answer")
+    if p[0] != Status.OK:
+        raise DosError(p[0], what)
+
+
+def unpack_win_info(p: bytes) -> dict:
+    _win_status(p, "WIN_INFO")
+    dev, vmm, vm, sysvm, kbvm, flags = struct.unpack_from("<BHIIIB", p, 1)
+    return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
+            "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "ps2_mouse": bool(flags & 2),
+            "packed": bool(flags & 4), "mouse_waiting": p[18] if len(p) > 18 else 0}
+
+
+def pack_win_keys(scancodes: bytes) -> bytes:
+    return struct.pack("<H", len(scancodes)) + bytes(scancodes)
+
+
+def unpack_win_keys(p: bytes) -> int:
+    _win_status(p, "WIN_KEYS")
+    return struct.unpack_from("<H", p, 1)[0]
+
+
+def unpack_win_vga(p: bytes) -> dict:
+    _win_status(p, "WIN_VGA")
+    if len(p) < 62:
+        raise ProtocolError("WIN_VGA: short answer")
+    return {"misc": p[1], "seq": p[2:7], "gc": p[7:16], "crtc": p[16:41], "ac": p[41:62]}
+
+
+def unpack_win_dac(p: bytes) -> bytes:
+    _win_status(p, "WIN_DAC")
+    if len(p) < 769:
+        raise ProtocolError("WIN_DAC: short answer")
+    return p[1:769]
+
+
+def pack_win_vmem(offset: int, length: int, plane: int | None) -> bytes:
+    return struct.pack("<IHB", offset, length, 0xFF if plane is None else plane)
+
+
+def unpack_win_vmem(p: bytes) -> bytes:
+    _win_status(p, "WIN_VMEM")
+    return p[1:]
+
+
+def pack_win_vmem_packed(offset: int, length: int, plane: int | None) -> bytes:
+    return pack_win_vmem(offset, length, plane) + b"\x01"
+
+
+def unpack_win_vmem_packed(p: bytes) -> bytes:
+    """The bytes of display memory a packed answer stands for (it says how many it took)."""
+    _win_status(p, "WIN_VMEM")
+    taken = struct.unpack_from("<H", p, 1)[0]
+    out, i = bytearray(), 3
+    while i < len(p):
+        c = p[i]
+        if c < 0x80:
+            out += p[i + 1:i + 2 + c]
+            i += 2 + c
+        else:
+            out += p[i + 1:i + 2] * (c - 0x7E)
+            i += 2
+    if len(out) != taken or not taken:
+        raise ProtocolError(f"WIN_VMEM: the packed answer holds {len(out)} bytes, not the {taken} it says")
+    return bytes(out)
+
+
+def pack_win_mouse(data: bytes) -> bytes:
+    return bytes([len(data)]) + bytes(data)
+
+
+def unpack_win_mouse(p: bytes) -> int:
+    _win_status(p, "WIN_MOUSE")
+    return p[1]
+
+
 # DOS file-attribute bits
 A_RDONLY = 0x01
 A_HIDDEN = 0x02
@@ -568,6 +665,12 @@ def unpack_hello(p: bytes):
                        peer=".".join(map(str, peer)) if any(peer) else None, port=port, paired=bool(flags & 16))
         out["network"] = net
         out["serial"] = bool(flags & 4)
+    if len(p) >= off + 14:
+        # Newer still: Windows. mode 0 none, 1 standard, 2 386 enhanced; vmm is set once COMRADE's
+        # device is loaded there and answers the WIN_* requests.
+        mode, vmm = p[off + 11], struct.unpack_from("<H", p, off + 12)[0]
+        out["windows"] = {"mode": ("none", "standard", "enhanced")[mode] if mode < 3 else str(mode),
+                          "device": bool(vmm), "version": f"{vmm >> 8}.{vmm & 255:02d}" if vmm else None}
     return out
 
 
