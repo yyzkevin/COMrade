@@ -159,6 +159,12 @@ def test_86box(sock, tmp_path):
                 return b'{"ok":false,"error":"usage: screenshot <path>"}\n'
             with open(cmd[1], "wb") as f:
                 f.write(png(size=(320, 200)))
+        if cmd[0] == "pointer" and len(cmd) == 1:
+            if "follows" not in state:              # a build without it
+                return b'{"ok":false,"error":"unknown command"}\n'
+            return json.dumps({"ok": True, "follows": state["follows"]}).encode() + b"\n"
+        if cmd[0] == "status":
+            return b'{"ok":true,"w":640,"h":400}\n'
         if cmd[0] == "tablet" and not state["tablet"]:
             return b'{"ok":false,"error":"no tablet configured"}\n'
         return b'{"ok":true}\n'
@@ -181,7 +187,13 @@ def test_86box(sock, tmp_path):
         d.mouse(1, 2)
     state["tablet"] = True
     d.click(10, 20, "left")
-    assert s.got[-3:] == ["tablet 10 20 0", "tablet 10 20 1", "tablet 10 20 0"]
+    assert [g for g in s.got if g.startswith("tablet")][-3:] == ["tablet 10 20 0", "tablet 10 20 1", "tablet 10 20 0"]
+    state["follows"] = True                     # the guest's own driver puts its pointer there
+    d.mouse(320, 0, buttons=("left",))
+    assert s.got[-1] == "pointer 32819 82 1"
+    state["follows"] = False
+    d.mouse(10, 20)
+    assert s.got[-1] == "tablet 10 20 0"
     s.close()
     try:
         with pytest.raises(ScreenError, match="doesn't answer"):

@@ -13,7 +13,7 @@ The screen channel needs nothing on the machine. A machine can have it alone.
 
 | Endpoint | Screen of | Text | Keys, held keys | Mouse |
 |---|---|---|---|---|
-| `86box:SOCKET` | 86Box with `--automation unix:/PATH` (or `tcp:PORT`) | exact, in text modes | yes, yes | by distance; to a pixel with a tablet configured |
+| `86box:SOCKET` | 86Box with `--automation unix:/PATH` (or `tcp:PORT`) | exact, in text modes | yes, yes | by distance; to a pixel with a tablet configured, or a driver in the guest that follows positions (builds with a `pointer` request) |
 | `qemu:SOCKET` | QEMU with `-qmp unix:/PATH,server=on,wait=off` | picture | yes, yes | by distance; to a pixel with `-device usb-tablet` |
 | | QEMU with `-monitor unix:/PATH,server=on,wait=off` | picture | yes, no | no |
 | `x11:DISPLAY/WINDOW NAME` | a window on an X display, e.g. `x11::1/dosbox` for DOSBox-X; without a name, the whole display | picture | yes, yes | to a pixel, by distance |

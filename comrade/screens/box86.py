@@ -112,13 +112,34 @@ class Box86(Screen):
         if x is None:
             self.ask(f"mouse {dx} {dy} {b}")
             return
+        if self._pointer(x, y, b):
+            return
         try:
             self.ask(f"tablet {x} {y} {b}")
         except ScreenError as exc:
             if "tablet" in str(exc).lower():
                 raise ScreenError("this 86Box machine has a mouse, which only moves by a distance: use relative=True "
-                                  "(a pixel can be named only when it has a tablet or touch screen)") from exc
+                                  "(a pixel can be named only when it has a tablet or touch screen, or a mouse driver "
+                                  "that follows positions)") from exc
             raise
+
+    def _pointer(self, x, y, b) -> bool:
+        """Builds with a `pointer` request put the guest's own pointer at a place, 0..65535 across the picture, when a
+        driver in the guest follows it (VMware's mouse interface: VBMOUSE, QEMouse...)."""
+        try:
+            if not self.ask("pointer").get("follows"):
+                return False
+        except ScreenError as exc:
+            if "doesn't answer" in str(exc):
+                raise
+            return False                    # another build: it doesn't know the request
+        st = self.ask("status")
+        w, h = st.get("w") or 0, st.get("h") or 0
+        if not w or not h:
+            return False
+        at = [max(0, min(65535, round((v + 0.5) / n * 65535))) for v, n in ((x, w), (y, h))]
+        self.ask(f"pointer {at[0]} {at[1]} {b}")
+        return True
 
     def fast(self, on):
         self.ask("ff " + ("on" if on else "off"))
