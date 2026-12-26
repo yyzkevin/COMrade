@@ -10,6 +10,8 @@ The agent on the network with COMRADE /connect A.B.C.D:PORT (it dials us):
     python3 -m comrade --listen 2001
 Several machines at once (every tool then takes machine=NAME):
     python3 -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:127.0.0.1:7777
+A machine's screen, keyboard and mouse from outside, with or without the agent (doc/SCREEN.md):
+    python3 -m comrade --machine vm=tcp:127.0.0.1:7777+86box:/run/vm.sock --machine setup=qemu:/run/q.mon
 
 Register with Claude Code:
     claude mcp add comrade -- python3 -m comrade --serial /dev/ttyUSB0
@@ -40,6 +42,8 @@ def main() -> int:
                     help="add a named machine (repeatable): NAME=tcp:HOST:PORT, "
                          "NAME=listen:[HOST:]PORT, NAME=rfc2217:HOST:PORT or NAME=serial:DEVICE[@BAUD]; a network endpoint and a "
                          "serial line joined with + are one machine with two routes (NAME=listen:2001+serial:/dev/ttyUSB0). "
+                         "A screen channel (86box:SOCKET, qemu:SOCKET, x11:DISPLAY/WINDOW, screen:SOCKET) goes alone or joined "
+                         "with + to those. "
                          "More can be added at run time with machine_add.")
     ap.add_argument("--no-default-machine", action="store_true",
                     help="start with no machines (instead of a default 'dos' machine on "
