@@ -19,8 +19,8 @@ have = shutil.which
 
 
 def echo_boot_sector() -> bytes:
-    """A floppy that shows what is typed: INT 16h, INT 10h, again."""
-    code = bytes.fromhex("b400cd16b40ebb0700cd10ebf3")
+    """A floppy that shows what is typed (INT 16h, INT 10h, again); ~ goes to graphics mode 13h."""
+    code = bytes.fromhex("b400cd163c7e7507b81300cd10ebf1b40ebb0700cd10ebe8")
     return (code.ljust(510, b"\0") + b"\x55\xaa").ljust(1440 * 1024, b"\0")
 
 
@@ -119,5 +119,7 @@ async def test_86box():
         assert "is there" in text_of(out) and "Text screen" in text_of(out), text_of(out)
         out = await server.screen_step(picture=True, fast=True)
         assert out[1].type == "image"
+        out = await server.screen_step(type="~", until="change", seconds=20)        # text to graphics
+        assert "changed" in text_of(out) and out[1].type == "image", text_of(out)
         await server.mouse_move(x=5, y=5, relative=True)
     await on(os.environ["COMRADE_TEST_86BOX"], do)

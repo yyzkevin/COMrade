@@ -141,8 +141,14 @@ class Source:
     def __init__(self, channel=None, agent=None, picture: bool = False):
         self.channel, self.picture = channel, picture
         self.agent = None if picture and channel is not None else agent
-        self.poll = channel.driver.poll if channel else (0.3, 1.0)
-        self.lag = channel.driver.lag if channel else 2.0
+
+    @property
+    def poll(self) -> tuple[float, float]:
+        return self.channel.driver.poll if self.channel else (0.3, 1.0)
+
+    @property
+    def lag(self) -> float:
+        return self.channel.driver.lag if self.channel else 2.0
 
     async def look(self) -> Look:
         can: frozenset = await self.channel.can() if self.channel else frozenset()
