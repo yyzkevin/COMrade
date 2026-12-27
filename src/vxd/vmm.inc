@@ -39,3 +39,20 @@ CB_VMID                     equ 0Ch
 ; --- the client's registers (EBP in a callback)
 Client_EBX                  equ 10h
 Client_ES                   equ 38h
+
+; --- for files and memory (vfile.inc)
+VMM_CopyPageTable           equ 00010061h   ; C: (first page, pages, buffer, 0) -> EAX = 0 if it could not
+VMM_Begin_Nest_V86_Exec     equ 00010082h   ; the VM, in V86 mode, ready to run code for us
+VMM_Exec_Int                equ 00010084h   ; EAX = interrupt: run it in the VM, now
+VMM_End_Nest_Exec           equ 00010086h
+VMM_Save_Client_State       equ 0001008Dh   ; EDI -> room for the client's registers (CLIENT_BYTES)
+VMM_Restore_Client_State    equ 0001008Eh   ; ESI -> the same
+
+Client_EDI                  equ 00h
+Client_ESI                  equ 04h
+Client_EDX                  equ 14h
+Client_ECX                  equ 18h
+Client_EAX                  equ 1Ch
+Client_EFlags               equ 2Ch
+Client_DS                   equ 3Ch
+CLIENT_BYTES                equ 6Ch         ; the size of the client's registers

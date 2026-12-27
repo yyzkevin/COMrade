@@ -1,0 +1,1102 @@
+;  vfile.inc - files and memory, answered by COMRADE's Windows device.
+;
+;  While Windows runs, the resident COMRADE hands every request down first
+;  (resident.cpp, handle); these are answered here, with the same bytes on
+;  the wire as the resident part's own answers:
+;
+;    FILE_READ  FILE_WRITE  DIR_LIST  FILE_ATTR  FILE_HASH
+;    MEM_READ   MEM_WRITE   (the first megabyte, as the system VM has it)
+;    WIN_PEEK   WIN_POKE    (any linear address)
+;
+;  Files go through Windows: INT 21h, run in the VM the request came in on
+;  (nested execution), so through whatever file system Windows has there.
+;  On Windows 95 the long-file-name calls (AX=71xxh) are used, and the plain
+;  ones where a drive does not know them (AX=7100h comes back).  DOS reads
+;  and writes straight from and into the resident part's own buffers, which
+;  are V86 memory.  The resident part has checked that DOS can be called
+;  (file_safe_now, or its INT 28h hook) before it passes a file request on.
+;
+;  A request that is not as expected, and memory that is not there to be
+;  touched from ring 0, are left to the resident part: the handler returns
+;  -1 ("not mine"), and api_proc answers with no opcode.
+;
+;  Each handler, as in comvxd.asm: EBX = VM, EDX -> request payload, ECX =
+;  its length, EDI -> answer payload, EBP = room.  Returns EAX = the
+;  answer's length, or -1.
+
+OP_FILE_READ    equ 04h
+OP_FILE_WRITE   equ 05h
+OP_DIR_LIST     equ 06h
+OP_FILE_ATTR    equ 07h
+OP_MEM_READ     equ 08h
+OP_MEM_WRITE    equ 09h
+OP_FILE_HASH    equ 10h
+OP_WIN_PEEK     equ 27h
+OP_WIN_POKE     equ 28h
+
+ST_NOT_FOUND    equ 1
+ST_ACCESS       equ 2
+
+WF_TRUNC        equ 1
+WF_APPEND       equ 2
+
+BLK_PSP         equ 8               ; word: the resident part's PSP
+VF_CHUNK        equ 1024            ; CHUNK_MAX (resident.cpp)
+VF_PATH_MAX     equ 259
+VF_RECORD         equ 320             ; room for what a search fills in (a DTA, or the long-name record)
+VF_HASH         equ 4096            ; a file is hashed in pieces of this, at most
+V86_TOP         equ 110000h         ; the end of a VM's first megabyte and the HMA
+
+;----------------------------------------------------------------------
+_LDATA  segment dword public use32 'CODE'
+
+vf_frame        dd      0           ; the caller's registers (set by api_proc)
+vf_blk          dd      0           ; its request block (set by api_proc)
+vf_vm           dd      0
+vf_outp         dd      0           ; -> answer payload
+vf_room         dd      0
+vf_tail         dd      0           ; -> what follows the path in the request
+vf_term         dd      0           ; -> the byte made the path's end, 0 = none
+vf_offset       dd      0
+vf_total        dd      0
+vf_crc          dd      0
+vf_len          dd      0           ; bytes asked for / to write
+vf_n            dd      0           ; bytes done
+vf_used         dd      0           ; DIR_LIST: bytes packed
+vf_cap          dd      0           ;           room for them
+vf_fd           dd      0           ;           -> the search record
+vf_pte          dd      0
+vf_in_off       dw      0           ; the request's payload, as DOS is told
+vf_in_seg       dw      0
+vf_out_off      dw      0           ; the answer's
+vf_out_seg      dw      0
+vf_path_off     dw      0
+vf_data_off     dw      0
+vf_ds           dw      0           ; registers for the next DOS call (vf_dos)
+vf_es           dw      0
+vf_si           dw      0
+vf_di           dw      0
+vf_res_es       dw      0           ; ES after the last DOS call
+vf_psp_old      dw      0
+vf_handle       dw      0
+vf_start        dw      0
+vf_count        dw      0
+vf_dta_off      dw      0
+vf_dta_seg      dw      0
+vf_term_old     db      0
+vf_lfn          db      0           ; 1: Windows 95, try the long-name calls
+vf_long         db      0           ; DIR_LIST: 1 the search is a long-name one
+vf_flags        db      0
+vf_st           db      0
+vf_more         db      0
+vf_attr         db      0
+                db      0
+vf_lfn_bx       dw      0, 2, 2             ; vf_open's modes: how to open,
+vf_lfn_dx       dw      1, 11h, 12h         ; and what to do (open / open or create / truncate or create)
+vf_crc_tab      dd      000000000h, 01DB71064h, 03B6E20C8h, 026D930ACh
+                dd      076DC4190h, 06B6B51F4h, 04DB26158h, 05005713Ch
+                dd      0EDB88320h, 0F00F9344h, 0D6D6A3E8h, 0CB61B38Ch
+                dd      09B64C2B0h, 086D3D2D4h, 0A00AE278h, 0BDBDF21Ch
+vf_state        db      128 dup (0)         ; the caller's registers, kept over the DOS calls
+
+_LDATA  ends
+
+;----------------------------------------------------------------------
+_LTEXT  segment dword public use32 'CODE'
+        assume  cs:_LTEXT, ds:_LDATA, es:_LDATA, ss:_LDATA
+
+; AL = a request's opcode: EAX = its handler here, 0 if it has none.
+vf_find proc near
+        cmp     al, OP_FILE_READ
+        je      vff_read
+        cmp     al, OP_FILE_WRITE
+        je      vff_write
+        cmp     al, OP_DIR_LIST
+        je      vff_dir
+        cmp     al, OP_FILE_ATTR
+        je      vff_attr
+        cmp     al, OP_FILE_HASH
+        je      vff_hash
+        cmp     al, OP_MEM_READ
+        je      vff_mrd
+        cmp     al, OP_MEM_WRITE
+        je      vff_mwr
+        cmp     al, OP_WIN_PEEK
+        je      vff_peek
+        cmp     al, OP_WIN_POKE
+        je      vff_poke
+        xor     eax, eax
+        ret
+vff_read:
+        mov     eax, offset vf_do_read
+        ret
+vff_write:
+        mov     eax, offset vf_do_write
+        ret
+vff_dir:
+        mov     eax, offset vf_do_dir
+        ret
+vff_attr:
+        mov     eax, offset vf_do_attr
+        ret
+vff_hash:
+        mov     eax, offset vf_do_hash
+        ret
+vff_mrd:
+        mov     eax, offset vf_do_mrd
+        ret
+vff_mwr:
+        mov     eax, offset vf_do_mwr
+        ret
+vff_peek:
+        mov     eax, offset vf_do_peek
+        ret
+vff_poke:
+        mov     eax, offset vf_do_poke
+        ret
+vf_find endp
+
+;----------------------------------------------------------------------
+; The pieces the file handlers share.
+
+; Note where everything is.  EBX = VM, EDI -> answer, EBP = room.
+vf_setup proc near
+        push    esi
+        mov     vf_vm, ebx
+        mov     vf_outp, edi
+        mov     vf_room, ebp
+        mov     vf_term, 0
+        mov     esi, vf_blk
+        mov     ax, [esi+RQ_IN]
+        mov     vf_in_off, ax
+        mov     ax, [esi+RQ_IN+2]
+        mov     vf_in_seg, ax
+        mov     ax, [esi+RQ_OUT]
+        mov     vf_out_off, ax
+        mov     ax, [esi+RQ_OUT+2]
+        mov     vf_out_seg, ax
+        mov     vf_lfn, 0
+        cmp     vmm_ver, 0400h
+        jb      vfs_1
+        mov     vf_lfn, 1
+vfs_1:  pop     esi
+        ret
+vf_setup endp
+
+; The request starts [path length:2][path]; EAX = how many bytes must follow
+; the path.  EDX -> payload, ECX = its length.  Carry if it is not so; else
+; vf_tail -> what follows the path, vf_path_off = the path for DOS.
+vf_path proc near
+        push    esi
+        push    ebx
+        cmp     ecx, 2
+        jb      vfp_bad
+        movzx   ebx, word ptr [edx]
+        or      ebx, ebx
+        jz      vfp_bad
+        cmp     ebx, VF_PATH_MAX
+        ja      vfp_bad
+        lea     esi, [ebx+eax+2]
+        cmp     esi, ecx
+        ja      vfp_bad
+        lea     esi, [edx+ebx+2]
+        mov     vf_tail, esi
+        mov     ax, vf_in_off
+        add     ax, 2
+        mov     vf_path_off, ax
+        pop     ebx
+        pop     esi
+        clc
+        ret
+vfp_bad:
+        pop     ebx
+        pop     esi
+        stc
+        ret
+vf_path endp
+
+; DOS wants the path to end in a zero: put one after it, where the next field
+; of the request (already read) or the frame's check bytes are; vf_unterm
+; puts back what was there.
+vf_zterm proc near
+        push    eax
+        push    esi
+        mov     esi, vf_tail
+        mov     vf_term, esi
+        mov     al, [esi]
+        mov     vf_term_old, al
+        mov     byte ptr [esi], 0
+        pop     esi
+        pop     eax
+        ret
+vf_zterm endp
+
+vf_unterm proc near
+        push    eax
+        push    esi
+        mov     esi, vf_term
+        or      esi, esi
+        jz      vfu_1
+        mov     al, vf_term_old
+        mov     [esi], al
+        mov     vf_term, 0
+vfu_1:  pop     esi
+        pop     eax
+        ret
+vf_unterm endp
+
+; Around a handler's DOS calls: keep the caller's registers, and have the VM
+; ready to run code for us.
+vf_begin proc near
+        push    edi
+        mov     edi, offset vf_state
+        VxDcall VMM_Save_Client_State
+        pop     edi
+        VxDcall VMM_Begin_Nest_V86_Exec
+        ret
+vf_begin endp
+
+vf_end proc near
+        VxDcall VMM_End_Nest_Exec
+        push    esi
+        mov     esi, offset vf_state
+        VxDcall VMM_Restore_Client_State
+        pop     esi
+        ret
+vf_end endp
+
+; INT 21h in the VM.  AX BX CX DX as DOS takes them; DS ES SI DI from vf_ds
+; vf_es vf_si vf_di.  Back: AX BX CX DX as DOS left them, vf_res_es, and
+; carry as DOS set it.  (The carry is set going in: a DOS that does not know
+; a 71xxh call leaves it.)  The other registers are kept.
+vf_dos proc near
+        push    ebp
+        mov     ebp, vf_frame
+        mov     [ebp+Client_EAX], ax
+        mov     [ebp+Client_EBX], bx
+        mov     [ebp+Client_ECX], cx
+        mov     [ebp+Client_EDX], dx
+        mov     ax, vf_si
+        mov     [ebp+Client_ESI], ax
+        mov     ax, vf_di
+        mov     [ebp+Client_EDI], ax
+        mov     ax, vf_ds
+        mov     [ebp+Client_DS], ax
+        mov     ax, vf_es
+        mov     [ebp+Client_ES], ax
+        or      byte ptr [ebp+Client_EFlags], 1
+        push    esi
+        push    edi
+        mov     eax, 21h
+        VxDcall VMM_Exec_Int
+        pop     edi
+        pop     esi
+        mov     ax, [ebp+Client_ES]
+        mov     vf_res_es, ax
+        mov     ax, [ebp+Client_EAX]
+        mov     bx, [ebp+Client_EBX]
+        mov     cx, [ebp+Client_ECX]
+        mov     dx, [ebp+Client_EDX]
+        test    byte ptr [ebp+Client_EFlags], 1
+        pop     ebp
+        jz      vfd_ok
+        stc
+vfd_ok: ret
+vf_dos endp
+
+; Open files as the resident COMRADE, not as whatever program runs: its own
+; handle table, nobody else's.  vf_psp_out puts the program's PSP back.
+vf_psp_in proc near
+        mov     ah, 51h
+        call    vf_dos
+        mov     vf_psp_old, bx
+        mov     eax, blk_lin
+        mov     ebx, vf_vm
+        add     eax, [ebx+CB_High_Linear]
+        mov     bx, [eax+BLK_PSP]
+        or      bx, bx
+        jz      vpi_none
+        mov     ah, 50h
+        call    vf_dos
+        ret
+vpi_none:
+        mov     vf_psp_old, 0
+        ret
+vf_psp_in endp
+
+vf_psp_out proc near
+        mov     bx, vf_psp_old
+        or      bx, bx
+        jz      vpo_1
+        mov     ah, 50h
+        call    vf_dos
+vpo_1:  ret
+vf_psp_out endp
+
+; A DOS error (AX) as a status (AL): 2, 3 not found; 5 access; else other.
+vf_err proc near
+        cmp     ax, 2
+        je      vfe_nf
+        cmp     ax, 3
+        je      vfe_nf
+        cmp     ax, 5
+        je      vfe_acc
+        mov     al, ST_OTHER
+        ret
+vfe_nf: mov     al, ST_NOT_FOUND
+        ret
+vfe_acc:
+        mov     al, ST_ACCESS
+        ret
+vf_err endp
+
+; Open the path.  AL = 0 to read, 1 to write (made if not there), 2 to write
+; afresh.  Carry clear: vf_handle.  Carry: AX = DOS's error.
+vf_open proc near
+        push    esi
+        movzx   esi, al
+        cmp     vf_lfn, 0
+        je      vfo_plain
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        mov     ax, vf_path_off
+        mov     vf_si, ax
+        mov     vf_di, 0
+        mov     bx, vf_lfn_bx[esi*2]
+        mov     dx, vf_lfn_dx[esi*2]
+        xor     cx, cx
+        mov     ax, 716Ch
+        call    vf_dos
+        jnc     vfo_got
+        cmp     ax, 7100h
+        jne     vfo_fail
+vfo_plain:
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        mov     dx, vf_path_off
+        cmp     esi, 2
+        je      vfo_make
+        mov     ax, 3D00h
+        cmp     esi, 0
+        je      vfo_p1
+        mov     ax, 3D02h
+vfo_p1: call    vf_dos
+        jnc     vfo_got
+        cmp     esi, 0
+        je      vfo_fail
+vfo_make:
+        mov     dx, vf_path_off
+        xor     cx, cx
+        mov     ah, 3Ch
+        call    vf_dos
+        jc      vfo_fail
+vfo_got:
+        mov     vf_handle, ax
+        pop     esi
+        clc
+        ret
+vfo_fail:
+        pop     esi
+        stc
+        ret
+vf_open endp
+
+vf_close proc near
+        mov     bx, vf_handle
+        mov     ah, 3Eh
+        call    vf_dos
+        ret
+vf_close endp
+
+; Move the file's position: AL = from where (0 start, 2 end), EDX = offset.
+; EAX = the new position, 0 if DOS refused.
+vf_seek proc near
+        mov     ah, 42h
+        mov     ecx, edx
+        shr     ecx, 16
+        mov     bx, vf_handle
+        call    vf_dos
+        jc      vsk_0
+        shl     edx, 16
+        mov     dx, ax
+        mov     eax, edx
+        ret
+vsk_0:  xor     eax, eax
+        ret
+vf_seek endp
+
+;----------------------------------------------------------------------
+; FILE_READ [path length:2][path][offset:4][max:2]
+;        -> [status][file size:4][offset:4][n:2][n bytes]
+vf_do_read proc near
+        call    vf_setup
+        mov     eax, 6
+        call    vf_path
+        jc      vf_not_mine
+        mov     esi, vf_tail
+        mov     eax, [esi]
+        mov     vf_offset, eax
+        movzx   eax, word ptr [esi+4]
+        cmp     eax, VF_CHUNK
+        jbe     vrd_1
+        mov     eax, VF_CHUNK
+vrd_1:  mov     ecx, vf_room
+        sub     ecx, 11
+        cmp     eax, ecx
+        jbe     vrd_2
+        mov     eax, ecx
+vrd_2:  mov     vf_len, eax
+        mov     vf_total, 0
+        mov     vf_n, 0
+        call    vf_zterm
+        call    vf_begin
+        call    vf_psp_in
+        xor     al, al
+        call    vf_open
+        jnc     vrd_3
+        call    vf_err
+        mov     vf_st, al
+        jmp     vrd_out
+vrd_3:  mov     al, 2
+        xor     edx, edx
+        call    vf_seek                         ; the end: the file's size
+        mov     vf_total, eax
+        xor     al, al
+        mov     edx, vf_offset
+        call    vf_seek
+        mov     vf_st, ST_OK
+        mov     eax, vf_offset
+        cmp     eax, vf_total
+        jae     vrd_cl                          ; at or past the end: no bytes
+        mov     ax, vf_out_seg
+        mov     vf_ds, ax
+        mov     dx, vf_out_off
+        add     dx, 11
+        mov     ecx, vf_len
+        mov     bx, vf_handle
+        mov     ah, 3Fh
+        call    vf_dos
+        jc      vrd_err
+        movzx   eax, ax
+        mov     vf_n, eax
+        jmp     vrd_cl
+vrd_err:
+        call    vf_err
+        mov     vf_st, al
+vrd_cl: call    vf_close
+vrd_out:
+        call    vf_psp_out
+        call    vf_end
+        call    vf_unterm
+        mov     edi, vf_outp
+        mov     al, vf_st
+        mov     [edi], al
+        mov     eax, vf_total
+        mov     [edi+1], eax
+        mov     eax, vf_offset
+        mov     [edi+5], eax
+        mov     eax, vf_n
+        mov     [edi+9], ax
+        add     eax, 11
+        ret
+vf_do_read endp
+
+; Anything a handler will not answer.
+vf_not_mine proc near
+        call    vf_unterm
+        or      eax, -1
+        ret
+vf_not_mine endp
+
+; FILE_WRITE [path length:2][path][flags][offset:4][n:2][n bytes]
+;         -> [status][written:4]
+vf_do_write proc near
+        call    vf_setup
+        mov     eax, 7
+        call    vf_path
+        jc      vf_not_mine
+        mov     esi, vf_tail
+        mov     al, [esi]
+        mov     vf_flags, al
+        mov     eax, [esi+1]
+        mov     vf_offset, eax
+        movzx   eax, word ptr [esi+5]
+        mov     vf_len, eax
+        add     esi, 7
+        sub     esi, edx                        ; where the bytes start in the payload
+        add     eax, esi
+        cmp     eax, ecx
+        ja      vf_not_mine                     ; fewer bytes than it says
+        mov     ax, vf_in_off
+        add     ax, si
+        mov     vf_data_off, ax
+        mov     vf_n, 0
+        call    vf_zterm
+        call    vf_begin
+        call    vf_psp_in
+        mov     al, 1
+        test    vf_flags, WF_TRUNC
+        jz      vwr_1
+        mov     al, 2
+vwr_1:  call    vf_open
+        jnc     vwr_2
+        call    vf_err
+        mov     vf_st, al
+        jmp     vwr_out
+vwr_2:  test    vf_flags, WF_APPEND
+        jz      vwr_3
+        mov     al, 2
+        xor     edx, edx
+        jmp     vwr_4
+vwr_3:  xor     al, al
+        mov     edx, vf_offset
+vwr_4:  call    vf_seek
+        mov     vf_st, ST_OK
+        cmp     vf_len, 0
+        je      vwr_cl                          ; no bytes: the file is made, or cut, and that is all
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        mov     dx, vf_data_off
+        mov     ecx, vf_len
+        mov     bx, vf_handle
+        mov     ah, 40h
+        call    vf_dos
+        jc      vwr_err
+        movzx   eax, ax
+        mov     vf_n, eax
+        jmp     vwr_cl
+vwr_err:
+        call    vf_err
+        mov     vf_st, al
+vwr_cl: call    vf_close
+vwr_out:
+        call    vf_psp_out
+        call    vf_end
+        call    vf_unterm
+        mov     edi, vf_outp
+        mov     al, vf_st
+        mov     [edi], al
+        mov     eax, vf_n
+        mov     [edi+1], eax
+        mov     eax, 5
+        ret
+vf_do_write endp
+
+; FILE_ATTR [path length:2][path][set][attributes] -> [status][attributes]
+;   No handle, so no change of PSP: a path without a drive or directory is
+;   the running program's, as with the resident part.
+vf_do_attr proc near
+        call    vf_setup
+        mov     eax, 2
+        call    vf_path
+        jc      vf_not_mine
+        mov     esi, vf_tail
+        mov     al, [esi]
+        mov     vf_flags, al
+        mov     al, [esi+1]
+        and     al, 27h                         ; read-only, hidden, system, archive
+        mov     vf_attr, al
+        call    vf_zterm
+        call    vf_begin
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        cmp     vf_flags, 0
+        je      vat_get
+        mov     bl, 1
+        movzx   cx, vf_attr
+        call    vf_attr_call
+        jc      vat_err
+vat_get:
+        xor     bl, bl
+        xor     cx, cx
+        call    vf_attr_call
+        jc      vat_err
+        mov     vf_attr, cl
+        mov     vf_st, ST_OK
+        jmp     vat_out
+vat_err:
+        call    vf_err
+        mov     vf_st, al
+        mov     vf_attr, 0
+vat_out:
+        call    vf_end
+        call    vf_unterm
+        mov     edi, vf_outp
+        mov     al, vf_st
+        mov     [edi], al
+        mov     al, vf_attr
+        mov     [edi+1], al
+        mov     eax, 2
+        ret
+vf_do_attr endp
+
+; BL = 0 get, 1 set (CX = the attributes).  Back: CX, carry and AX as DOS's.
+vf_attr_call proc near
+        push    ebx
+        push    ecx
+        cmp     vf_lfn, 0
+        je      vac_plain
+        mov     dx, vf_path_off
+        mov     ax, 7143h
+        call    vf_dos
+        jnc     vac_ok
+        cmp     ax, 7100h
+        jne     vac_fail
+        mov     ecx, [esp]
+        mov     ebx, [esp+4]
+vac_plain:
+        mov     al, bl
+        mov     ah, 43h
+        mov     dx, vf_path_off
+        call    vf_dos
+        jc      vac_fail
+vac_ok: add     esp, 8
+        clc
+        ret
+vac_fail:
+        add     esp, 8
+        stc
+        ret
+vf_attr_call endp
+
+; FILE_HASH [path length:2][path] -> [status][length:4][CRC-32:4]
+;   The whole file, read through the answer's buffer a piece at a time.
+vf_do_hash proc near
+        call    vf_setup
+        xor     eax, eax
+        call    vf_path
+        jc      vf_not_mine
+        mov     vf_total, 0
+        mov     vf_crc, 0
+        mov     eax, vf_room
+        cmp     eax, VF_HASH
+        jbe     vha_1
+        mov     eax, VF_HASH
+vha_1:  mov     vf_len, eax
+        call    vf_zterm
+        call    vf_begin
+        call    vf_psp_in
+        xor     al, al
+        call    vf_open
+        jnc     vha_2
+        call    vf_err
+        mov     vf_st, al
+        jmp     vha_out
+vha_2:  or      vf_crc, -1
+vha_next:
+        mov     ax, vf_out_seg
+        mov     vf_ds, ax
+        mov     dx, vf_out_off
+        mov     ecx, vf_len
+        mov     bx, vf_handle
+        mov     ah, 3Fh
+        call    vf_dos
+        jc      vha_err
+        movzx   ecx, ax
+        add     vf_total, ecx
+        push    ecx
+        mov     esi, vf_outp
+        mov     edx, vf_crc
+        jecxz   vha_4
+vha_3:  movzx   eax, byte ptr [esi]
+        inc     esi
+        xor     edx, eax
+        mov     eax, edx
+        and     eax, 0Fh
+        shr     edx, 4
+        xor     edx, vf_crc_tab[eax*4]
+        mov     eax, edx
+        and     eax, 0Fh
+        shr     edx, 4
+        xor     edx, vf_crc_tab[eax*4]
+        dec     ecx
+        jnz     vha_3
+vha_4:  mov     vf_crc, edx
+        pop     ecx
+        cmp     ecx, vf_len
+        je      vha_next                        ; a full piece: there may be more
+        not     vf_crc
+        mov     vf_st, ST_OK
+        jmp     vha_cl
+vha_err:
+        call    vf_err
+        mov     vf_st, al
+        mov     vf_total, 0
+        mov     vf_crc, 0
+vha_cl: call    vf_close
+vha_out:
+        call    vf_psp_out
+        call    vf_end
+        call    vf_unterm
+        mov     edi, vf_outp
+        mov     al, vf_st
+        mov     [edi], al
+        mov     eax, vf_total
+        mov     [edi+1], eax
+        mov     eax, vf_crc
+        mov     [edi+5], eax
+        mov     eax, 9
+        ret
+vf_do_hash endp
+
+; DIR_LIST [path length:2][pattern][start:2]
+;       -> [count:2][more][entries: [attributes][time:2][date:2][size:4]
+;                                   [name length][name]]
+;   What the search fills in (a DTA, or Windows 95's record with the long
+;   name) sits at the end of the answer's buffer; the entries fill the rest.
+vf_do_dir proc near
+        call    vf_setup
+        mov     eax, 2
+        call    vf_path
+        jc      vf_not_mine
+        mov     esi, vf_tail
+        mov     ax, [esi]
+        mov     vf_start, ax
+        mov     eax, vf_room
+        sub     eax, VF_RECORD+3
+        jbe     vf_not_mine
+        mov     vf_cap, eax
+        add     eax, 3                          ; = room - VF_RECORD: the record's place
+        add     ax, vf_out_off
+        mov     vf_di, ax                       ; for DOS: ES:DI, or the DTA
+        mov     eax, vf_room
+        sub     eax, VF_RECORD
+        add     eax, vf_outp
+        mov     vf_fd, eax
+        mov     vf_used, 0
+        mov     vf_count, 0
+        mov     vf_more, 0
+        mov     vf_long, 0
+        call    vf_zterm
+        call    vf_begin
+
+        cmp     vf_lfn, 0
+        je      vdi_plain
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        mov     ax, vf_out_seg
+        mov     vf_es, ax
+        mov     vf_si, 1                        ; dates and times as DOS has them
+        mov     dx, vf_path_off
+        mov     cx, 0016h                       ; hidden, system and directories too
+        mov     ax, 714Eh
+        call    vf_dos
+        jc      vdi_l1
+        mov     vf_handle, ax
+        mov     vf_long, 1
+        jmp     vdi_skip
+vdi_l1: cmp     ax, 7100h
+        jne     vdi_done                        ; nothing found
+vdi_plain:
+        mov     ah, 2Fh                         ; the program's DTA, to put back
+        call    vf_dos
+        mov     vf_dta_off, bx
+        mov     ax, vf_res_es
+        mov     vf_dta_seg, ax
+        mov     ax, vf_out_seg
+        mov     vf_ds, ax
+        mov     dx, vf_di
+        mov     ah, 1Ah
+        call    vf_dos
+        mov     ax, vf_in_seg
+        mov     vf_ds, ax
+        mov     dx, vf_path_off
+        mov     cx, 0016h
+        mov     ah, 4Eh
+        call    vf_dos
+        jc      vdi_end
+vdi_skip:                                       ; pass over the first `start` entries
+        cmp     vf_start, 0
+        je      vdi_take
+        dec     vf_start
+        call    vf_dir_next
+        jc      vdi_end
+        jmp     vdi_skip
+vdi_take:
+        mov     esi, vf_fd
+        lea     ebx, [esi+1Eh]                  ; a DTA's name
+        cmp     vf_long, 0
+        je      vdi_t1
+        lea     ebx, [esi+2Ch]                  ; the record's long name
+vdi_t1: xor     ecx, ecx
+vdi_t2: cmp     byte ptr [ebx+ecx], 0
+        je      vdi_t3
+        inc     ecx
+        cmp     ecx, 255
+        jb      vdi_t2
+vdi_t3: mov     eax, vf_used
+        lea     edx, [eax+ecx+10]
+        cmp     edx, vf_cap
+        jbe     vdi_t4
+        mov     vf_more, 1                      ; full: the rest another time
+        jmp     vdi_end
+vdi_t4: mov     edi, vf_outp
+        lea     edi, [edi+eax+3]
+        cmp     vf_long, 0
+        jne     vdi_t5
+        mov     al, [esi+15h]
+        mov     [edi], al
+        mov     eax, [esi+16h]                  ; time, date
+        mov     [edi+1], eax
+        mov     eax, [esi+1Ah]
+        mov     [edi+5], eax
+        jmp     vdi_t6
+vdi_t5: mov     al, [esi]
+        mov     [edi], al
+        mov     eax, [esi+14h]                  ; time, date (asked for in DOS's form)
+        mov     [edi+1], eax
+        mov     eax, [esi+20h]
+        mov     [edi+5], eax
+vdi_t6: mov     [edi+9], cl
+        add     edi, 10
+        mov     esi, ebx
+        mov     vf_used, edx
+        cld
+        rep     movsb
+        inc     vf_count
+        call    vf_dir_next
+        jnc     vdi_take
+vdi_end:
+        cmp     vf_long, 0
+        je      vdi_e1
+        mov     bx, vf_handle
+        mov     ax, 71A1h
+        call    vf_dos
+        jmp     vdi_done
+vdi_e1: mov     ax, vf_dta_seg
+        mov     vf_ds, ax
+        mov     dx, vf_dta_off
+        mov     ah, 1Ah
+        call    vf_dos
+vdi_done:
+        call    vf_end
+        call    vf_unterm
+        mov     edi, vf_outp
+        mov     ax, vf_count
+        mov     [edi], ax
+        mov     al, vf_more
+        mov     [edi+2], al
+        mov     eax, vf_used
+        add     eax, 3
+        ret
+vf_do_dir endp
+
+; The next entry of the search; carry when there is none.
+vf_dir_next proc near
+        cmp     vf_long, 0
+        je      vdn_1
+        mov     ax, vf_out_seg
+        mov     vf_es, ax
+        mov     vf_si, 1
+        mov     bx, vf_handle
+        mov     ax, 714Fh
+        call    vf_dos
+        ret
+vdn_1:  mov     ah, 4Fh
+        call    vf_dos
+        ret
+vf_dir_next endp
+
+;----------------------------------------------------------------------
+; Memory.
+
+; EAX = a linear address, ECX = bytes (not 0), DL = 2 to write there, 0 to
+; read.  Carry unless every page of it is there now (and may be written).
+; Nothing is touched: the page tables are asked.
+vf_mem_ok proc near
+        pushad
+        mov     esi, eax
+        shr     esi, 12
+        lea     edi, [eax+ecx-1]
+        shr     edi, 12
+        movzx   ebx, dl
+        or      bl, 1                           ; present
+vmo_1:  mov     vf_pte, 0
+        push    0
+        push    offset vf_pte
+        push    1
+        push    esi
+        VxDcall VMM_CopyPageTable
+        add     esp, 16
+        or      eax, eax
+        jz      vmo_no
+        mov     eax, vf_pte
+        and     eax, ebx
+        cmp     eax, ebx
+        jne     vmo_no
+        inc     esi
+        cmp     esi, edi
+        jbe     vmo_1
+        popad
+        clc
+        ret
+vmo_no: popad
+        stc
+        ret
+vf_mem_ok endp
+
+; EAX = an address, ECX = bytes: where to find it from here.  The first
+; megabyte (and the HMA) is the system VM's; the rest is as it stands.
+; Carry if the range runs off the end of the address space.
+vf_mem_at proc near
+        push    edx
+        mov     edx, eax
+        add     edx, ecx
+        jc      vma_bad
+        cmp     edx, V86_TOP
+        ja      vma_ok
+        mov     edx, sys_vm
+        add     eax, [edx+CB_High_Linear]
+vma_ok: pop     edx
+        clc
+        ret
+vma_bad:
+        pop     edx
+        stc
+        ret
+vf_mem_at endp
+
+; MEM_READ [address:4][n:2] -> [status][address:4][n:2][n bytes]
+;   The resident part's request: an address in the first megabyte.
+vf_do_mrd proc near
+        cmp     ecx, 6
+        jb      vmr_no
+        mov     eax, [edx]
+        movzx   ecx, word ptr [edx+4]
+        cmp     ecx, VF_CHUNK
+        jbe     vmr_1
+        mov     ecx, VF_CHUNK
+vmr_1:  lea     esi, [ebp-7]
+        cmp     ecx, esi
+        ja      vmr_no
+        mov     byte ptr [edi], ST_OK
+        mov     [edi+1], eax
+        mov     [edi+5], cx
+        jecxz   vmr_2
+        lea     esi, [eax+ecx]
+        cmp     esi, V86_TOP
+        ja      vmr_no
+        cmp     eax, V86_TOP
+        jae     vmr_no
+        call    vf_mem_at
+        xor     dl, dl
+        call    vf_mem_ok
+        jc      vmr_no
+        mov     esi, eax
+        mov     edx, ecx
+        add     edi, 7
+        cld
+        rep     movsb
+        mov     ecx, edx
+vmr_2:  lea     eax, [ecx+7]
+        ret
+vmr_no: or      eax, -1
+        ret
+vf_do_mrd endp
+
+; MEM_WRITE [address:4][n:2][n bytes] -> [status][n:2]
+vf_do_mwr proc near
+        cmp     ecx, 6
+        jb      vmw_no
+        mov     eax, [edx]
+        movzx   ebx, word ptr [edx+4]
+        lea     esi, [ebx+6]
+        cmp     esi, ecx
+        ja      vmw_no
+        mov     ecx, ebx
+        jecxz   vmw_1
+        lea     esi, [eax+ecx]
+        cmp     esi, V86_TOP
+        ja      vmw_no
+        cmp     eax, V86_TOP
+        jae     vmw_no
+        call    vf_mem_at
+        lea     esi, [edx+6]
+        mov     dl, 2
+        call    vf_mem_ok
+        jc      vmw_no
+        push    edi
+        mov     edi, eax
+        cld
+        rep     movsb
+        pop     edi
+vmw_1:  mov     byte ptr [edi], ST_OK
+        mov     [edi+1], bx
+        mov     eax, 3
+        ret
+vmw_no: or      eax, -1
+        ret
+vf_do_mwr endp
+
+; WIN_PEEK [linear address:4][n:2] -> [status][n bytes]
+;   Any address, as the system VM has it.  ST_ACCESS if a page of it is not
+;   there now (never mapped, or paged out).
+vf_do_peek proc near
+        cmp     ecx, 6
+        jb      vpk_bad
+        mov     eax, [edx]
+        movzx   ecx, word ptr [edx+4]
+        lea     esi, [ebp-1]
+        cmp     ecx, esi
+        jbe     vpk_1
+        mov     ecx, esi
+vpk_1:  jecxz   vpk_ok
+        call    vf_mem_at
+        jc      vpk_bad
+        xor     dl, dl
+        call    vf_mem_ok
+        jc      vpk_acc
+        mov     esi, eax
+        mov     edx, ecx
+        push    edi
+        inc     edi
+        cld
+        rep     movsb
+        pop     edi
+        mov     ecx, edx
+vpk_ok: mov     byte ptr [edi], ST_OK
+        lea     eax, [ecx+1]
+        ret
+vpk_acc:
+        mov     byte ptr [edi], ST_ACCESS
+        mov     eax, 1
+        ret
+vpk_bad:
+        mov     byte ptr [edi], ST_BAD_ARGS
+        mov     eax, 1
+        ret
+vf_do_peek endp
+
+; WIN_POKE [linear address:4][bytes] -> [status]
+;   ST_ACCESS if a page of it is not there, or is not to be written.
+vf_do_poke proc near
+        cmp     ecx, 4
+        jb      vpo_bad
+        mov     eax, [edx]
+        sub     ecx, 4
+        jz      vpo_ok
+        call    vf_mem_at
+        jc      vpo_bad
+        lea     esi, [edx+4]
+        mov     dl, 2
+        call    vf_mem_ok
+        jc      vpo_acc
+        push    edi
+        mov     edi, eax
+        cld
+        rep     movsb
+        pop     edi
+vpo_ok: mov     byte ptr [edi], ST_OK
+        mov     eax, 1
+        ret
+vpo_acc:
+        mov     byte ptr [edi], ST_ACCESS
+        mov     eax, 1
+        ret
+vpo_bad:
+        mov     byte ptr [edi], ST_BAD_ARGS
+        mov     eax, 1
+        ret
+vf_do_poke endp
+
+_LTEXT  ends
