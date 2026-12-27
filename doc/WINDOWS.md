@@ -8,18 +8,28 @@ is changed. When Windows ends, the resident part answers for itself again.
 
 | | DOS | Windows, standard mode | Windows 3.1, 386 enhanced | Windows 95 |
 |---|---|---|---|---|
-| The link stays up | yes | yes | yes | not tried yet |
-| Files, memory | by the agent | by the agent | by the device, through Windows; memory at any linear address | not tried yet |
-| The screen | text, by the agent | no | Windows' picture as GDI copies it; a DOS box from the display itself | not tried yet |
-| The keyboard | BIOS buffer, 8042 | no | typed into the VM that has it (VKD) | not tried yet |
-| The mouse | no | no | to a pixel or by a distance, with its buttons, through `mouse_event` | not tried yet |
+| The link stays up | yes | yes | yes | yes |
+| Files, memory | by the agent | by the agent | by the device, through Windows; memory at any linear address | the same, with long file names |
+| The screen | text, by the agent | no | Windows' picture as GDI copies it; a DOS box from the display itself | Windows' picture as GDI copies it |
+| The keyboard | BIOS buffer, 8042 | no | typed into the VM that has it (VKD) | the same |
+| The mouse | no | no | to a pixel or by a distance, with its buttons, through `mouse_event` | the same |
 
-**Where this stands.** The first version of the device read the VGA's registers and memory for the screen and fed
-bytes to the keyboard controller for the mouse. That ran on QEMU and on 86Box (Pentium, Award BIOS, Cirrus GD5446)
-with MS-DOS 6.22 and Windows 3.1 over a serial line: the link, typing and the 16-colour screen worked, the mouse only
-on QEMU. The screen through GDI, the mouse through `mouse_event`, and files and memory answered by the device are
-the design described here and are being put in; this table will say what has run where. Nothing has run on
-real hardware, on Windows 95, or with the link over TCP yet.
+**Where this stands.** What has run, all over a serial line at 115200:
+
+- Windows 3.1 with MS-DOS 6.22, on QEMU (standard VGA) and on 86Box (Pentium, Award BIOS, Cirrus GD5446, PS/2 mouse),
+  640x480 in 16 colours: the device loads, the link stays up, files and memory are answered by the device (a
+  264 KB file read back byte for byte; requests while a DOS box is busy with DOS), the pointer lands on the pixel
+  asked for, clicks and double clicks open menus and programs, the screen through GDI matches the emulator's own
+  screenshot, a full-screen DOS box is read as text, Windows can be left and started again, and standard mode
+  leaves the resident part answering by itself.
+- Windows 95 (OSR2) on 86Box (Pentium, Cirrus GD5446 with Windows' own driver, 640x480 in 256 colours, PS/2
+  mouse): the device loads and the link stays up; the screen through GDI matches the emulator's screenshot, colours
+  included; the pointer lands on the pixel asked for; a click opens the Start menu, a double click My Computer, a
+  right click the desktop's menu; typing works; directory listings show long names, a file with a long name was
+  written and read back; memory by linear address; Windows shut down and the resident part answered again.
+  Not tried there: a DOS box, a DOS box that fills the screen, other colour depths.
+
+Nothing has run on real hardware or with the link over TCP yet, and the display drivers tried are the ones above.
 
 ## For the bridge's user
 
