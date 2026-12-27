@@ -459,7 +459,7 @@ def unpack_win_info(p: bytes) -> dict:
     dev, vmm, vm, sysvm, kbvm, flags = struct.unpack_from("<BHIIIB", p, 1)
     return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
             "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "ps2_mouse": bool(flags & 2),
-            "packed": bool(flags & 4), "mouse_waiting": p[18] if len(p) > 18 else 0}
+            "packed": bool(flags & 4), "mouse_waiting": p[17] if len(p) > 17 else 0}
 
 
 def pack_win_keys(scancodes: bytes) -> bytes:
