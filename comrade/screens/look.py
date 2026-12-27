@@ -345,11 +345,14 @@ class Channel:
 
 
 class Preferred(Channel):
-    """Two channels to the same machine: the one inside it (COMRADE's device in Windows) is used while it works, and
-    the one outside it (the emulator's own, an IP KVM) when it doesn't: Windows not up yet, hung, or a call the first
-    one can't do. A call that fails on the first is made again on the second, and the first is then left alone for a
+    """Two channels to the same machine: the one inside it (COMRADE's device in Windows) types and has the mouse while
+    it works, and the one outside it (the emulator's own, an IP KVM) does when it doesn't: Windows not up yet, hung, or a
+    call the first one can't do. Looking is the other way round: the outside one has the picture at once, whatever
+    Windows is doing, and the inside one sends it over the agent's link (a 640x480 picture takes half a minute on a
+    serial line). A call that fails on the first is made again on the second, and the first is then left alone for a
     while, so that a hung Windows doesn't cost a wait on every look."""
     REST = 60.0
+    LOOKS = frozenset({"grab", "text"})
 
     def __init__(self, first: Channel, second: Channel):
         self.first, self.second = first, second
@@ -363,6 +366,8 @@ class Preferred(Channel):
         return time.monotonic() < self.rest_until
 
     async def call(self, method: str, *args, **kw):
+        if method in self.LOOKS and "picture" in await self._outside():
+            return await self.second.call(method, *args, **kw)
         if not self._resting():
             try:
                 r = await self.first.call(method, *args, **kw)
@@ -377,6 +382,12 @@ class Preferred(Channel):
         r = await self.second.call(method, *args, **kw)
         self.last = "second"
         return r
+
+    async def _outside(self) -> frozenset:
+        try:
+            return await self.second.can()
+        except Exception:  # noqa: BLE001 -- away: the inside one, then
+            return frozenset()
 
     async def can(self) -> frozenset:
         second = await self.second.can()

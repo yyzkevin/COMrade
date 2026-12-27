@@ -6,6 +6,7 @@ the MCP tools.
 """
 
 import asyncio
+import base64
 
 import pytest
 import pytest_asyncio
@@ -112,6 +113,10 @@ async def test_mcp_tools_via_server(linked):
         assert st["connected"] and st["dos"]["machine"].startswith("MOCK DOS")
 
         await server.file_write(path="C:\\T.TXT", data="hello world")
+        await server.file_write(path="C:\\A.BAT", data="@ECHO OFF\nVER\r\n")        # DOS's line breaks
+        assert (await server.file_read(path="C:\\A.BAT"))["data"] == "@ECHO OFF\r\nVER\r\n"
+        await server.file_write(path="C:\\A.BIN", data=base64.b64encode(b"a\nb").decode(), encoding="base64")
+        assert (await server.file_read(path="C:\\A.BIN"))["data"] == "a\nb"
         rd = await server.file_read(path="C:\\T.TXT")
         assert rd["data"] == "hello world" and rd["eof"]
 

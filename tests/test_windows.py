@@ -423,39 +423,57 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
 
 
 def test_preferred_channel_falls_back():
-    """The channel inside Windows is used while it works; a failure sends the call, and the next ones for a while,
-    to the machine's own channel."""
+    """Two channels: the picture comes from the machine's own; keys and the mouse go through the one inside Windows while
+    it works, and a failure there sends the call, and the next ones for a while, to the machine's own."""
     import asyncio
     from comrade.screens import look
     from comrade.screens.base import Screen, ScreenError
+    from comrade.screens.winagent import NoAnswer
 
     class Fake(Screen):
-        def __init__(self, name, fail=None, can=("picture",)):
+        def __init__(self, name, fail=None, can=("picture", "keys")):
             self.name, self.fail, self.can, self.calls = name, fail, frozenset(can), 0
         def open(self): pass
         def close(self): pass
-        def grab(self):
+        def _do(self):
             self.calls += 1
             if self.fail:
                 raise self.fail
             return self.name
+        def grab(self): return self._do()
+        def keys(self, strokes): return self._do()
 
     async def go():
-        inside, outside = Fake("inside"), Fake("outside", can=("picture", "hold"))
+        inside, outside = Fake("inside"), Fake("outside", can=("picture", "keys", "hold"))
         ch = look.Preferred(look.Channel(inside, "windows"), look.Channel(outside, "86box"))
-        assert await ch.call("grab") == "inside"
-        assert await ch.can() == frozenset({"picture", "hold"})
+        assert await ch.call("grab") == "outside" and inside.calls == 0
+        assert await ch.call("keys", []) == "inside"
+        assert await ch.can() == frozenset({"picture", "keys", "hold"})
         assert ch.status()["using"] == "windows"
         inside.fail = ScreenError("can't do that")          # not a fault: only this call goes to the other
-        assert await ch.call("grab") == "outside"
+        assert await ch.call("keys", []) == "outside"
         inside.fail = None
-        assert await ch.call("grab") == "inside"
-        inside.fail = TimeoutError("Windows did not answer")  # a fault: rests
-        assert await ch.call("grab") == "outside"
+        assert await ch.call("keys", []) == "inside"
+        inside.fail = NoAnswer("Windows did not answer")    # a fault: rests
+        assert await ch.call("keys", []) == "outside"
         n = inside.calls
         inside.fail = None
-        assert await ch.call("grab") == "outside" and inside.calls == n
+        assert await ch.call("keys", []) == "outside" and inside.calls == n
         assert ch.status()["using"] == "86box" and "did not answer" in ch.status()["error"]
         ch.rest_until = 0
+        assert await ch.call("keys", []) == "inside"
+        outside.can = frozenset({"keys"})                   # one without a picture: the inside one has it
         assert await ch.call("grab") == "inside"
+    asyncio.run(go())
+
+
+def test_windows_that_does_not_answer_is_given_up_on():
+    """A call Windows never answers ends in seconds, as a fault, so that the machine's own channel takes over."""
+    import asyncio
+    from comrade.screens.winagent import NoAnswer, WinAgent
+
+    async def go():
+        w = WinAgent(object(), asyncio.get_running_loop())
+        with pytest.raises(NoAnswer):
+            await asyncio.to_thread(w._do, asyncio.sleep(30), 0.2)
     asyncio.run(go())
