@@ -77,7 +77,11 @@ F_GetDIBits             equ 12
 F_DeleteDC              equ 13
 F_DeleteObject          equ 14
 F_GetDeviceCaps         equ 15
-F_COUNT                 equ 16
+F_GetSystemPaletteEntries equ 16
+F_CreatePalette         equ 17
+F_SelectPalette         equ 18
+F_RealizePalette        equ 19
+F_COUNT                 equ 20
 
 WM_TIMER        equ 0113h
 TICK_ID         equ 0C0DEh          ; our message's wParam
@@ -147,6 +151,14 @@ fn_tab          label   byte                    ; module, 0, ordinal:2, offset:2
                 dw      69, 0, 0                ; DeleteObject
                 db      MOD_GDI, 0
                 dw      80, 0, 0                ; GetDeviceCaps
+                db      MOD_GDI, 0
+                dw      375, 0, 0               ; GetSystemPaletteEntries
+                db      MOD_GDI, 0
+                dw      360, 0, 0               ; CreatePalette
+                db      MOD_USER, 0
+                dw      282, 0, 0               ; SelectPalette
+                db      MOD_USER, 0
+                dw      283, 0, 0               ; RealizePalette
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)
@@ -178,6 +190,11 @@ cap_lin         dd      0
 cap_start       dd      0
 cap_n           dd      0
 cap_band        dd      0
+cap_pal         dd      0
+cap_opal        dd      0
+cap_gdc         dd      0                       ; the context GetDIBits is given
+cap_usage       dd      0                       ; and how it is to give colours
+vf_answers      dd      0
 
 _LDATA  ends
 
@@ -760,6 +777,9 @@ capture proc near
         mov     cap_mdc, eax
         mov     cap_bm, eax
         mov     cap_mem, eax
+        mov     cap_pal, eax
+        mov     cap_opal, eax
+        mov     cap_usage, eax
         mov     grab_err, 10
         wpushi  0
         w16     F_GetDC
@@ -900,6 +920,73 @@ cp_2:   mov     grab_err, 13
         mov     word ptr [eax+12], 1
         movzx   ecx, grab_bits
         mov     [eax+14], cx
+        mov     eax, cap_dc
+        mov     cap_gdc, eax
+        cmp     grab_bits, 8
+        jne     cp_nopal
+        wpushw  cap_dc
+        wpushi  38                              ; RASTERCAPS
+        w16     F_GetDeviceCaps
+        test    ax, 0100h                       ; a display with a palette of its own
+        jz      cp_nopal
+        ; There the bitmap holds palette numbers, and GDI would turn them into
+        ; the nearest of 20 fixed colours.  So: the palette's colours as the
+        ; display has them now, and the bits through a palette that names
+        ; each number as itself, which leaves them as they are.
+        mov     grab_err, 20
+        wpushw  cap_dc
+        wpushi  0
+        wpushi  256
+        wpushw  cap_mem
+        wpushi  HDR_BYTES+500h
+        w16     F_GetSystemPaletteEntries
+        or      ax, ax
+        jz      cp_end
+        mov     esi, cap_lin
+        add     esi, HDR_BYTES+500h
+        mov     edi, offset grab_pal
+        mov     ecx, 256
+cp_p1:  mov     al, [esi+2]                     ; R G B flags -> B G R 0
+        mov     [edi], al
+        mov     al, [esi+1]
+        mov     [edi+1], al
+        mov     al, [esi]
+        mov     [edi+2], al
+        mov     byte ptr [edi+3], 0
+        add     esi, 4
+        add     edi, 4
+        loop    cp_p1
+        mov     edi, cap_lin
+        add     edi, HDR_BYTES
+        mov     dword ptr [edi], 01000300h      ; version 3.0, 256 entries
+        add     edi, 4
+        xor     eax, eax
+cp_p2:  mov     [edi], eax                      ; entry: the number itself, "explicit"
+        mov     byte ptr [edi+3], 2
+        add     edi, 4
+        inc     eax
+        cmp     eax, 256
+        jb      cp_p2
+        mov     grab_err, 21
+        wpushw  cap_mem
+        wpushi  HDR_BYTES
+        w16     F_CreatePalette
+        movzx   eax, ax
+        mov     cap_pal, eax
+        or      eax, eax
+        jz      cp_end
+        wpushw  cap_mdc
+        wpushw  cap_pal
+        wpushi  0
+        w16     F_SelectPalette
+        movzx   eax, ax
+        mov     cap_opal, eax
+        wpushw  cap_mdc
+        w16     F_RealizePalette
+        mov     eax, cap_mdc
+        mov     cap_gdc, eax
+        mov     cap_usage, 1                    ; DIB_PAL_COLORS
+cp_nopal:
         mov     cap_start, 0
 cp_band:
         mov     eax, grab_h
@@ -910,7 +997,7 @@ cp_band:
         mov     eax, cap_band
 cp_3:   mov     cap_n, eax
         mov     grab_err, 19
-        wpushw  cap_dc                          ; GetDIBits(dc, bitmap, first, count, bits, header, RGB)
+        wpushw  cap_gdc                         ; GetDIBits(dc, bitmap, first, count, bits, header, colours)
         wpushw  cap_bm
         wpushw  cap_start
         wpushw  cap_n
@@ -918,7 +1005,7 @@ cp_3:   mov     cap_n, eax
         wpushi  HDR_BYTES
         wpushw  cap_mem
         wpushi  0
-        wpushi  0
+        wpushw  cap_usage
         w16     F_GetDIBits
         or      ax, ax
         jz      cp_end
@@ -937,6 +1024,9 @@ cp_3:   mov     cap_n, eax
 cp_got: xor     eax, eax
         cmp     grab_bits, 8
         jne     cp_4
+        mov     eax, 256
+        cmp     cap_pal, 0
+        jne     cp_4
         mov     esi, cap_lin
         add     esi, 40
         mov     edi, offset grab_pal
@@ -946,7 +1036,17 @@ cp_got: xor     eax, eax
         mov     eax, 256
 cp_4:   mov     grab_colours, eax
         mov     grab_err, 0
-cp_end: cmp     cap_mem, 0
+cp_end: cmp     cap_pal, 0
+        je      cp_e0
+        cmp     cap_opal, 0
+        je      cp_e00
+        wpushw  cap_mdc
+        wpushw  cap_opal
+        wpushi  0
+        w16     F_SelectPalette
+cp_e00: wpushw  cap_pal
+        w16     F_DeleteObject
+cp_e0:  cmp     cap_mem, 0
         je      cp_e1
         wpushw  cap_mem
         w16     F_GlobalFree

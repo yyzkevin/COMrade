@@ -289,7 +289,9 @@ api_proc proc near
         jz      ap_none
         call    eax
         cmp     eax, -1
-        jne     ap_done
+        je      ap_none
+        inc     dword ptr vf_answers
+        jmp     ap_done
         ; ---
 ap_none:                                        ; "not mine": no answer opcode
         pop     eax
@@ -333,6 +335,7 @@ api_proc endp
 
 ; WIN_INFO -> [status][vxd version][VMM version:2][this VM's id:4]
 ;             [system VM's id:4][keyboard VM's id:4][flags][mouse events waiting]
+;             [file and memory requests answered by the device:4]
 ;   flags: 1 the display's memory is mapped, 4 display memory can be had
 ;          packed, 8 the mouse and the screen go through Windows' own calls
 do_info proc near
@@ -363,7 +366,9 @@ in_3:   mov     [edi+16], al
         sub     al, mouse_tail
         and     al, MQ_COUNT-1
         mov     [edi+17], al
-        mov     eax, 18
+        mov     eax, vf_answers                 ; file and memory requests answered here
+        mov     [edi+18], eax
+        mov     eax, 22
         ret
 do_info endp
 

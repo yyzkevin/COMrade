@@ -464,7 +464,9 @@ def unpack_win_info(p: bytes) -> dict:
     _win_status(p, "WIN_INFO")
     dev, vmm, vm, sysvm, kbvm, flags = struct.unpack_from("<BHIIIB", p, 1)
     return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
-            "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "packed": bool(flags & 4)}
+            "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "packed": bool(flags & 4),
+            "windows_calls": bool(flags & 8),
+            "answered": struct.unpack_from("<I", p, 18)[0] if len(p) >= 22 else None}
 
 
 def pack_win_keys(scancodes: bytes) -> bytes:
