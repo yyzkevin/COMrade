@@ -14,6 +14,7 @@ by a distance, with its buttons, whatever mouse the machine has.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 
 from .. import windows
 from ..protocol import DosError, ProtocolError
@@ -50,7 +51,7 @@ class WinAgent(Screen):
             raise ScreenError(str(exc)) from exc
         except (DosError, ProtocolError) as exc:
             raise ScreenError(f"COMRADE's device in Windows refused ({exc}): has Windows ended?") from exc
-        except (TimeoutError, asyncio.TimeoutError, OSError) as exc:
+        except (TimeoutError, concurrent.futures.TimeoutError, asyncio.TimeoutError, OSError) as exc:   # (three kinds before Python 3.11)
             fut.cancel()
             raise NoAnswer(f"COMRADE doesn't answer in Windows: {exc}") from exc
 
