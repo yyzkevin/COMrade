@@ -34,6 +34,7 @@ static unsigned uartBase = 0x3F8;
 static uint8_t  uartIrq  = 4;
 static unsigned uartVec  = 0x0C;
 static uint8_t  uartSlave = 0;                  /* IRQ 8-15: on the slave PIC (AT) */
+static uint8_t  txBurst = 1;                    /* bytes a transmit interrupt may send: 16 with a 16550's FIFO */
 
 typedef void ( __interrupt __far *INTVEC )( );
 static INTVEC oldUartVec;
@@ -139,8 +140,11 @@ static void __interrupt __far uart_isr( void )
       continue;
     }
     if ( ( lsr & 0x20 ) && ( txTail != txHead ) ) {  /* THR empty + data queued */
-      outp( R_THR, txbuf[ txTail ] );
-      txTail = ( txTail + 1 ) & TX_MASK;
+      uint8_t n = txBurst;                       /* a FIFO takes 16 at once: a sixteenth of the interrupts, */
+      do {                                       /* which is what a transfer costs inside Windows */
+        outp( R_THR, txbuf[ txTail ] );
+        txTail = ( txTail + 1 ) & TX_MASK;
+      } while ( --n && txTail != txHead );
       continue;
     }
     break;
@@ -240,6 +244,7 @@ void serial_install( unsigned base, uint8_t irq, uint16_t divisor )
   outp( R_DLM, (uint8_t)( divisor >> 8 ) );
   outp( R_LCR, 0x03 );                           /* 8N1, DLAB=0 */
   outp( R_FCR, 0x07 );                           /* enable + clear FIFOs, 1-byte trigger */
+  txBurst = ( ( inp( R_FCR ) & 0xC0 ) == 0xC0 ) ? 16 : 1;   /* IIR says whether there is a working FIFO */
   outp( R_MCR, 0x0B );                           /* DTR+RTS+OUT2 (OUT2 gates IRQ to PIC) */
   (void)inp( R_LSR ); (void)inp( R_RBR );        /* clear any pending state */
   (void)inp( uartBase + 2 ); (void)inp( uartBase + 6 );
