@@ -807,7 +807,7 @@ int main( void )
     /* Windows: name our own file as a device for it to load (isr.asm). */
     const char __far *me = own_path( psp );
     if ( me && has_device( me ) ) {
-      win_install( me, serial ? base : 0 );
+      win_install( me, serial ? base : 0, psp );
       say( "COMRADE: stays reachable in Windows (386 enhanced mode).\n" );
     }
   }

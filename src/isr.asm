@@ -118,7 +118,7 @@ int28_stub_     endp
         public  _win_blk
 _win_blk        label   byte
                 db      'COMRADEW'
-                dw      1               ; +8  layout version
+                dw      0               ; +8  our PSP, for the device: it opens files as us
 win_vmm         dw      0               ; +10 Windows' VMM version, set by the device (0: no device)
 win_entry       dd      0               ; +12 the device's entry (a V86 callback), 0: none
 win_sis         db      3, 10           ; +16 Win386_Startup_Info_Struc: version 3.10

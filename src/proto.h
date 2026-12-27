@@ -43,9 +43,11 @@
 #define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
 #define OP_REBOOT       0x0E     /* warm-boot the box (no reply; used for self-update) */
 #define OP_FILE_HASH    0x10     /* CRC-32 of a whole file (end-to-end transfer verify) */
-/* host -> DOS, answered by COMRADE's Windows device (src/vxd/comvxd.asm): the
-   resident part passes every request it does not know down to it, and says
-   ST_BAD_ARGS itself when the device is not there (no Windows, standard mode). */
+/* host -> DOS, answered by COMRADE's Windows device (src/vxd/comvxd.asm).  While
+   the device is there the resident part passes EVERY request down to it first:
+   the device also answers the file and memory requests above (vfile.inc), same
+   bytes on the wire, and leaves the rest to the resident part.  Without the
+   device (no Windows, standard mode) these say ST_BAD_ARGS. */
 #define OP_WIN_INFO     0x20     /* which Windows, which VM has the keyboard */
 #define OP_WIN_KEYS     0x21     /* [count:2][scan codes] typed into the VM with the keyboard */
 #define OP_WIN_VGA      0x22     /* the display's registers */
