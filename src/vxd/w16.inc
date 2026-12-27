@@ -33,6 +33,7 @@ VMM_Simulate_Far_Ret_N      equ 0001004Bh   ; EAX = bytes of arguments to drop
 VMM_Simulate_Push           equ 0001004Dh   ; EAX = value
 VMM_HeapFree                equ 00010051h   ; C: (address, flags)
 VMM_SelectorMapFlat         equ 0001006Eh   ; C: (VM, selector, flags) -> EAX = base, -1 = no
+VMM_Allocate_LDT_Selector   equ 00010078h   ; C: (VM, high, low, count, flags) -> EAX = selector, 0 = no
 VMM_GetDescriptor           equ 0001007Bh   ; C: (selector, VM, flags) -> EDX:EAX
 VMM_Begin_Nest_Exec         equ 00010083h
 VMM_Resume_Exec             equ 00010085h
@@ -168,6 +169,7 @@ mouse_tail      db      0
 grab_state      db      GS_NONE
 grab_bits       db      0
 grab_err        db      0                       ; how far the last picture got
+cap_busy        db      0                       ; 1: a picture is being taken right now
                 align   4
 pte_buf         dd      18 dup (0)
 mouse_q         dw      MQ_COUNT*3 dup (0)      ; flags, x, y
@@ -667,6 +669,8 @@ do_grab endp
 ev_post proc near
         cmp     grab_state, GS_COMING
         jne     ep_ret
+        cmp     cap_busy, 0
+        jne     ep_ret
         mov     grab_err, 1
         call    w16_ok
         jc      ep_fail
@@ -733,7 +737,9 @@ tick_cb proc near
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
+        mov     cap_busy, 1
         call    capture
+        mov     cap_busy, 0
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
@@ -757,7 +763,9 @@ appy_cb proc near
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
+        mov     cap_busy, 1
         call    capture
+        mov     cap_busy, 0
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
@@ -769,6 +777,49 @@ ac_ret: pop     ebp
         ret
 appy_cb endp
 
+; The buffer GDI is given for a bitmap's header and a band of its rows: this
+; device's own memory, with a selector in the system VM's table so that a
+; 16-bit program can address it.  (Not GlobalAlloc: KERNEL wants to know which
+; program calls that, from the return address, and ours is not a program's.)
+; Returns EAX = cap_lin, cap_mem = the selector; carry if there is none.
+cap_buf proc near
+        cmp     cap_mem, 0
+        jne     cb_have
+        push    0
+        push    HDR_BYTES+BAND_BYTES
+        VxDcall VMM_HeapAllocate
+        add     esp, 8
+        or      eax, eax
+        jz      cb_no
+        mov     cap_lin, eax
+        mov     edx, eax
+        shl     edx, 16
+        or      edx, HDR_BYTES+BAND_BYTES-1     ; low: base 0-15, limit
+        mov     ecx, eax
+        shr     ecx, 16
+        and     ecx, 0FFh                       ; base 16-23
+        and     eax, 0FF000000h                 ; base 24-31
+        or      eax, ecx
+        or      eax, 0000F200h                  ; present, ring 3, data, writable, 16-bit
+        push    0
+        push    1
+        push    edx
+        push    eax
+        push    sys_vm
+        VxDcall VMM_Allocate_LDT_Selector
+        add     esp, 20
+        movzx   eax, ax
+        or      eax, eax
+        jz      cb_no
+        mov     cap_mem, eax
+cb_have:
+        mov     eax, cap_lin
+        clc
+        ret
+cb_no:  stc
+        ret
+cap_buf endp
+
 ; Take the picture.  Inside nested execution, in a program's own time.
 ; EBX = the VM, EBP = its registers.  Sets grab_state.
 capture proc near
@@ -776,7 +827,6 @@ capture proc near
         mov     cap_dc, eax
         mov     cap_mdc, eax
         mov     cap_bm, eax
-        mov     cap_mem, eax
         mov     cap_pal, eax
         mov     cap_opal, eax
         mov     cap_usage, eax
@@ -894,24 +944,14 @@ cp_2:   mov     grab_err, 13
         or      si, si
         jz      cp_end
         mov     grab_err, 17
-        wpushi  0040h                           ; GlobalAlloc(fixed, zeroed, header + a band)
-        wpushi  0
-        wpushi  HDR_BYTES+BAND_BYTES
-        w16     F_GlobalAlloc
-        movzx   eax, ax
-        or      eax, eax
-        jz      cp_end
-        or      eax, 1
-        mov     cap_mem, eax
-        mov     grab_err, 18
-        push    0
-        push    eax
-        push    ebx
-        VxDcall VMM_SelectorMapFlat
-        add     esp, 12
-        cmp     eax, -1
-        je      cp_end
-        mov     cap_lin, eax
+        call    cap_buf                         ; EAX -> the buffer, cap_mem its selector
+        jc      cp_end
+        mov     edi, eax
+        mov     ecx, HDR_BYTES/4
+        xor     eax, eax
+        cld
+        rep     stosd
+        mov     eax, cap_lin
         mov     dword ptr [eax], 40             ; the header GetDIBits fills the bits in for
         mov     ecx, grab_w
         mov     [eax+4], ecx
@@ -1046,10 +1086,7 @@ cp_end: cmp     cap_pal, 0
         w16     F_SelectPalette
 cp_e00: wpushw  cap_pal
         w16     F_DeleteObject
-cp_e0:  cmp     cap_mem, 0
-        je      cp_e1
-        wpushw  cap_mem
-        w16     F_GlobalFree
+cp_e0:
 cp_e1:  cmp     cap_bm, 0
         je      cp_e2
         wpushw  cap_bm
