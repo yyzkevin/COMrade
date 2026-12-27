@@ -192,17 +192,18 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 `date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
 `time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
 
-## Windows (0x20-0x25)
+## Windows (0x20-0x28)
 
-While Windows runs in 386 enhanced mode, the agent passes every request it doesn't know itself down to COMRADE's
-device there (doc/WINDOWS.md), which answers with the request's opcode | 0x80 and a payload that starts with a
-status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says whether it is there: after
+While Windows runs in 386 enhanced mode, the agent is the pipe: it passes requests down to COMRADE's device there
+(doc/WINDOWS.md). The file, directory and memory requests above keep their form on the wire and are answered by
+the device. The requests below are the device's own; it answers them with the request's opcode | 0x80 and a payload
+that starts with a status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says whether it is there: after
 `flags | ip | peer | port` come `windows:1` (0 none, 1 standard mode, 2 386 enhanced) and `vmm:2` (the VMM's version,
 030Ah or 0400h, once the device answers; else 0).
 
-- **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1 | mouse_waiting:1`. The VM the
+- **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is
-  mapped, 2 a PS/2 mouse interrupt is on, 4 WIN_VMEM can pack.
+  mapped, 4 WIN_VMEM can pack.
 - **WIN_KEYS** `count:2 | scancodes` → `status:1 | taken:2`. Set-1 makes and breaks, typed into the VM with the keyboard.
   `taken` may be less: send the rest again. A DOS box takes them into the BIOS's 15-key buffer, so pace them.
 - **WIN_VGA** → `status:1 | misc:1 | sequencer 0-4 | graphics 0-8 | CRTC 0-18h | attribute 0-14h` (62 bytes).
@@ -212,8 +213,21 @@ status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says w
   With a fourth field `1`: → `status:1 | taken:2 | packed`, the first `taken` bytes (8192 at most, fewer when the answer
   is full), run-length packed as control bytes: 00-7F, that many + 1 bytes follow as they are; 81-FF, the next byte
   repeats (control - 7Eh) times.
-- **WIN_MOUSE** `count:1 | bytes` → `status:1 | taken:1`. PS/2 mouse packets (`buttons and signs | x | y`), given to the
-  keyboard controller as if from the mouse. `OTHER` when no PS/2 mouse interrupt is on.
+- **WIN_MOUSE** `flags:2 | x:2 | y:2` → `status:1`. One call of Windows' `mouse_event`, the entry its own mouse
+  driver uses. flags: 1 move, 2 / 4 left button down / up, 8 / 10h right, 20h / 40h middle, 8000h x and y are a
+  place, 0..65535 across and down the screen (Windows turns it into a pixel as place x size / 65536); without
+  8000h they are a signed distance, which Windows speeds up as it does a real mouse's.
+- **WIN_GRAB** the screen through GDI, whatever the display driver. The first byte says what:
+  - `0` take a picture → `status:1` at once. Windows copies its screen when the program in front next takes its
+    messages; ask for the state until it is ready.
+  - `1` → `status:1 | state:1 | width:2 | height:2 | bits:1 | row_bytes:2 | colours:2`. state: 0 no picture, 1 coming,
+    2 ready, 3 failed. bits is 8 (a byte a pixel, into the colours) or 24 (blue, green, red).
+  - `2` → `status:1 | colours x (blue, green, red, 0)`.
+  - `3 | offset:4 | length:2` → `status:1 | taken:2 | packed`, packed as WIN_VMEM's fourth field has it. The picture
+    is a Windows DIB: the bottom row first, each row `row_bytes` long (padded to a multiple of four).
+- **WIN_PEEK** `address:4 | length:2` → `status:1 | bytes`. Memory by linear address, as Windows' system VM has it: any
+  address, not only the first megabyte. Memory that isn't there is refused with a status.
+- **WIN_POKE** `address:4 | bytes` → `status:1`.
 
 ## Console capture cursor model
 
