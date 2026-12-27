@@ -420,3 +420,42 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
         assert (await server.dos_status())["channels"] == ["network"]
     finally:
         await dos.close()
+
+
+def test_preferred_channel_falls_back():
+    """The channel inside Windows is used while it works; a failure sends the call, and the next ones for a while,
+    to the machine's own channel."""
+    import asyncio
+    from comrade.screens import look
+    from comrade.screens.base import Screen, ScreenError
+
+    class Fake(Screen):
+        def __init__(self, name, fail=None, can=("picture",)):
+            self.name, self.fail, self.can, self.calls = name, fail, frozenset(can), 0
+        def open(self): pass
+        def close(self): pass
+        def grab(self):
+            self.calls += 1
+            if self.fail:
+                raise self.fail
+            return self.name
+
+    async def go():
+        inside, outside = Fake("inside"), Fake("outside", can=("picture", "hold"))
+        ch = look.Preferred(look.Channel(inside, "windows"), look.Channel(outside, "86box"))
+        assert await ch.call("grab") == "inside"
+        assert await ch.can() == frozenset({"picture", "hold"})
+        assert ch.status()["using"] == "windows"
+        inside.fail = ScreenError("can't do that")          # not a fault: only this call goes to the other
+        assert await ch.call("grab") == "outside"
+        inside.fail = None
+        assert await ch.call("grab") == "inside"
+        inside.fail = TimeoutError("Windows did not answer")  # a fault: rests
+        assert await ch.call("grab") == "outside"
+        n = inside.calls
+        inside.fail = None
+        assert await ch.call("grab") == "outside" and inside.calls == n
+        assert ch.status()["using"] == "86box" and "did not answer" in ch.status()["error"]
+        ch.rest_until = 0
+        assert await ch.call("grab") == "inside"
+    asyncio.run(go())

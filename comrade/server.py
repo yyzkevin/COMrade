@@ -146,6 +146,7 @@ class Machine:
         if spec.get("screen"):
             self.set_screen(spec["screen"])
         self.win: look_mod.Channel | None = None    # Windows' screen through the agent, while it's there (see _windows)
+        self.both: look_mod.Preferred | None = None  # the two together, when the machine has both (best_screen)
         self.lock: LinkLock | None = LinkLock.for_target(self.target()) if lock else None
         self.active = False
         self.inflight = 0
@@ -166,6 +167,16 @@ class Machine:
 
     def set_screen(self, spec: dict) -> None:
         self.screen = look_mod.Channel(screens.make(spec), screens.show(spec))
+
+    def best_screen(self) -> "look_mod.Channel | None":
+        """The channel inside the machine (COMRADE's device in Windows) while it is there and works; the machine's
+        own (the emulator's, an IP KVM) otherwise, and behind it for whatever the first can't do."""
+        if self.win is None or self.screen is None:
+            self.both = None
+            return self.win or self.screen
+        if self.both is None or self.both.first is not self.win or self.both.second is not self.screen:
+            self.both = look_mod.Preferred(self.win, self.screen)
+        return self.both
 
     def channels(self) -> list[str]:
         kinds = [sp["transport"] for sp in (self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec])]
@@ -509,7 +520,7 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
         return None
     m = _machine(machine)
     m.gate()
-    return m.screen or m.win
+    return m.best_screen()
 
 
 # Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
@@ -519,9 +530,10 @@ _SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down",
 
 async def _windows(m: Machine) -> None:
     """While Windows runs in 386 enhanced mode with COMRADE's device in it, the agent's own screen and keyboard are
-    the system VM's, which nobody sees: the machine then gets a screen channel through the device (screens/winagent.py),
-    unless it was given one of its own. One PING tells (its HELLO says how Windows stands)."""
-    if m.screen is not None or not m.routes or not m.cm.connected.is_set():
+    the system VM's, which nobody sees: the machine then gets a screen channel through the device (screens/winagent.py).
+    It comes before a channel the machine was given (an emulator's own, an IP KVM), which stays behind it for when the
+    device doesn't answer (Machine.best_screen). One PING tells (its HELLO says how Windows stands)."""
+    if not m.routes or not m.cm.connected.is_set():
         m.win = None
         return
     try:
@@ -710,10 +722,8 @@ async def dos_status(machine: MachineArg = None) -> dict:
     st = cm.status()
     if m is not None:
         st["channels"] = m.channels()
-        if m.screen is not None:
-            st["screen"] = m.screen.status()
-        elif m.win is not None:
-            st["screen"] = m.win.status()
+        if m.best_screen() is not None:
+            st["screen"] = m.best_screen().status()
     if m is not None and m.lock is not None:
         st.update(m.link_info())
         if not m.active:                  # parked: can't ping a cable we don't own

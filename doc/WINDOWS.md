@@ -38,8 +38,9 @@ shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through i
 
 - `screen`, `screenshot`: Windows' screen is the picture GDI copies of it, so any display driver, size and number of
   colours. Windows copies it when the program in front next takes its messages; a program that is busy or hung makes
-  the picture wait, and the tool says so after 20 seconds. A screen channel of the machine's own (`86box:`, `qemu:`,
-  an IP KVM) comes first.
+  the picture wait, and the tool says so after 20 seconds. While the device is there it comes before a screen channel of the
+  machine's own (`86box:`, `qemu:`, an IP KVM); that one is used when the device doesn't answer (Windows not up yet,
+  hung) and for what the device can't do, and after a failure for the next minute.
 - `screen_read`, and the same tools when a DOS box fills the screen: read from the display itself. A text screen comes
   as text; DOS's graphics modes (16 colours, 320x200 in 256) as a picture.
 - `keys_send`, `key_down`, `key_up`, and the keys of `screen`: typed into whichever VM has the keyboard, Windows or a DOS

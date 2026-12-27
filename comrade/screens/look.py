@@ -342,3 +342,59 @@ class Channel:
 
     def status(self) -> dict:
         return {"endpoint": self.endpoint, "can": sorted(self.driver.can), **({"error": self.error} if self.error else {})}
+
+
+class Preferred(Channel):
+    """Two channels to the same machine: the one inside it (COMRADE's device in Windows) is used while it works, and
+    the one outside it (the emulator's own, an IP KVM) when it doesn't: Windows not up yet, hung, or a call the first
+    one can't do. A call that fails on the first is made again on the second, and the first is then left alone for a
+    while, so that a hung Windows doesn't cost a wait on every look."""
+    REST = 60.0
+
+    def __init__(self, first: Channel, second: Channel):
+        self.first, self.second = first, second
+        self.driver, self.endpoint = first.driver, f"{first.endpoint}, else {second.endpoint}"
+        self.lock = first.lock
+        self.error = None
+        self.rest_until = 0.0
+        self.last = "first"
+
+    def _resting(self) -> bool:
+        return time.monotonic() < self.rest_until
+
+    async def call(self, method: str, *args, **kw):
+        if not self._resting():
+            try:
+                r = await self.first.call(method, *args, **kw)
+                self.last, self.error = "first", None
+                return r
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- whatever it is, the other channel is tried
+                self.error = f"{self.first.endpoint}: {str(exc) or type(exc).__name__}"
+                if not isinstance(exc, (ScreenError, AttributeError, NotImplementedError)):
+                    self.rest_until = time.monotonic() + self.REST
+        r = await self.second.call(method, *args, **kw)
+        self.last = "second"
+        return r
+
+    async def can(self) -> frozenset:
+        second = await self.second.can()
+        if self._resting():
+            return second
+        try:
+            return (await self.first.can()) | second
+        except Exception:  # noqa: BLE001
+            return second
+
+    async def close(self) -> None:
+        pass                                    # each is closed by whoever made it
+
+    def status(self) -> dict:
+        out = self.first.status() if not self._resting() else self.second.status()
+        out.update(endpoint=self.endpoint, using=(self.first if self.last == "first" and not self._resting()
+                                                  else self.second).endpoint)
+        if self.error:
+            out["error"] = self.error
+        return out
+
