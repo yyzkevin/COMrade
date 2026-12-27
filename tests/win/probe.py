@@ -7,7 +7,12 @@ probe.py - try COMRADE's Windows device by hand, over the agent's serial line.
     ... keys 'win{Enter}'        typed with the agent's BIOS keyboard (DOS prompt)
     ... wkeys '{Alt+F}'          typed through the device (Windows)
     ... look out.png             the screen: text is printed, a picture is written to the file
-    ... mouse DX DY [left]       move the mouse; "left" clicks there
+    ... grab out.png             Windows' screen as GDI copies it (any display driver), with the time it took
+    ... mouse X Y                the pointer to a pixel            ... mouse +DX +DY   by a distance (signs given)
+    ... click [X Y] [left|right|middle] [double]
+    ... drag X0 Y0 X1 Y1         with the left button
+    ... peek ADDR LEN            memory by linear address (hex), as Windows' system VM has it
+    ... poke ADDR HEX
     ... regs                     the display's registers
     ... raw OP HEX               any request
 
@@ -63,24 +68,38 @@ async def main(argv):
                 else:
                     open(out, "wb").write(r["png"])
                     print("  ->", out, len(r["png"]), "bytes")
-            elif c == "mouse":
-                dx, dy = int(cmds.pop(0)), int(cmds.pop(0))
-                click = cmds and cmds[0] in ("left", "right", "middle") and cmds.pop(0)
-                await w.mouse(dx, dy)
-                if click:
-                    await asyncio.sleep(0.3)
-                    await w.mouse(0, 0, (click,))
-                    await asyncio.sleep(0.1)
-                    await w.mouse(0, 0)
-                print("mouse: sent")
-            elif c == "drain":                  # how long the device takes to pass on N mouse bytes
+            elif c == "grab":
                 import time
-                n = int(cmds.pop(0))
+                out = cmds.pop(0)
                 t0 = time.monotonic()
-                _, p = await cm.request(Op.WIN_MOUSE, protocol.pack_win_mouse(bytes([0x08, 0, 0] * (n // 3))))
-                while (await w.info())["mouse_waiting"]:
-                    await asyncio.sleep(0.01)
-                print(f"drain: {protocol.unpack_win_mouse(p)} bytes in {time.monotonic() - t0:.2f} s")
+                r = await w.picture()
+                open(out, "wb").write(r["png"])
+                print(f"grab: {r['width']}x{r['height']}, {r['bits']} bits, {time.monotonic() - t0:.2f} s ->", out)
+            elif c == "mouse":
+                a, b = cmds.pop(0), cmds.pop(0)
+                if a[0] in "+-" or b[0] in "+-":
+                    await w.move_by(int(a), int(b))
+                else:
+                    await w.move_to(int(a), int(b))
+                print("mouse: sent")
+            elif c == "click":
+                at = [int(cmds.pop(0)), int(cmds.pop(0))] if cmds and cmds[0].isdigit() else [None, None]
+                button = cmds.pop(0) if cmds and cmds[0] in windows.BUTTONS else "left"
+                double = bool(cmds and cmds[0] == "double" and cmds.pop(0))
+                await w.click(*at, button, double)
+                print("click: sent")
+            elif c == "drag":
+                await w.drag(*(int(cmds.pop(0)) for _ in range(4)))
+                print("drag: sent")
+            elif c == "peek":
+                addr, n = int(cmds.pop(0), 16), int(cmds.pop(0), 0)
+                data = await w.peek(addr, n)
+                for off in range(0, len(data), 16):
+                    row = data[off:off + 16]
+                    print(f"{addr + off:08X}  {row.hex(' '):<47}  {''.join(chr(v) if 32 <= v < 127 else '.' for v in row)}")
+            elif c == "poke":
+                addr, data = int(cmds.pop(0), 16), bytes.fromhex(cmds.pop(0))
+                print("poke:", await w.poke(addr, data), "bytes")
             elif c == "screen":
                 from comrade import screen
                 print(screen.render(await cm.get_screen()).text)

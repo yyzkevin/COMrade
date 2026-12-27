@@ -5,12 +5,10 @@ Not an endpoint: a machine gets this screen by itself while its agent says that 
 mode with COMRADE's device loaded (Windows 3.1, Windows 95), and loses it when Windows ends. A screen channel
 the machine was given (86box:, qemu:, x11:, screen:) comes first.
 
-It reads the display itself, so it shows what the monitor does: Windows, or a DOS box that fills the screen. A
-text screen comes as text. A graphics screen comes as a picture when the display is run as a plain VGA (16
-colours, Windows' VGA driver); other display drivers can't be read, and it says so.
-
-The mouse only goes by a distance, and only where a PS/2 mouse is in use: the device hands the keyboard
-controller the bytes a PS/2 mouse would send.
+The device makes Windows' own calls. The picture is the one GDI copies of the screen, so any display driver
+and any number of colours; a DOS box that fills the screen is read from the display itself, a text screen as
+text. The mouse goes through mouse_event, the entry Windows' mouse driver uses: to a pixel of the picture or
+by a distance, with its buttons, whatever mouse the machine has.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ _BUTTON = ("left", "right", "middle")
 
 class WinAgent(Screen):
     usage = "(no endpoint: it is there while Windows runs with COMRADE's device)"
-    can = frozenset({"picture", "text", "keys", "hold", "mouse-relative"})
+    can = frozenset({"picture", "text", "keys", "hold", "mouse", "mouse-relative"})
     poll = (0.5, 2.0)           # a picture over a serial line takes a few seconds
     lag = 6.0
 
@@ -34,7 +32,6 @@ class WinAgent(Screen):
         super().__init__({"kind": "windows"})
         self.w = windows.Windows(cm)
         self.loop = loop
-        self.held: tuple = ()                   # mouse buttons down
 
     @classmethod
     def show(cls, spec):
@@ -54,7 +51,10 @@ class WinAgent(Screen):
             raise ScreenError(f"COMRADE doesn't answer in Windows: {exc}") from exc
 
     def text(self):
-        m = windows.mode(self._do(self.w.registers()))
+        try:
+            m = windows.mode(self._do(self.w.registers()))
+        except ScreenError:
+            return None                         # no registers to read: it is Windows' picture or nothing
         if m.kind != "text":
             return None
         return windows.text_rows(m, self._do(self.w.memory(m.base, m.pitch * m.height, None)))
@@ -72,12 +72,10 @@ class WinAgent(Screen):
         self._do(self.w.type([windows.key_code(name, not down)], delay_ms=0))
 
     def mouse(self, x=None, y=None, dx=0, dy=0, buttons=()):
-        if x is not None:
-            raise ScreenError("the mouse in Windows only goes by a distance here: use relative=True, look, and correct")
         for b in buttons:
             if b not in _BUTTON:
                 raise ScreenError(f"no mouse button {b!r}")
-        if not dx and not dy and tuple(buttons) == self.held:
-            return
-        self._do(self.w.mouse(dx, dy, buttons))
-        self.held = tuple(buttons)
+        self._do(self.w.mouse(x, y, dx, dy, tuple(buttons)))
+
+    def click(self, x, y, button, double=False):
+        self._do(self.w.click(x, y, button, double))

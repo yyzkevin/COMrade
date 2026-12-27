@@ -66,6 +66,9 @@ class Op(IntEnum):
     WIN_DAC = 0x23
     WIN_VMEM = 0x24
     WIN_MOUSE = 0x25
+    WIN_GRAB = 0x26
+    WIN_PEEK = 0x27
+    WIN_POKE = 0x28
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -89,6 +92,9 @@ class Op(IntEnum):
     WIN_DAC_OK = 0xA3
     WIN_VMEM_OK = 0xA4
     WIN_MOUSE_OK = 0xA5
+    WIN_GRAB_OK = 0xA6
+    WIN_PEEK_OK = 0xA7
+    WIN_POKE_OK = 0xA8
 
 
 class Status(IntEnum):
@@ -458,8 +464,7 @@ def unpack_win_info(p: bytes) -> dict:
     _win_status(p, "WIN_INFO")
     dev, vmm, vm, sysvm, kbvm, flags = struct.unpack_from("<BHIIIB", p, 1)
     return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
-            "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "ps2_mouse": bool(flags & 2),
-            "packed": bool(flags & 4), "mouse_waiting": p[17] if len(p) > 17 else 0}
+            "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "packed": bool(flags & 4)}
 
 
 def pack_win_keys(scancodes: bytes) -> bytes:
@@ -498,9 +503,12 @@ def pack_win_vmem_packed(offset: int, length: int, plane: int | None) -> bytes:
     return pack_win_vmem(offset, length, plane) + b"\x01"
 
 
-def unpack_win_vmem_packed(p: bytes) -> bytes:
-    """The bytes of display memory a packed answer stands for (it says how many it took)."""
-    _win_status(p, "WIN_VMEM")
+def _unpacked(p: bytes, what: str) -> bytes:
+    """What a packed answer stands for: [status][bytes it stands for:2] then controls, 00-7F with that many
+    bytes + 1 as they are, 81-FF with one byte to repeat (control - 7Eh) times."""
+    _win_status(p, what)
+    if len(p) < 3:
+        raise ProtocolError(f"{what}: short answer")
     taken = struct.unpack_from("<H", p, 1)[0]
     out, i = bytearray(), 3
     while i < len(p):
@@ -512,17 +520,89 @@ def unpack_win_vmem_packed(p: bytes) -> bytes:
             out += p[i + 1:i + 2] * (c - 0x7E)
             i += 2
     if len(out) != taken or not taken:
-        raise ProtocolError(f"WIN_VMEM: the packed answer holds {len(out)} bytes, not the {taken} it says")
+        raise ProtocolError(f"{what}: the packed answer holds {len(out)} bytes, not the {taken} it says")
     return bytes(out)
 
 
-def pack_win_mouse(data: bytes) -> bytes:
-    return bytes([len(data)]) + bytes(data)
+def unpack_win_vmem_packed(p: bytes) -> bytes:
+    """The bytes of display memory a packed answer stands for (it says how many it took)."""
+    return _unpacked(p, "WIN_VMEM")
 
 
-def unpack_win_mouse(p: bytes) -> int:
+# WIN_MOUSE: one call of Windows' mouse_event, the entry its own mouse driver uses.
+ME_MOVE = 0x0001
+ME_LEFT_DOWN, ME_LEFT_UP = 0x0002, 0x0004
+ME_RIGHT_DOWN, ME_RIGHT_UP = 0x0008, 0x0010
+ME_MIDDLE_DOWN, ME_MIDDLE_UP = 0x0020, 0x0040
+ME_ABSOLUTE = 0x8000            # x and y are a place, 0..65535 across and down the screen; else a distance
+
+
+def pack_win_mouse(flags: int, x: int = 0, y: int = 0) -> bytes:
+    return struct.pack("<HHH", flags & 0xFFFF, x & 0xFFFF, y & 0xFFFF)
+
+
+def unpack_win_mouse(p: bytes) -> None:
     _win_status(p, "WIN_MOUSE")
-    return p[1]
+
+
+# WIN_GRAB: the screen as Windows' GDI copies it, whatever the display driver.
+GRAB_NONE, GRAB_COMING, GRAB_READY, GRAB_FAILED = 0, 1, 2, 3
+
+
+def pack_win_grab_take() -> bytes:
+    return b"\x00"
+
+
+def unpack_win_grab_take(p: bytes) -> None:
+    _win_status(p, "WIN_GRAB")
+
+
+def pack_win_grab_state() -> bytes:
+    return b"\x01"
+
+
+def unpack_win_grab_state(p: bytes) -> dict:
+    _win_status(p, "WIN_GRAB")
+    if len(p) < 11:
+        raise ProtocolError("WIN_GRAB: short answer")
+    state, width, height, bits, pitch, colours = struct.unpack_from("<BHHBHH", p, 1)
+    return {"state": state, "width": width, "height": height, "bits": bits, "pitch": pitch, "colours": colours}
+
+
+def pack_win_grab_colours() -> bytes:
+    return b"\x02"
+
+
+def unpack_win_grab_colours(p: bytes) -> list:
+    """The picture's colours as (r, g, b); the device sends blue, green, red and a spare byte for each."""
+    _win_status(p, "WIN_GRAB")
+    return [(p[i + 2], p[i + 1], p[i]) for i in range(1, len(p) - 3, 4)]
+
+
+def pack_win_grab_rows(offset: int, length: int) -> bytes:
+    return b"\x03" + struct.pack("<IH", offset, length)
+
+
+def unpack_win_grab_rows(p: bytes) -> bytes:
+    return _unpacked(p, "WIN_GRAB")
+
+
+# WIN_PEEK, WIN_POKE: memory by its linear address, as Windows' system VM has it.
+def pack_win_peek(addr: int, length: int) -> bytes:
+    return struct.pack("<IH", addr, length)
+
+
+def unpack_win_peek(p: bytes) -> bytes:
+    _win_status(p, "WIN_PEEK")
+    return p[1:]
+
+
+def pack_win_poke(addr: int, data: bytes) -> bytes:
+    return struct.pack("<I", addr) + bytes(data)
+
+
+def unpack_win_poke(p: bytes) -> None:
+    _win_status(p, "WIN_POKE")
 
 
 # DOS file-attribute bits

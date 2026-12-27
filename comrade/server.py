@@ -55,6 +55,7 @@ from .linklock import LinkLock
 from .screens import look as look_mod
 from .screens import strokes as strokes_mod
 from .screens.winagent import WinAgent
+from . import windows as windows_mod
 
 log = logging.getLogger("comrade.server")
 
@@ -1406,8 +1407,8 @@ async def file_setattr(path: str, hidden: bool | None = None,
 
 
 def _parse_addr(a) -> int:
-    """Linear 20-bit address from an int, a 'SEG:OFF' hex string, or a hex
-    string ('0xB8000' / 'B8000'). String forms are HEX; pass an int for decimal."""
+    """Linear address from an int, a 'SEG:OFF' hex string, or a hex string ('0xB8000' / 'B8000'). String forms
+    are HEX; pass an int for decimal. Up to 0xFFFFF is DOS's real-mode memory; above it is Windows' (see _mem)."""
     if isinstance(a, int):
         addr = a
     else:
@@ -1417,21 +1418,33 @@ def _parse_addr(a) -> int:
             addr = (int(seg, 16) << 4) + int(off, 16)
         else:
             addr = int(s, 16)
-    if not (0 <= addr <= 0xFFFFF):
-        raise ValueError(f"address {addr:#x} out of real-mode range (0..0xFFFFF)")
+    if not (0 <= addr <= 0xFFFFFFFF):
+        raise ValueError(f"address {addr:#x} out of range (0..0xFFFFFFFF)")
     return addr
 
 
-def _hexdump(data: bytes, base: int) -> str:
-    """DEBUG-style hex+ASCII dump: 16 bytes/row, dash after the 8th, linear addr."""
-    lines = []
-    for off in range(0, len(data), 16):
-        row = data[off:off + 16]
-        cells = [f"{row[i]:02X}" if i < len(row) else "  " for i in range(16)]
-        hexpart = " ".join(cells[:8]) + "-" + " ".join(cells[8:])
-        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
-        lines.append(f"{base + off:05X}  {hexpart}  {ascii_part}")
-    return "\n".join(lines)
+def _mem_span(addr: int, length: int) -> bool:
+    """Checks a piece of memory and says whether it is Windows' (above the first megabyte, by linear address)
+    rather than DOS's real-mode memory."""
+    if not (0 < length <= 0x10000):
+        raise ValueError("length must be 1..65536")
+    if addr + length <= 0x100000:
+        return False
+    if addr < 0x100000 or addr + length > 0x100000000:
+        raise ValueError("a piece of memory stays within 0..0xFFFFF (DOS's) or within 0x100000..0xFFFFFFFF (Windows')")
+    return True
+
+
+async def _win_mem(cm, addr: int, length: int = 0, data: bytes | None = None):
+    """Memory above the first megabyte: through COMRADE's device in Windows, by linear address."""
+    w = windows_mod.Windows(cm)
+    try:
+        return await (w.peek(addr, length) if data is None else w.poke(addr, data))
+    except (protocol.DosError, windows_mod.WindowsError) as exc:
+        raise RuntimeError(f"memory at {addr:#x} can't be {'read' if data is None else 'written'} ({exc}). Above "
+                           "0xFFFFF it is reached through COMRADE's device in Windows: Windows has to be running "
+                           "in 386 enhanced mode (dos_status says), and the address has to be memory that is "
+                           "there") from exc
 
 
 @mcp.tool(name="mem_read",
@@ -1439,14 +1452,14 @@ def _hexdump(data: bytes, base: int) -> str:
                       "0..0xFFFFF). address is a linear int (0xB8000), a SEG:OFF "
                       "hex string ('B800:0000'), or a hex string. Returns the bytes "
                       "as hex (or base64 if encoding='base64'). E.g. read the BIOS "
-                      "data area, video RAM, or ROMs.")
+                      "data area, video RAM, or ROMs. While Windows runs in 386 enhanced mode "
+                      "(dos_status: windows.device), an address above 0xFFFFF is a linear address "
+                      "as Windows' system VM has it: Windows' own memory and its programs'.")
 @_box_op()
 async def mem_read(address, length: int, encoding: str = "hex", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     addr = _parse_addr(address)
-    if not (0 < length <= 0x10000) or addr + length > 0x100000:
-        raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
-    data = await cm.mem_read(addr, length)
+    data = await (_win_mem(cm, addr, length) if _mem_span(addr, length) else cm.mem_read(addr, length))
     payload = data.hex() if encoding == "hex" else base64.b64encode(data).decode("ascii")
     return {"address": addr, "length": len(data), "encoding": encoding, "data": payload}
 
@@ -1461,9 +1474,7 @@ async def mem_write(address, data: str, encoding: str = "hex", machine: MachineA
     cm = _cm(machine)
     addr = _parse_addr(address)
     raw = bytes.fromhex(data) if encoding == "hex" else base64.b64decode(data)
-    if addr + len(raw) > 0x100000:
-        raise ValueError("write would run past 0xFFFFF")
-    written = await cm.mem_write(addr, raw)
+    written = await (_win_mem(cm, addr, data=raw) if _mem_span(addr, len(raw)) else cm.mem_write(addr, raw))
     return {"address": addr, "bytes_written": written, "ok": True}
 
 
@@ -1475,9 +1486,7 @@ async def mem_write(address, data: str, encoding: str = "hex", machine: MachineA
 async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     addr = _parse_addr(address)
-    if not (0 < length <= 0x10000) or addr + length > 0x100000:
-        raise ValueError("length must be 1..65536 and stay within 0..0xFFFFF")
-    data = await cm.mem_read(addr, length)
+    data = await (_win_mem(cm, addr, length) if _mem_span(addr, length) else cm.mem_read(addr, length))
     return {"address": addr, "length": len(data),
             "text": _hexdump(data, addr), "hex": data.hex()}
 

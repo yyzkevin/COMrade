@@ -47,21 +47,42 @@ def pack_rle(src: bytes, room: int) -> tuple[int, bytes]:
     return i, bytes(out)
 
 
+class Screen:
+    """Windows' screen as GDI hands it over: pixels[y][x] is a colour number (8 bits) or (r, g, b) (24 bits)."""
+
+    def __init__(self, width, height, bits, colours=()):
+        self.width, self.height, self.bits, self.colours = width, height, bits, list(colours)
+        self.pixels = [[0 if bits == 8 else (0, 0, 0)] * width for _ in range(height)]
+
+    def dib(self):
+        pitch = (self.width * self.bits // 8 + 3) & ~3
+        rows = bytearray()
+        for row in reversed(self.pixels):                           # bottom row first
+            raw = bytes(row) if self.bits == 8 else b"".join(bytes([b, g, r]) for r, g, b in row)
+            rows += raw.ljust(pitch, b"\xEE")                       # padding is not picture
+        return self.width, self.height, self.bits, pitch, self.colours, bytes(rows)
+
+
 class Device:
     """The agent with COMRADE's device under it, as far as the bridge can tell: answers request()."""
 
-    def __init__(self, regs, planes=None, mem=None, packed=True, dac=None):
+    def __init__(self, regs, planes=None, mem=None, packed=True, dac=None, screen=None, kbvm=1):
         self.regs, self.planes, self.mem, self.packed = regs, planes, mem, packed
         self.dac = dac or bytes(768)
         self.keys = bytearray()
-        self.mouse = bytearray()
+        self.mouse: list[tuple] = []            # (flags, x, y) as mouse_event got them
+        self.screen = screen                    # Windows' screen for GDI: a Screen, or None (a device that can't)
+        self.kbvm = kbvm                        # the VM with the keyboard; 1 is the system VM
+        self.shot = None                        # the picture taken: state, colours, rows
+        self.polls = 0                          # state requests answered "coming" before it is ready
+        self.ram = {}                           # linear address -> byte
         self.taken = 1 << 30                    # scan codes taken per request
         self.asked: list[int] = []
 
     async def request(self, op, payload=b"", timeout=None):
         self.asked.append(op)
         if op == Op.WIN_INFO:
-            return Op.WIN_INFO_OK, struct.pack("<BBHIIIBB", 0, 1, 0x030A, 1, 1, 1, 3 | (4 if self.packed else 0), 0)
+            return Op.WIN_INFO_OK, struct.pack("<BBHIIIBB", 0, 1, 0x030A, 1, 1, self.kbvm, 1 | (4 if self.packed else 0), 0)
         if op == Op.WIN_VGA:
             r = self.regs
             return Op.WIN_VGA_OK, bytes([0, r["misc"]]) + r["seq"] + r["gc"] + r["crtc"] + r["ac"]
@@ -80,8 +101,37 @@ class Device:
             self.keys += payload[2:2 + n]
             return Op.WIN_KEYS_OK, b"\0" + struct.pack("<H", n)
         if op == Op.WIN_MOUSE:
-            self.mouse += payload[1:1 + payload[0]]
-            return Op.WIN_MOUSE_OK, bytes([0, payload[0]])
+            assert len(payload) == 6
+            self.mouse.append(struct.unpack("<HHH", payload))
+            return Op.WIN_MOUSE_OK, b"\0"
+        if op == Op.WIN_GRAB and self.screen is not None:
+            sub = payload[0]
+            if sub == 0:
+                self.shot, self.waits = self.screen.dib(), self.polls
+                return Op.WIN_GRAB_OK, b"\0"
+            if sub == 1:
+                if self.shot is None:
+                    return Op.WIN_GRAB_OK, b"\0" + struct.pack("<BHHBHH", 0, 0, 0, 0, 0, 0)
+                if self.waits:
+                    self.waits -= 1
+                    return Op.WIN_GRAB_OK, b"\0" + struct.pack("<BHHBHH", 1, 0, 0, 0, 0, 0)
+                w, h, bits, pitch, colours, _ = self.shot
+                return Op.WIN_GRAB_OK, b"\0" + struct.pack("<BHHBHH", 2, w, h, bits, pitch, len(colours))
+            if sub == 2:
+                return Op.WIN_GRAB_OK, b"\0" + b"".join(bytes([b, g, r, 0]) for r, g, b in self.shot[4])
+            if sub == 3:
+                off, n = struct.unpack_from("<IH", payload, 1)
+                taken, data = pack_rle(self.shot[5][off:off + n][:8192], 4289)
+                return Op.WIN_GRAB_OK, b"\0" + struct.pack("<H", taken) + data
+        if op == Op.WIN_PEEK:
+            addr, n = struct.unpack_from("<IH", payload)
+            if any(a not in self.ram for a in range(addr, addr + n)):
+                return Op.WIN_PEEK_OK, bytes([Status.OTHER])
+            return Op.WIN_PEEK_OK, b"\0" + bytes(self.ram[a] for a in range(addr, addr + n))
+        if op == Op.WIN_POKE:
+            addr = struct.unpack_from("<I", payload)[0]
+            self.ram.update((addr + i, v) for i, v in enumerate(payload[4:]))
+            return Op.WIN_POKE_OK, b"\0"
         return Op.ERROR, bytes([Status.BAD_ARGS, 0, 0])
 
 
@@ -116,10 +166,27 @@ def test_packed_memory_round_trip():
         protocol.unpack_win_vmem_packed(bytes([Status.OTHER]))
 
 
-def test_mouse_packets():
-    assert windows.mouse_packets(10, -5, ("left",)) == bytes([0x09, 10, 5])           # y counts upwards on the wire
-    assert windows.mouse_packets(-300, 0) == bytes([0x18, 0x01, 0, 0x18, 0xD3, 0])      # a long way goes in pieces
-    assert windows.mouse_packets(0, 0, ("right", "middle")) == bytes([0x0E, 0, 0])
+def test_a_pixel_as_mouse_event_wants_it():
+    # Windows turns a place back into a pixel as place * size / 65536: every pixel has to come back as itself
+    for size in (640, 800, 1024, 1280, 480, 600, 768):
+        for px in (0, 1, size // 2, size - 2, size - 1):
+            assert windows.place(px, 0, size, 480)[0] * size // 65536 == px
+    assert windows.place(0, 0, 640, 480) == (51, 68)
+    with pytest.raises(windows.WindowsError, match="off the screen"):
+        windows.place(640, 0, 640, 480)
+    assert protocol.pack_win_mouse(protocol.ME_MOVE, -3, 2) == bytes([1, 0, 0xFD, 0xFF, 2, 0])
+
+
+def test_grab_codec():
+    st = protocol.unpack_win_grab_state(b"\0" + struct.pack("<BHHBHH", 2, 800, 600, 8, 800, 256))
+    assert st == {"state": 2, "width": 800, "height": 600, "bits": 8, "pitch": 800, "colours": 256}
+    assert protocol.unpack_win_grab_colours(bytes([0, 1, 2, 3, 0, 4, 5, 6, 0])) == [(3, 2, 1), (6, 5, 4)]
+    assert protocol.pack_win_grab_rows(0x12345, 4096) == bytes([3, 0x45, 0x23, 1, 0, 0, 0x10])
+    assert protocol.pack_win_peek(0x80001000, 16) == bytes([0, 0x10, 0, 0x80, 16, 0])
+    with pytest.raises(protocol.DosError):
+        protocol.unpack_win_grab_state(bytes([Status.OTHER]))
+    with pytest.raises(protocol.DosError):
+        protocol.unpack_win_peek(bytes([Status.OTHER]))
 
 
 def test_strokes_as_scan_codes():
@@ -165,8 +232,94 @@ async def test_look_at_text():
 
 
 async def test_look_says_what_it_cannot_read():
+    # a device that can't give GDI's picture, and a display in a mode of the driver's own
     with pytest.raises(windows.WindowsError, match="256 colours"):
         await windows.Windows(Device(SVGA)).look()
+
+
+@pytest.mark.parametrize("bits", [8, 24])
+async def test_look_at_windows_through_gdi(bits):
+    pytest.importorskip("PIL")
+    # 803 wide: rows are padded to four bytes, and the padding must not show
+    scr = Screen(803, 600, bits, [(0, 0, 0), (255, 255, 255), (0, 128, 128)] + [(9, 9, 9)] * 253 if bits == 8 else ())
+    teal, white = (2, 1) if bits == 8 else ((0, 128, 128), (255, 255, 255))
+    scr.pixels[0] = [teal] * 803                                    # the top row
+    scr.pixels[599][802] = white                                    # the last pixel
+    scr.pixels[300][10] = white
+    d = Device(SVGA, screen=scr)
+    d.polls = 3                                                     # Windows takes a moment to copy it
+    w = windows.Windows(d)
+    r = await w.look()
+    assert r["mode"].kind == "windows" and (r["mode"].width, r["mode"].height) == (803, 600)
+    img = _png_pixels(r["png"])
+    assert img.size == (803, 600)
+    assert img.getpixel((0, 0)) == (0, 128, 128) and img.getpixel((802, 0)) == (0, 128, 128)
+    assert img.getpixel((802, 599)) == (255, 255, 255) and img.getpixel((801, 599)) == (0, 0, 0)
+    assert img.getpixel((10, 300)) == (255, 255, 255) and img.getpixel((10, 299)) == (0, 0, 0)
+    assert w.size == (803, 600)
+    assert Op.WIN_VMEM not in d.asked                               # not the display's memory
+
+
+async def test_a_dos_box_on_the_screen_is_read_from_the_display():
+    pytest.importorskip("PIL")
+    scr = Screen(640, 480, 8, [(1, 2, 3)] * 256)
+    # 320x200 with the keyboard in another VM: a DOS program's graphics, not Windows' picture
+    d = Device(MODE13, mem=bytes(64000), screen=scr, kbvm=2)
+    r = await windows.Windows(d).look()
+    assert r["mode"].kind == "packed" and Op.WIN_GRAB not in d.asked
+    # text is text whoever has the keyboard
+    t = Device(MODE3, mem=bytes(0x18000) + b"A\x07" * 2000, screen=scr)
+    assert (await windows.Windows(t).look())["lines"][0] == "A" * 80 and Op.WIN_GRAB not in t.asked
+    # 640x480 with the keyboard in a DOS box: a DOS box in a window, so Windows' picture
+    v = Device(MODE12, planes=[bytes(80 * 480)] * 4, screen=scr, kbvm=2)
+    assert (await windows.Windows(v).look())["mode"].kind == "windows"
+
+
+async def test_the_picture_that_does_not_come():
+    d = Device(MODE12, planes=[bytes(80 * 480)] * 4, screen=Screen(640, 480, 8))
+    d.polls = 1 << 30
+    with pytest.raises(windows.WindowsError, match="messages"):
+        await windows.Windows(d).snapshot(timeout=0.3)
+    # look() then reads the display itself, as it can here
+    w = windows.Windows(d)
+    w.snapshot = lambda timeout=20.0: windows.Windows.snapshot(w, 0.2)
+    assert (await w.look())["mode"].kind == "planar"
+
+
+async def test_the_mouse_through_mouse_event():
+    d = Device(SVGA, screen=Screen(800, 600, 8))
+    w = windows.Windows(d)
+    M, A = protocol.ME_MOVE, protocol.ME_ABSOLUTE
+    await w.move_to(400, 300)                                       # the size is asked for: a picture is taken
+    assert d.mouse == [(M | A, *windows.place(400, 300, 800, 600))] and d.asked.count(Op.WIN_GRAB) >= 2
+    d.mouse.clear()
+    await w.click(10, 20, "right", double=True)
+    assert d.mouse == [(M | A, *windows.place(10, 20, 800, 600)), (8, 0, 0), (16, 0, 0), (8, 0, 0), (16, 0, 0)]
+    d.mouse.clear()
+    await w.move_by(-7, 2)                                          # small steps: Windows speeds up big ones
+    assert d.mouse == [(M, 0xFFFD, 2), (M, 0xFFFD, 0), (M, 0xFFFF, 0)]
+    d.mouse.clear()
+    await w.drag(0, 0, 80, 40, steps=4)
+    assert d.mouse[1] == (2, 0, 0) and d.mouse[-1] == (4, 0, 0) and len(d.mouse) == 7
+    assert d.mouse[-2] == (M | A, *windows.place(80, 40, 800, 600))
+    d.mouse.clear()
+    await w.mouse(buttons=("left", "middle"))                       # exactly these down...
+    await w.mouse(buttons=("middle",))                              # ...then only this one
+    await w.mouse()
+    assert d.mouse == [(2, 0, 0), (0x20, 0, 0), (4, 0, 0), (0x40, 0, 0)]
+    with pytest.raises(windows.WindowsError, match="off the screen"):
+        await w.move_to(800, 0)
+
+
+async def test_memory_by_linear_address():
+    d = Device(MODE12)
+    w = windows.Windows(d)
+    data = bytes(range(256)) * 40                                   # more than one request's worth
+    assert await w.poke(0x80010000, data) == len(data)
+    assert await w.peek(0x80010000, len(data)) == data
+    assert d.asked.count(Op.WIN_PEEK) == 3
+    with pytest.raises(protocol.DosError):
+        await w.peek(0x400000, 4)                                   # nothing there
 
 
 async def test_typing_goes_in_small_parts_and_waits_for_room():
@@ -188,10 +341,17 @@ async def test_the_screen_channel_made_of_it():
     assert bytes(d.keys) == bytes([0x38, 0x21, 0xA1, 0xB8])
     await asyncio.to_thread(drv.key, "shift", True)
     assert d.keys[-1] == 0x2A
-    await asyncio.to_thread(drv.mouse, None, None, 5, 0, ("left",))
-    assert bytes(d.mouse) == bytes([0x09, 5, 0])
-    with pytest.raises(ScreenError, match="distance"):
+    await asyncio.to_thread(drv.mouse, None, None, 2, 0, ("left",))
+    assert d.mouse == [(1, 2, 0), (2, 0, 0)]
+    with pytest.raises(ScreenError, match="mouse"):                 # this device can't say how big the screen is
         await asyncio.to_thread(drv.mouse, 10, 10)
+
+    g = Device(SVGA, screen=Screen(640, 480, 24))
+    drv = WinAgent(g, asyncio.get_running_loop())
+    assert {"mouse", "mouse-relative", "picture"} <= drv.can
+    assert (await asyncio.to_thread(drv.grab))[:8] == b"\x89PNG\r\n\x1a\n"
+    await asyncio.to_thread(drv.click, 320, 240, "left", True)
+    assert g.mouse == [(0x8001, *windows.place(320, 240, 640, 480)), (2, 0, 0), (4, 0, 0), (2, 0, 0), (4, 0, 0)]
 
     t = WinAgent(Device(MODE3, mem=bytes(0x18000) + b"A\x07" * 2000), asyncio.get_running_loop())
     assert (await asyncio.to_thread(t.text))[0] == "A" * 80
@@ -228,16 +388,23 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
             await server.screenshot()
 
         # Windows starts: its picture, its keyboard and its mouse, through the device.
-        dev = dos.windows = Device(MODE12, planes=[bytes(80 * 480)] * 4)
+        dev = dos.windows = Device(MODE12, planes=[bytes(80 * 480)] * 4, screen=Screen(640, 480, 8, [(0, 0, 0)] * 256))
         st = await server.dos_status()
         assert st["channels"] == ["network", "screen"] and st["dos"]["windows"]["device"]
         assert (await server.screenshot())[0].type == "image"
         assert (await server.keys_send(keys="{Alt+F}"))["method"] == "screen"
         assert bytes(dev.keys) == bytes([0x38, 0x21, 0xA1, 0xB8]) and len(dos.injected) == 3
-        await server.mouse_move(x=4, y=0, relative=True)
-        assert bytes(dev.mouse) == bytes([0x08, 4, 0])
-        with pytest.raises(RuntimeError, match="pixel"):
-            await server.mouse_move(x=4, y=0)
+        await server.mouse_move(x=3, y=0, relative=True)
+        assert dev.mouse == [(1, 3, 0)]
+        await server.mouse_move(x=4, y=0)
+        assert dev.mouse[-1] == (0x8001, *windows.place(4, 0, 640, 480))
+        await server.mouse_click(x=100, y=50)
+        assert dev.mouse[-3:] == [(0x8001, *windows.place(100, 50, 640, 480)), (2, 0, 0), (4, 0, 0)]
+        # memory above the first megabyte: Windows', through the device
+        await server.mem_write(address="80001000", data="c0ffee")
+        assert (await server.mem_read(address=0x80001000, length=3))["data"] == "c0ffee"
+        with pytest.raises(RuntimeError, match="386 enhanced"):
+            await server.mem_read(address=0x200000, length=4)
         with pytest.raises(RuntimeError, match="graphics"):
             await server.screen_read()
         out = await server.screen_step(keys="{Esc}", still=0.3)

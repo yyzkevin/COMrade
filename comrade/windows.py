@@ -1,21 +1,26 @@
 """
-windows.py - Windows' screen, keyboard and mouse through COMRADE's device there (src/vxd/comvxd.asm).
+windows.py - Windows' screen, keyboard, mouse and memory through COMRADE's device there (src/vxd/comvxd.asm).
 
-While Windows runs in 386 enhanced mode (Windows 3.1, Windows 95) the resident agent keeps its link, and the
-device it had Windows load answers the WIN_* requests from inside Windows. This module is the bridge's half:
+While Windows runs in 386 enhanced mode (Windows 3.1, Windows 95) the resident agent is only the pipe: it
+keeps the link, and the device it had Windows load answers from inside Windows, making Windows' own calls.
+This module is the bridge's half:
 
-  look()    what the monitor shows now: a text screen as its rows, a graphics screen as a picture, read from
-            the display's own registers and memory (so it is Windows, or a DOS box that fills the screen)
+  look()    what the monitor shows now. Windows' screen is a picture GDI copies (any size, any display
+            driver, any number of colours); a DOS box that fills the screen is read from the display's own
+            registers and memory, a text screen as its rows
   type()    scan codes into the VM that has the keyboard
-  mouse()   a PS/2 mouse's packets, which Windows' own mouse driver takes as the mouse moving
+  mouse()   the pointer to a pixel or by a distance, and its buttons, through Windows' mouse_event (the
+            entry its own mouse driver uses, so it works with any mouse or none); click(), drag()
+  peek(), poke()   memory by linear address, as Windows' system VM has it
 
-The display is read as a plain VGA: text modes, the 16-colour planar modes (640x480, and 800x600 where a
-driver sets it up the standard way) and 320x200 in 256 colours. A driver that runs the card in a mode of its
-own (256 colours and up at 640x480 or more) can't be read this way; look() says so.
+The registers-and-memory way reads a plain VGA only: text modes, the 16-colour planar modes and 320x200 in
+256 colours. That is all a DOS box needs; look() also falls back on it for Windows' own screen when the
+device can't give the GDI picture.
 """
 
 from __future__ import annotations
 
+import asyncio
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -31,7 +36,8 @@ class WindowsError(RuntimeError):
 @dataclass
 class Mode:
     """What the VGA's registers say is on the screen."""
-    kind: str                   # "text", "planar" (16 colours or fewer), "packed" (256 colours, 320 wide), "other"
+    kind: str                   # "text", "planar" (16 colours or fewer), "packed" (256 colours, 320 wide), "other";
+                                # "windows": not from the registers, the picture GDI gave
     width: int = 0              # pixels, or columns in a text mode
     height: int = 0             # pixels, or rows
     pitch: int = 0              # bytes from one line to the next, as WIN_VMEM reads them
@@ -154,20 +160,45 @@ def key_code(key: str, up: bool) -> bytes:
     return (b"\xe0" if c & 0x100 else b"") + bytes([(c & 0x7F) | (0x80 if up else 0)])
 
 
-def mouse_packets(dx: int, dy: int, buttons=()) -> bytes:
-    """PS/2 mouse packets for a move of (dx, dy) pixels' worth (y down), ending with these buttons held.
-    Windows adds its own acceleration to big steps, so a long way is gone in several small ones."""
-    b = 0x08 | (1 if "left" in buttons else 0) | (2 if "right" in buttons else 0) | (4 if "middle" in buttons else 0)
+BUTTONS = {"left": (protocol.ME_LEFT_DOWN, protocol.ME_LEFT_UP),
+           "right": (protocol.ME_RIGHT_DOWN, protocol.ME_RIGHT_UP),
+           "middle": (protocol.ME_MIDDLE_DOWN, protocol.ME_MIDDLE_UP)}
+
+
+def place(x: int, y: int, width: int, height: int) -> tuple:
+    """A pixel as mouse_event wants a place: 0..65535 across and down the screen, aimed at the pixel's middle."""
+    if not (0 <= x < width and 0 <= y < height):
+        raise WindowsError(f"({x}, {y}) is off the screen, which is {width} x {height}")
+    return min(65535, ((2 * x + 1) * 65536) // (2 * width)), min(65535, ((2 * y + 1) * 65536) // (2 * height))
+
+
+def dib_rgb(st: dict, data: bytes, colours: list) -> bytes:
+    """Rows of r, g, b, top row first, from a picture as GDI gives it: bottom row first, each row padded to
+    st["pitch"] bytes, a byte a pixel into `colours` (8 bits) or blue, green, red (24 bits)."""
+    w, h, pitch, bits = st["width"], st["height"], st["pitch"], st["bits"]
+    if bits == 8:
+        table = [bytes([n]) * 3 for n in range(256)]
+        for n, c in enumerate(colours[:256]):
+            table[n] = bytes(c)
+        if pitch < w:
+            raise WindowsError(f"a picture {w} wide in rows of {pitch} bytes")
+    elif bits == 24:
+        if pitch < w * 3:
+            raise WindowsError(f"a picture {w} wide in rows of {pitch} bytes")
+    else:
+        raise WindowsError(f"a picture of {bits} bits a pixel")
+    if len(data) < pitch * h:
+        raise WindowsError("the picture came back short")
     out = bytearray()
-    dy = -dy                                                        # the mouse counts y upwards
-    while True:
-        sx = max(-255, min(255, dx))
-        sy = max(-255, min(255, dy))
-        out += bytes([b | (0x10 if sx < 0 else 0) | (0x20 if sy < 0 else 0), sx & 0xFF, sy & 0xFF])
-        dx -= sx
-        dy -= sy
-        if not dx and not dy:
-            return bytes(out)
+    for y in range(h - 1, -1, -1):
+        row = data[y * pitch:y * pitch + (w if bits == 8 else w * 3)]
+        if bits == 8:
+            out += b"".join(map(table.__getitem__, row))
+        else:
+            px = bytearray(row)
+            px[0::3], px[2::3] = row[2::3], row[0::3]
+            out += px
+    return bytes(out)
 
 
 class Windows:
@@ -176,6 +207,8 @@ class Windows:
     def __init__(self, cm):
         self.cm = cm
         self.packed: bool | None = None         # can the device pack display memory? asked once
+        self.size: tuple | None = None          # Windows' screen in pixels, from the last picture's state
+        self.held: frozenset = frozenset()      # mouse buttons this has down
 
     async def info(self) -> dict:
         _, p = await self.cm.request(Op.WIN_INFO)
@@ -185,7 +218,6 @@ class Windows:
         """Scan codes (set 1, makes and breaks) into the VM with the keyboard: `keys` is one bytes object a
         key press, as scancodes() gives them. A few go at a time with a pause after, because a DOS box takes
         them into the BIOS's 15-key buffer and loses what doesn't fit. Returns how many scan codes went."""
-        import asyncio
         keys = [keys] if isinstance(keys, (bytes, bytearray)) else list(keys)
         total = 0
         for i in range(0, len(keys), batch):
@@ -207,22 +239,146 @@ class Windows:
                 await asyncio.sleep(delay_ms * len(keys[i:i + batch]) / 1000.0)
         return total
 
-    async def mouse(self, dx: int = 0, dy: int = 0, buttons=()) -> None:
-        import asyncio
-        data = mouse_packets(dx, dy, buttons)
-        sent, idle = 0, 0.0
-        while sent < len(data):
-            part = data[sent:sent + 30]
-            _, p = await self.cm.request(Op.WIN_MOUSE, protocol.pack_win_mouse(part))
-            n = protocol.unpack_win_mouse(p)
-            sent += n
-            if n == len(part):
-                idle = 0.0
-                continue
+    # ---- the mouse: Windows' mouse_event ----
+    async def _event(self, flags: int, x: int = 0, y: int = 0) -> None:
+        try:
+            _, p = await self.cm.request(Op.WIN_MOUSE, protocol.pack_win_mouse(flags, x, y))
+            protocol.unpack_win_mouse(p)
+        except protocol.DosError as exc:
+            raise WindowsError(f"Windows didn't take the mouse ({exc}): the device found no mouse_event to "
+                               "call (is Windows itself on the screen, not a DOS box?)") from exc
+
+    async def screen_size(self) -> tuple:
+        """Windows' screen in pixels: from the last picture, or asked for (a picture is taken if there is none)."""
+        if self.size is None:
+            try:
+                st = await self.grab_state()
+                if st["state"] != protocol.GRAB_READY:
+                    st = await self.snapshot()
+            except (protocol.DosError, protocol.ProtocolError) as exc:
+                raise WindowsError(f"the device can't say how big Windows' screen is ({exc}), so the mouse can't "
+                                   "be put on a pixel; it can still go by a distance") from exc
+            self.size = (st["width"], st["height"])
+        return self.size
+
+    async def move_to(self, x: int, y: int) -> None:
+        w, h = await self.screen_size()
+        await self._event(protocol.ME_MOVE | protocol.ME_ABSOLUTE, *place(x, y, w, h))
+
+    async def move_by(self, dx: int, dy: int) -> None:
+        """By a distance in the mouse's own counts, y downwards. Windows speeds up big steps as it does a real
+        mouse's, so it goes in small ones; a place (move_to) is exact."""
+        while dx or dy:
+            sx, sy = max(-3, min(3, dx)), max(-3, min(3, dy))
+            await self._event(protocol.ME_MOVE, sx, sy)
+            dx -= sx
+            dy -= sy
+
+    async def button(self, name: str, down: bool) -> None:
+        if name not in BUTTONS:
+            raise WindowsError(f"no mouse button {name!r}")
+        await self._event(BUTTONS[name][0 if down else 1])
+        self.held = self.held | {name} if down else self.held - {name}
+
+    async def mouse(self, x: int | None = None, y: int | None = None, dx: int = 0, dy: int = 0, buttons=()) -> None:
+        """Move to a pixel (x, y) or by (dx, dy), then have exactly these buttons down."""
+        for b in buttons:
+            if b not in BUTTONS:
+                raise WindowsError(f"no mouse button {b!r}")
+        if x is not None:
+            await self.move_to(x, y)
+        elif dx or dy:
+            await self.move_by(dx, dy)
+        now = frozenset(buttons)
+        for b in sorted(self.held - now):
+            await self.button(b, False)
+        for b in sorted(now - self.held):
+            await self.button(b, True)
+
+    async def click(self, x: int | None = None, y: int | None = None, button: str = "left", double: bool = False) -> None:
+        """Click where the pointer is, or at a pixel. The two clicks of a double click go quickly enough for
+        Windows' double-click time."""
+        if x is not None:
+            await self.move_to(x, y)
             await asyncio.sleep(0.05)
-            idle += 0.05
-            if idle > 10:
-                raise WindowsError("the mouse bytes aren't being taken (is a PS/2 mouse driver loaded in Windows?)")
+        for n in range(2 if double else 1):
+            if n:
+                await asyncio.sleep(0.08)
+            await self.button(button, True)
+            await asyncio.sleep(0.05)
+            await self.button(button, False)
+
+    async def drag(self, x0: int, y0: int, x1: int, y1: int, button: str = "left", steps: int = 8) -> None:
+        """Press at one pixel, go to another in a few steps (Windows wants to see the mouse move), let go."""
+        await self.move_to(x0, y0)
+        await asyncio.sleep(0.05)
+        await self.button(button, True)
+        try:
+            for i in range(1, max(1, steps) + 1):
+                await asyncio.sleep(0.03)
+                await self.move_to(x0 + (x1 - x0) * i // steps, y0 + (y1 - y0) * i // steps)
+            await asyncio.sleep(0.05)
+        finally:
+            await self.button(button, False)
+
+    # ---- memory by linear address ----
+    async def peek(self, addr: int, length: int) -> bytes:
+        out = bytearray()
+        while len(out) < length:
+            n = min(protocol.WIN_VMEM_MAX, length - len(out))
+            _, p = await self.cm.request(Op.WIN_PEEK, protocol.pack_win_peek(addr + len(out), n))
+            got = protocol.unpack_win_peek(p)
+            if not got:
+                raise WindowsError(f"no memory came back from {addr + len(out):#x}")
+            out += got[:n]
+        return bytes(out)
+
+    async def poke(self, addr: int, data: bytes) -> int:
+        chunk = min(getattr(self.cm, "chunk_max", None) or protocol.DEFAULT_CHUNK_MAX, protocol.WIN_VMEM_MAX)
+        for off in range(0, len(data), chunk):
+            _, p = await self.cm.request(Op.WIN_POKE, protocol.pack_win_poke(addr + off, data[off:off + chunk]))
+            protocol.unpack_win_poke(p)
+        return len(data)
+
+    # ---- the screen through GDI ----
+    async def grab_state(self) -> dict:
+        _, p = await self.cm.request(Op.WIN_GRAB, protocol.pack_win_grab_state())
+        return protocol.unpack_win_grab_state(p)
+
+    async def snapshot(self, timeout: float = 20.0) -> dict:
+        """Have Windows copy its screen and wait until it has (it does so when the program in front next
+        takes its messages, so a busy or hung program makes it wait). Returns the picture's state."""
+        _, p = await self.cm.request(Op.WIN_GRAB, protocol.pack_win_grab_take())
+        protocol.unpack_win_grab_take(p)
+        waited, step = 0.0, 0.05
+        while True:
+            st = await self.grab_state()
+            if st["state"] == protocol.GRAB_READY:
+                self.size = (st["width"], st["height"])
+                return st
+            if st["state"] == protocol.GRAB_FAILED:
+                raise WindowsError("Windows couldn't copy its screen (out of memory for the picture?)")
+            if waited >= timeout:
+                raise WindowsError(f"Windows hasn't copied its screen after {timeout:.0f} seconds: the program in "
+                                   "front isn't taking its messages (busy, or hung)")
+            await asyncio.sleep(step)
+            waited += step
+            step = min(0.5, step * 1.5)
+
+    async def picture(self, timeout: float = 20.0) -> dict:
+        """Windows' screen now: {"width", "height", "bits", "png"}."""
+        st = await self.snapshot(timeout)
+        colours = []
+        if st["bits"] == 8:
+            _, p = await self.cm.request(Op.WIN_GRAB, protocol.pack_win_grab_colours())
+            colours = protocol.unpack_win_grab_colours(p)
+        total = st["pitch"] * st["height"]
+        data = bytearray()
+        while len(data) < total:
+            _, p = await self.cm.request(Op.WIN_GRAB, protocol.pack_win_grab_rows(len(data), min(0xFFFF, total - len(data))))
+            data += protocol.unpack_win_grab_rows(p)
+        rows = dib_rgb(st, bytes(data[:total]), colours)
+        return {"width": st["width"], "height": st["height"], "bits": st["bits"], "png": png(st["width"], st["height"], rows)}
 
     async def registers(self) -> dict:
         _, p = await self.cm.request(Op.WIN_VGA)
@@ -250,13 +406,31 @@ class Windows:
 
     async def look(self) -> dict:
         """{"mode": Mode, "lines": [...]} for a text screen, {"mode": Mode, "png": bytes} for a picture.
-        Raises WindowsError when the display is in a mode this can't read."""
-        m = mode(await self.registers())
-        if m.kind == "other":
-            raise WindowsError(f"the display is in {m.why}; it can only be read in text, 16-colour VGA "
-                               "and 320x200 modes (Windows' plain VGA driver)")
-        if m.kind == "text":
+
+        Windows' own screen is the picture GDI copies. The display's registers say when it isn't Windows on
+        the monitor: a text mode, or a DOS box with the keyboard in one of DOS's graphics modes (under 480
+        lines) - those are read from the display itself. Raises WindowsError when neither way can read it."""
+        m = None
+        try:
+            m = mode(await self.registers())
+        except (protocol.DosError, protocol.ProtocolError):
+            pass                                                    # the device can't see the display's registers
+        if m is not None and m.kind == "text":
             return {"mode": m, "lines": text_rows(m, await self.memory(m.base, m.pitch * m.height, None))}
+        dos_box = False
+        if m is not None and m.kind in ("planar", "packed") and m.height < 480:
+            i = await self.info()
+            dos_box = i["keyboard_vm"] != i["system_vm"]
+        if not dos_box:
+            try:
+                pic = await self.picture()
+                return {"mode": Mode("windows", pic["width"], pic["height"], why=f"{pic['bits']} bits a pixel"),
+                        "png": pic["png"]}
+            except (WindowsError, protocol.DosError, protocol.ProtocolError) as exc:
+                if m is None or m.kind == "other":
+                    raise WindowsError(f"Windows' screen couldn't be copied ({exc})"
+                                       + (f", and the display is in {m.why}, which can't be read directly" if m else "")
+                                       ) from exc
         _, p = await self.cm.request(Op.WIN_DAC)
         dac = protocol.unpack_win_dac(p)
         if m.kind == "packed":
