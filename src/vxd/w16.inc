@@ -487,9 +487,10 @@ dm_full:
 do_mouse endp
 
 ; The event: hand what waits to mouse_event.  EBX = the system VM, EBP = its
-; registers.
+; registers.  Each one is taken off the list before the call: while Windows
+; runs it, another request can come in and set this event again, and that one
+; must not see the same entry.
 ev_mouse proc near
-        mov     mouse_ev, 0
         call    w16_ok
         jc      em_drop
         sub     esp, CR_SIZE
@@ -500,6 +501,9 @@ em_1:   movzx   esi, mouse_tail
         mov     eax, esi
         cmp     al, mouse_head
         je      em_end
+        inc     al
+        and     al, MQ_COUNT-1
+        mov     mouse_tail, al
         lea     esi, [esi+esi*2]
         mov     ax, word ptr mouse_q[esi*2]
         mov     [ebp+CR_EAX], ax
@@ -511,19 +515,17 @@ em_1:   movzx   esi, mouse_tail
         mov     word ptr [ebp+CR_ESI], 0
         mov     word ptr [ebp+CR_EDI], 0
         w16     F_mouse_event
-        mov     al, mouse_tail
-        inc     al
-        and     al, MQ_COUNT-1
-        mov     mouse_tail, al
         jmp     em_1
 em_end: VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
         add     esp, CR_SIZE
+        mov     mouse_ev, 0
         ret
 em_drop:
         mov     al, mouse_head
         mov     mouse_tail, al
+        mov     mouse_ev, 0
         ret
 ev_mouse endp
 

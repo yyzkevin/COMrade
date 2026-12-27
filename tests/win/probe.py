@@ -100,6 +100,16 @@ async def main(argv):
             elif c == "poke":
                 addr, data = int(cmds.pop(0), 16), bytes.fromhex(cmds.pop(0))
                 print("poke:", await w.poke(addr, data), "bytes")
+            elif c == "dir":
+                for e in await cm.list_dir(cmds.pop(0)):
+                    print("  ", e)
+            elif c == "read":
+                r = await cm.read_file(cmds.pop(0))
+                d = r[0] if isinstance(r, tuple) else r
+                print(f"read: {len(d)} bytes, starts {bytes(d[:60])!r}")
+            elif c == "write":
+                path, text = cmds.pop(0), cmds.pop(0)
+                print("write:", await cm.write_file(path, text.encode()))
             elif c == "screen":
                 from comrade import screen
                 print(screen.render(await cm.get_screen()).text)
