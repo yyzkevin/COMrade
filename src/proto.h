@@ -51,7 +51,15 @@
 #define OP_WIN_VGA      0x22     /* the display's registers */
 #define OP_WIN_DAC      0x23     /* its 256 colours */
 #define OP_WIN_VMEM     0x24     /* [offset:4 from A0000][len:2][plane] a piece of its memory */
-#define OP_WIN_MOUSE    0x25     /* [count:1][bytes] as if from a PS/2 mouse */
+#define OP_WIN_MOUSE    0x25     /* [flags:2][x:2][y:2] to Windows' mouse_event: 1 move, 2/4 left down/up,
+                                    8/10h right, 20h/40h middle, 8000h x,y are 0..65535 across the screen */
+#define OP_WIN_GRAB     0x26     /* the screen through GDI: [0] take a picture (answers at once, the picture
+                                    comes later), [1] its state -> [state:1 0 none 1 coming 2 ready 3 failed]
+                                    [width:2][height:2][bits:1 8 or 24][row bytes:2][colours:2],
+                                    [2] its colours -> [B G R 0]..., [3][offset:4][len:2] -> its rows,
+                                    bottom row first, packed as WIN_VMEM's */
+#define OP_WIN_PEEK     0x27     /* [linear address:4][len:2] -> memory as Windows' system VM sees it */
+#define OP_WIN_POKE     0x28     /* [linear address:4][bytes] */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81
@@ -76,6 +84,9 @@
 #define OP_WIN_DAC_OK   0xA3
 #define OP_WIN_VMEM_OK  0xA4
 #define OP_WIN_MOUSE_OK 0xA5
+#define OP_WIN_GRAB_OK  0xA6
+#define OP_WIN_PEEK_OK  0xA7
+#define OP_WIN_POKE_OK  0xA8
 
 /* status codes */
 #define ST_OK            0
