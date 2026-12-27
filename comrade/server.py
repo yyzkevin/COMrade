@@ -1447,6 +1447,18 @@ async def _win_mem(cm, addr: int, length: int = 0, data: bytes | None = None):
                            "there") from exc
 
 
+def _hexdump(data: bytes, base: int) -> str:
+    """DEBUG-style hex+ASCII dump: 16 bytes/row, dash after the 8th, linear addr."""
+    lines = []
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        cells = [f"{row[i]:02X}" if i < len(row) else "  " for i in range(16)]
+        hexpart = " ".join(cells[:8]) + "-" + " ".join(cells[8:])
+        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
+        lines.append(f"{base + off:05X}  {hexpart}  {ascii_part}")
+    return "\n".join(lines)
+
+
 @mcp.tool(name="mem_read",
           description="Read raw bytes from the DOS box's memory (real-mode space "
                       "0..0xFFFFF). address is a linear int (0xB8000), a SEG:OFF "
