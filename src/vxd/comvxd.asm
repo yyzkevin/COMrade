@@ -15,10 +15,11 @@
 ;    WIN_DAC    its 256 colours
 ;    WIN_VMEM   a piece of its memory (A0000-BFFFF), one plane at a time,
 ;               as it is or run-length packed
-;    WIN_MOUSE  a PS/2 mouse's packets
+;    WIN_MOUSE  the mouse, through Windows' mouse_event      (w16.inc)
+;    WIN_GRAB   the screen, through GDI                       (w16.inc)
 ;
-;  The screen is read from the display itself, so it is what the monitor
-;  shows: Windows, or a DOS box that fills the screen.
+;  WIN_VGA, WIN_DAC and WIN_VMEM read the display itself: that is for a DOS
+;  box that fills the screen, where there is no Windows picture to ask for.
 ;
 ;  Built with `wasm -3p -mf`, linked `system win_vxd` (build.sh).
 
@@ -33,6 +34,7 @@ OP_WIN_VGA      equ 22h
 OP_WIN_DAC      equ 23h
 OP_WIN_VMEM     equ 24h
 OP_WIN_MOUSE    equ 25h
+OP_WIN_GRAB     equ 26h
 ST_OK           equ 0
 ST_BAD_ARGS     equ 4
 ST_BUSY         equ 5
@@ -56,7 +58,6 @@ RQ_ROP          equ 14              ; word: the answer's opcode, 0 = not ours
 RQ_RLEN         equ 16              ; word: the answer's length
 
 VGA_BYTES       equ 20000h          ; A0000-BFFFF
-MQ_SIZE         equ 64              ; mouse bytes waiting (a power of two)
 RLE_BYTES       equ 8192            ; display memory packed in one request, at most
 
 ;----------------------------------------------------------------------
@@ -87,14 +88,9 @@ crtc_port       dw      3D4h
 
 rle_buf         dd      0                       ; RLE_BYTES to copy display memory into before packing it
 rle_ctl         dd      0
-mq_timer        dd      0                       ; time-out handle, 0 = none set
-mq_head         db      0                       ; next free
-mq_tail         db      0                       ; next to send
-mq_stall        db      0                       ; ticks the keyboard controller was busy
 sv_idx          db      0
 sv_r4           db      0
 sv_r5           db      0
-mq              db      MQ_SIZE dup (0)
 
 _LDATA  ends
 
@@ -226,12 +222,9 @@ blk_check endp
 ; System_Exit: Windows is going.  The callback dies with it, so take it back.
 sys_exit proc near
         pushad
-        mov     esi, mq_timer
-        or      esi, esi
-        jz      se_1
-        VxDcall VMM_Cancel_Time_Out
-        mov     mq_timer, 0
-se_1:   mov     edi, blk_lin
+        mov     byte ptr w16_ready, 0
+        mov     byte ptr grab_state, 0
+        mov     edi, blk_lin
         or      edi, edi
         jz      se_2
         add     edi, [ebx+CB_High_Linear]
@@ -285,6 +278,8 @@ api_proc proc near
         je      ap_vmem
         cmp     al, OP_WIN_MOUSE
         je      ap_mouse
+        cmp     al, OP_WIN_GRAB
+        je      ap_grab
 ap_none:
         pop     eax
         pop     esi
@@ -306,6 +301,9 @@ ap_vmem:
         jmp     ap_done
 ap_mouse:
         call    do_mouse
+        jmp     ap_done
+ap_grab:
+        call    do_grab
 ap_done:                                        ; EAX = the answer's length
         pop     edx
         pop     esi
@@ -323,9 +321,9 @@ api_proc endp
 ; answer payload, EBP = room.  Returns EAX = the answer's length.
 
 ; WIN_INFO -> [status][vxd version][VMM version:2][this VM's id:4]
-;             [system VM's id:4][keyboard VM's id:4][flags][mouse bytes waiting]
-;   flags: 1 the display's memory is mapped, 2 a PS/2 mouse's interrupt is on,
-;          4 display memory can be had packed
+;             [system VM's id:4][keyboard VM's id:4][flags][mouse events waiting]
+;   flags: 1 the display's memory is mapped, 4 display memory can be had
+;          packed, 8 the mouse and the screen go through Windows' own calls
 do_info proc near
         mov     byte ptr [edi], ST_OK
         mov     byte ptr [edi+1], VXD_VERSION
@@ -345,19 +343,14 @@ do_info proc near
         cmp     vga_lin, 0
         je      in_1
         or      al, 1
-in_1:   mov     ah, al
-        in      al, 0A1h
-        test    al, 10h
-        mov     al, ah
-        jnz     in_2
-        or      al, 2
-in_2:   cmp     rle_buf, 0
+in_1:   or      al, 8
+        cmp     rle_buf, 0
         je      in_3
         or      al, 4
 in_3:   mov     [edi+16], al
-        mov     al, mq_head
-        sub     al, mq_tail
-        and     al, MQ_SIZE-1
+        mov     al, mouse_head
+        sub     al, mouse_tail
+        and     al, MQ_COUNT-1
         mov     [edi+17], al
         mov     eax, 18
         ret
@@ -714,117 +707,8 @@ rp_done:
 rle_pack endp
 
 
-; WIN_MOUSE [count][bytes] -> [status][taken]
-;   A PS/2 mouse's packets, three bytes each: buttons and signs, x, y.  The
-;   bytes go to the keyboard controller one at a time as "from the mouse"
-;   (command D3h), each once the one before has been read (mq_tick), and
-;   whatever mouse driver Windows has takes them as the mouse's own.
-;   Refused (ST_OTHER) when no PS/2 mouse interrupt is on: nothing would read
-;   them, and the keyboard would wait behind them.
-do_mouse proc near
-        cmp     ecx, 1
-        jb      bad_args
-        movzx   eax, byte ptr [edx]
-        dec     ecx
-        cmp     eax, ecx
-        ja      bad_args
-        mov     ecx, eax
-        in      al, 0A1h
-        test    al, 10h
-        jnz     dm_no
-        push    ebx
-        xor     eax, eax                        ; taken
-        jecxz   dm_set
-dm_1:   movzx   ebx, mq_head
-        mov     bh, bl
-        inc     bh
-        and     bh, MQ_SIZE-1
-        cmp     bh, mq_tail
-        je      dm_set                    ; full
-        inc     edx
-        mov     ah, [edx]
-        push    ebx
-        movzx   ebx, bl
-        mov     mq[ebx], ah
-        pop     ebx
-        mov     mq_head, bh
-        xor     ah, ah
-        inc     al
-        loop    dm_1
-dm_set: pop     ebx
-        push    eax
-        push    edi
-        call    mq_arm
-        pop     edi
-        pop     eax
-        mov     byte ptr [edi], ST_OK
-        mov     [edi+1], al
-        mov     eax, 2
-        ret
-dm_no:  mov     byte ptr [edi], ST_OTHER
-        mov     byte ptr [edi+1], 0
-        mov     eax, 2
-        ret
-do_mouse endp
-
-; Have mq_tick called in a millisecond, if bytes wait and it is not set already.
-mq_arm proc near
-        cmp     mq_timer, 0
-        jne     ma_ret
-        mov     al, mq_head
-        cmp     al, mq_tail
-        je      ma_ret
-        mov     eax, 1
-        xor     edx, edx
-        mov     esi, offset mq_tick
-        VxDcall VMM_Set_Global_Time_Out
-        mov     mq_timer, esi
-ma_ret: ret
-mq_arm endp
-
-; The time-out: give the keyboard controller the next mouse byte if it is
-; free.  If it stays busy for 250 ticks, give up on what waits; a mouse byte
-; nobody read is taken out again, so that the keyboard is not blocked by it.
-mq_tick proc near
-        mov     mq_timer, 0
-        movzx   ebx, mq_tail
-        cmp     bl, mq_head
-        je      mt_ret
-        in      al, 64h
-        test    al, 3
-        jnz     mt_busy
-        mov     mq_stall, 0
-        pushfd
-        cli
-        mov     al, 0D3h                        ; next byte: as from the mouse
-        out     64h, al
-        mov     ecx, 20000h
-mt_1:   in      al, 64h
-        test    al, 2
-        loopnz  mt_1
-        mov     al, mq[ebx]
-        out     60h, al
-        popfd
-        inc     bl
-        and     bl, MQ_SIZE-1
-        mov     mq_tail, bl
-        jmp     mt_more
-mt_busy:
-        inc     mq_stall
-        cmp     mq_stall, 250
-        jb      mt_more
-        mov     mq_stall, 0
-        mov     bl, mq_head
-        mov     mq_tail, bl                     ; drop the rest
-        and     al, 21h
-        cmp     al, 21h
-        jne     mt_ret
-        in      al, 60h
-mt_ret: ret
-mt_more:
-        call    mq_arm
-        ret
-mq_tick endp
-
 _LTEXT  ends
+
+include w16.inc
+
         end
