@@ -239,12 +239,14 @@ sys_exit endp
 ; The TSR's call.  EBX = the VM it runs in, EBP = its registers; ES:BX there
 ; points at the request block.
 api_proc proc near
+        mov     vf_frame, ebp                   ; (vfile.inc) the caller's registers
         push    ebp
         movzx   esi, word ptr [ebp+Client_ES]
         shl     esi, 4
         movzx   eax, word ptr [ebp+Client_EBX]
         add     esi, eax
         add     esi, [ebx+CB_High_Linear]       ; ESI -> request block
+        mov     vf_blk, esi                     ; (vfile.inc)
 
         movzx   edi, word ptr [esi+RQ_OUT+2]
         shl     edi, 4
@@ -280,7 +282,16 @@ api_proc proc near
         je      ap_mouse
         cmp     al, OP_WIN_GRAB
         je      ap_grab
-ap_none:
+        ; --- files and memory (vfile.inc): a handler there answers, or
+        ;     returns -1 to leave the request to the resident part
+        call    vf_find
+        or      eax, eax
+        jz      ap_none
+        call    eax
+        cmp     eax, -1
+        jne     ap_done
+        ; ---
+ap_none:                                        ; "not mine": no answer opcode
         pop     eax
         pop     esi
         pop     ebx
@@ -710,5 +721,6 @@ rle_pack endp
 _LTEXT  ends
 
 include w16.inc
+include vfile.inc
 
         end

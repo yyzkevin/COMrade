@@ -380,9 +380,10 @@ static void defer_file( uint8_t op, unsigned reqId, const uint8_t *p, unsigned p
   g_pend_op  = op;                               /* set last: arms the idle hook */
 }
 
-/* A request this copy does not know: pass it down to COMRADE's Windows device,
-   if Windows runs and loaded it (isr.asm).  It writes the answer's payload
-   straight into outbuf; 0 if nobody took the request. */
+/* Pass a request down to COMRADE's Windows device, if Windows runs and loaded
+   it (isr.asm).  It writes the answer's payload straight into outbuf.  0 if
+   there is no device, or it left the request to us ("not mine": it sets no
+   answer opcode, rop stays 0). */
 extern "C" int      vxd_call( void __far *req );
 #pragma aux vxd_call parm [dx ax] value [ax] modify [cx];
 
@@ -407,8 +408,13 @@ static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
   return 1;
 }
 
-static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+/* One request.  While Windows runs with COMRADE's device in it, the device
+   answers (vxd_pass): files, memory and the Windows requests are its work
+   there, and this copy only carries the bytes.  Whatever it leaves alone, and
+   everything when there is no device, is answered here. */
+static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
+  if ( vxd_pass( op, reqId, p, plen ) ) return;
   switch ( op ) {
     case OP_PING:       send_hello( reqId );        break;   /* PING -> HELLO probe */
     case OP_SCREEN_GET: emit_screen( reqId );       break;
@@ -429,35 +435,29 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
       break;
     }
     case OP_CONSOLE_GET: emit_console( reqId, p );   break;
-    case OP_FILE_READ:
-      if ( file_safe_now( ) ) emit_file_read( reqId, p );
-      else defer_file( op, reqId, p, plen );
-      break;
-    case OP_FILE_WRITE:
-      if ( file_safe_now( ) ) emit_file_write( reqId, p );
-      else defer_file( op, reqId, p, plen );
-      break;
-    case OP_DIR_LIST:
-      if ( file_safe_now( ) ) emit_dir_list( reqId, p );
-      else defer_file( op, reqId, p, plen );
-      break;
-    case OP_FILE_ATTR:
-      if ( file_safe_now( ) ) emit_file_attr( reqId, p );
-      else defer_file( op, reqId, p, plen );
-      break;
-    case OP_FILE_HASH:
-      if ( file_safe_now( ) ) emit_file_hash( reqId, p );
-      else defer_file( op, reqId, p, plen );
-      break;
+    case OP_FILE_READ:   emit_file_read( reqId, p );  break;
+    case OP_FILE_WRITE:  emit_file_write( reqId, p ); break;
+    case OP_DIR_LIST:    emit_dir_list( reqId, p );   break;
+    case OP_FILE_ATTR:   emit_file_attr( reqId, p );  break;
+    case OP_FILE_HASH:   emit_file_hash( reqId, p );  break;
     case OP_MEM_READ:  emit_mem_read( reqId, p );  break;
     case OP_MEM_WRITE: emit_mem_write( reqId, p ); break;
     case OP_IO_IN:     emit_io_in( reqId, p );     break;
     case OP_IO_OUT:    emit_io_out( reqId, p );    break;
     case OP_REBOOT:    do_reboot( );               break;   /* never returns */
-    default:
-      if ( !vxd_pass( op, reqId, p, plen ) ) send_error( reqId, ST_BAD_ARGS );
-      break;
+    default:           send_error( reqId, ST_BAD_ARGS ); break;
   }
+}
+
+/* The file requests call DOS, here or in the device (which calls it in this
+   VM, for us): only when DOS can be called.  Otherwise the request waits for
+   the INT 28h idle hook. */
+static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+{
+  if ( ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH ) && !file_safe_now( ) )
+    defer_file( op, reqId, p, plen );
+  else
+    handle( op, reqId, p, plen );
 }
 
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a file
@@ -468,11 +468,7 @@ void resident_idle( void )
   uint8_t op = g_pend_op;
   if ( !op ) return;
   g_link = g_pend_link;
-  if ( op == OP_FILE_READ )  emit_file_read( g_pend_req, g_pend_buf );
-  else if ( op == OP_FILE_WRITE ) emit_file_write( g_pend_req, g_pend_buf );
-  else if ( op == OP_DIR_LIST ) emit_dir_list( g_pend_req, g_pend_buf );
-  else if ( op == OP_FILE_ATTR ) emit_file_attr( g_pend_req, g_pend_buf );
-  else if ( op == OP_FILE_HASH ) emit_file_hash( g_pend_req, g_pend_buf );
+  handle( op, g_pend_req, g_pend_buf, g_pend_len );
   g_pend_op = 0;
 }
 

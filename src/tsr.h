@@ -48,7 +48,7 @@ typedef struct {
 #pragma pack( push, 1 )
 typedef struct {
   char      sig[ 8 ];                  /* "COMRADEW" */
-  uint16_t  ver;
+  uint16_t  psp;                       /* our PSP: the device opens files as us */
   uint16_t  vmm;                       /* Windows' VMM version (030Ah, 0400h); 0: our device is not there */
   uint32_t  entry;                     /* the device's entry point, 0: none */
   uint8_t   sisVer[ 2 ];               /* what Windows is handed at INT 2Fh AX=1605h: */
@@ -76,7 +76,7 @@ extern win_blk_t __far win_blk;
 /* Hook INT 2Fh, to have Windows load the device in `file` (our own EXE) when
    it starts in 386 enhanced mode.  uartBase: the serial link's UART (0: no
    serial link), which the device has Windows leave alone.  Before tsr_publish. */
-void win_install( const char __far *file, unsigned uartBase );
+void win_install( const char __far *file, unsigned uartBase, unsigned psp );
 
 /* Fill our control block and link it to the stubs (after every hook is in). */
 void tsr_publish( unsigned psp, uint16_t divisor );

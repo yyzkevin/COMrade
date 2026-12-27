@@ -26,13 +26,14 @@ extern "C" void __far int2f_stub( void );                   /* isr.asm */
 static tsr_ctl g_ctl;
 static TSRVEC  g_old2f = 0;                                  /* 0: INT 2Fh not hooked */
 
-void win_install( const char __far *file, unsigned uartBase )
+void win_install( const char __far *file, unsigned uartBase, unsigned psp )
 {
   win_blk_t __far *w = &win_blk;
   g_old2f    = _dos_getvect( 0x2F );
   w->old2f   = g_old2f;
   w->sisFile = file;
   w->uartBase = uartBase;
+  w->psp     = psp;
   w->sisRef  = ( (uint32_t)FP_SEG( w ) << 4 ) + FP_OFF( w );
   _dos_setvect( 0x2F, (TSRVEC)int2f_stub );
 }

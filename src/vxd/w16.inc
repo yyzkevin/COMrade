@@ -32,14 +32,10 @@ VMM_Simulate_Far_Call       equ 00010048h   ; CX = segment, EDX = offset
 VMM_Simulate_Far_Ret_N      equ 0001004Bh   ; EAX = bytes of arguments to drop
 VMM_Simulate_Push           equ 0001004Dh   ; EAX = value
 VMM_HeapFree                equ 00010051h   ; C: (address, flags)
-VMM_CopyPageTable           equ 00010061h   ; C: (page, count, buffer, flags) -> EAX = 0 failed
 VMM_SelectorMapFlat         equ 0001006Eh   ; C: (VM, selector, flags) -> EAX = base, -1 = no
 VMM_GetDescriptor           equ 0001007Bh   ; C: (selector, VM, flags) -> EDX:EAX
 VMM_Begin_Nest_Exec         equ 00010083h
 VMM_Resume_Exec             equ 00010085h
-VMM_End_Nest_Exec           equ 00010086h
-VMM_Save_Client_State       equ 0001008Dh   ; EDI -> buffer
-VMM_Restore_Client_State    equ 0001008Eh   ; ESI -> buffer
 SHELL_CallAtAppyTime        equ 0017000Eh   ; C: (proc, ref, flags, timeout) -> EAX = handle, 0 = no
 
 PEF_Wait_For_STI            equ 1
