@@ -1314,8 +1314,9 @@ async def file_read(path: str, offset: int = 0, length: int = -1,
 
 @mcp.tool(name="file_write",
           description="Write a file on the DOS filesystem out-of-band. "
-                      "mode='overwrite' (default) or 'append'. data is CP437 text, "
-                      "or base64 when encoding='base64'. Set src_path to stream a "
+                      "mode='overwrite' (default) or 'append'. data is CP437 text "
+                      "(its line breaks are written as DOS's, CR LF), "
+                      "or base64, byte for byte, when encoding='base64'. Set src_path to stream a "
                       "file from the BRIDGE HOST straight to the box instead "
                       "(overwrites; bytes bypass the model context; verified "
                       "end-to-end with CRC-32 + retry); data is then ignored.")
@@ -1326,7 +1327,8 @@ async def file_write(path: str, data: str = "", mode: str = "overwrite",
     if src_path is not None:
         meta = await cm.write_file_from(path, _host_path(src_path, must_exist=True))
         return {"ok": True, "mode": "direct", "path": path, **meta}
-    raw = base64.b64decode(data) if encoding == "base64" else data.encode("cp437")
+    # DOS's own line breaks: COMMAND.COM and Windows misread a batch or INI file with bare line feeds.
+    raw = base64.b64decode(data) if encoding == "base64" else re.sub("\r?\n", "\r\n", data).encode("cp437")
     written = await cm.write_file(path, raw, mode)
     return {"path": path, "bytes_written": written, "ok": True, "mode": mode}
 
