@@ -9,19 +9,26 @@
 ;    WIN_TRIG   a trigger, as a logic analyser has one: a few stages, met in
 ;               order (a window with this in its title is there; it is gone;
 ;               a control with this text is in the window found), and a time
-;               limit.  The device watches by itself: a hook (Windows calls
-;               it when a window is made, put in front or closed) and a look
-;               every TICK_MS anyway, for what a hook does not tell (a
-;               control's text changed) and for a hook Windows would not take.
+;               limit.  The device watches by itself:
+;                 - a look (trig_eval: USER is asked, at a moment a program
+;                   may ask) when it is armed, every TICK_MS, and when the
+;                   hook says a window was made, put in front or closed,
+;                   and again SOON_MS after that (a window made now shows
+;                   a moment later);
+;                 - the hook itself (hook_see), which is handed a new
+;                   window's title as it is made and told when it is put
+;                   in front: a dialog closed again at once is seen there.
 ;    the event  when the trigger fires or runs out of time the device says
 ;               so unasked: it calls the resident part (which has the link),
 ;               the resident part asks back for the event (OP_WIN_EVENT) and
 ;               sends it as a frame with reqId 0.  If the resident part is
 ;               busy just then, the device offers it again, TICK_MS later.
 ;
-;  The hook is a callback into this device, given to USER with USER's own
-;  module as its owner: no program or library of ours is in Windows.  It is
-;  there only while a trigger is armed.
+;  The hook is Windows' own (SetWindowsHookEx, the kind told of every
+;  window), its procedure a callback into this device, its owner USER's own
+;  module: no program or library of ours is in Windows.  It is there only
+;  while a trigger is armed.  It asks Windows nothing: it reads what it is
+;  handed, sets flags, and passes the call on.
 ;
 ;  Text is compared as bytes, letters A-Z in either case.
 
