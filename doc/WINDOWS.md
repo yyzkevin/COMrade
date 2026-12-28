@@ -139,6 +139,28 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   come for a while, and lists the windows itself if the device has no triggers or lost this one.
 - **HELLO** says how Windows stands: none, standard or enhanced, and the VMM's version once the device answers.
 
+## The network inside Windows
+
+COMRADE's own network link (a DOS packet driver and its own TCP/IP, `/listen` or `/connect`, README "Over Ethernet")
+keeps working while Windows runs, with no handoff: the resident part goes on owning the card, and a request that comes
+in over TCP is passed to the device exactly as one from the serial line is. The connection made in DOS stays up
+through Windows' start and its exit (it is the same connection, not a redial).
+
+- **Windows must leave the card alone.** Windows 3.1 has no driver of its own for it. Windows 95 with no network
+  components installed never looks at a plain ISA (not Plug and Play) NE2000: nothing to set, and it stays that way
+  from start to start. A Windows 95 that has the card installed (Control Panel, Network) drives it itself: remove the
+  adapter there for this, or let Windows have the card and stay on the serial line. Not run: a Plug and Play or PCI
+  card, which Windows 95 finds by itself at every start.
+- **Windows itself has no network then.** For a Windows that needs the network, the device has to talk through
+  Windows' own TCP/IP: not built.
+- **Speed.** The core now runs behind the card's own interrupt as well as from the timer (the packet driver names its
+  vector, or the first frame shows which line it is), so a request is answered when it arrives, not at the next tick:
+  200 requests take 0.2 s (11 s before), a 640x480 picture 0.21 s on Windows 95 in 86Box (1.34 s on its serial line).
+- **Both links at once.** Each answer goes back on the link its request came in on; a trigger's event goes out on the
+  link the trigger was set on.
+- Run on Windows 3.1 (QEMU, NE2000 at 300h, IRQ 10, Crynwr's driver) and Windows 95 OSR2 (86Box, the same card), in a
+  windowed and a full-screen DOS box too, listening and dialling out with a pairing line. Not on real hardware.
+
 ## Not done yet
 
 - **Running it**: see "Where this stands" above. Windows 95 and real hardware come before this is merged.
