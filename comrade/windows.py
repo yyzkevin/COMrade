@@ -25,6 +25,7 @@ device can't give the GDI picture.
 from __future__ import annotations
 
 import asyncio
+import time
 import re
 import struct
 import zlib
@@ -427,6 +428,39 @@ class Windows:
         line: the device asks those controls themselves, which waits for the program that owns them.
         `fields=False` asks nothing of the program (captions only): for a program that may have hung."""
         return await self._list(protocol.UI_INSIDE if fields else protocol.UI_CAPTIONS, hwnd)
+
+    async def net_status(self) -> dict:
+        """How the network link through Windows' own TCP/IP stands (protocol.unpack_win_net)."""
+        _, p = await self.cm.request(Op.WIN_NET, protocol.pack_win_net_state())
+        return protocol.unpack_win_net(p)
+
+    async def net_start(self, port: int = 0, host: str = "", pairing: str = "", listen: bool = False,
+                        wait_s: float = 0.0) -> dict:
+        """Have COMRADE's device open a network link through Windows' TCP/IP: listen on `port`, or connect to
+        host:port (with a pairing code for a gateway). For a COMRADE loaded without /win; it lasts until
+        net_stop() or until Windows ends, and the link this request came over stays as it is. With `wait_s`
+        the state is asked again until the link listens, is connected, or cannot be had."""
+        _, p = await self.cm.request(Op.WIN_NET, protocol.pack_win_net_start(port, host, pairing, listen))
+        st = protocol.unpack_win_net(p)
+        if st["code"]:
+            raise WindowsError(st["refused"])
+        t0 = time.monotonic()
+        while wait_s and st["state_code"] in (1, 5) and time.monotonic() - t0 < wait_s:
+            await asyncio.sleep(0.5)
+            st = await self.net_status()
+        return st
+
+    async def net_stop(self, wait_s: float = 5.0) -> dict:
+        """End the link through Windows' TCP/IP: its sockets are closed and Windows Sockets let go of."""
+        _, p = await self.cm.request(Op.WIN_NET, protocol.pack_win_net_stop())
+        st = protocol.unpack_win_net(p)
+        if st["code"]:
+            raise WindowsError(st["refused"])
+        t0 = time.monotonic()
+        while st["state_code"] not in (0, 8) and time.monotonic() - t0 < wait_s:
+            await asyncio.sleep(0.3)
+            st = await self.net_status()
+        return st
 
     async def trigger_state(self) -> dict:
         _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_state())

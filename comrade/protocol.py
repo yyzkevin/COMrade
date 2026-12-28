@@ -71,6 +71,7 @@ class Op(IntEnum):
     WIN_POKE = 0x28
     WIN_UI = 0x29
     WIN_TRIG = 0x2A
+    WIN_NET = 0x2C         # the link through Windows' TCP/IP, begun and ended by a command
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -99,6 +100,7 @@ class Op(IntEnum):
     WIN_POKE_OK = 0xA8
     WIN_UI_OK = 0xA9
     WIN_TRIG_OK = 0xAA
+    WIN_NET_OK = 0xAC
     WIN_EVENT = 0xAF       # unasked (reqId 0): the device has something to say
 
 
@@ -733,6 +735,78 @@ def unpack_win_event(p: bytes) -> dict:
     return {"kind": "trigger", "result": {1: "fired", 2: "timeout"}.get(result, "unknown"), "stage": stage,
             "stages": stages, "hwnd": hwnd, "control": ctl, "ms": ms,
             "title": p[13:13 + tl].decode(WIN_TEXT, "replace")}
+
+
+# WIN_NET: the network link through Windows' own TCP/IP, begun and ended by a command. For a COMRADE that was
+# loaded without /win (on its serial line, say): the device then makes the connection itself, as /win has it
+# make it from Windows' start. It lasts until it is ended or Windows is; the serial line goes on beside it.
+NET_ID_MAX = 11
+NET_HOST_MAX = 47
+WIN_NET_CODES = {
+    0: None,
+    1: "Windows is not running with COMRADE's device in it (386 enhanced mode, COMRADE loaded before Windows)",
+    2: "COMRADE has the network card itself (a packet driver's link): Windows cannot have it as well",
+    3: "there is a link through Windows already (or it is still closing): end it first",
+    4: "the device did not understand the request (an older COMRADE.EXE, or a bad port, address or name)",
+    5: "COMRADE's command line asked for no link through Windows (/win): give a port, or an address and port",
+    6: "there is no link through Windows to end",
+}
+WIN_NET_STATES = {0: "none", 1: "waiting for Windows' TCP/IP", 2: "this Windows cannot do it",
+                  3: "Windows has no TCP/IP to use (no WINSOCK.DLL, or it would not start)", 4: "listening",
+                  5: "connecting", 6: "connected", 7: "the name could not be looked up", 8: "stopped"}
+
+
+def pack_win_net_state() -> bytes:
+    return b"\x00"
+
+
+def pack_win_net_stop() -> bytes:
+    return b"\x02"
+
+
+def pack_win_net_start(port: int = 0, host: str = "", pairing: str = "", listen: bool = False) -> bytes:
+    """Listen on `port` (listen=True), or connect to host:port (an address or a name), with a pairing code or
+    not. With nothing given: as COMRADE's command line said (/win), after a stop."""
+    if not listen and not host and not port:
+        return b"\x01\x00"
+    if not 0 < int(port) < 65536:
+        raise ValueError("the port is 1 to 65535")
+    code = pairing.encode("ascii")
+    if len(code) > NET_ID_MAX:
+        raise ValueError(f"a pairing code is {NET_ID_MAX} characters at most")
+    if listen:
+        if host:
+            raise ValueError("listening takes a port alone")
+        return struct.pack("<BBHI", 1, 1, port, 0) + bytes([len(code)]) + code + b"\x00"
+    if not host:
+        raise ValueError("connect to whom? give the bridge's or gateway's address or name")
+    peer, name = b"\x00\x00\x00\x00", b""
+    parts = host.split(".")
+    if len(parts) == 4 and all(x.isdigit() and int(x) < 256 for x in parts):
+        peer = bytes(int(x) for x in parts)
+    else:
+        name = host.encode("ascii")
+        if not name or len(name) > NET_HOST_MAX:
+            raise ValueError(f"a host name is {NET_HOST_MAX} characters at most")
+    return struct.pack("<BBH", 1, 2, port) + peer + bytes([len(code)]) + code + bytes([len(name)]) + name
+
+
+def unpack_win_net(p: bytes) -> dict:
+    """[code][how][mode][state][Windows' error:2][this PC's address:4][port:2][peer:4]"""
+    if len(p) == 1 and p[0] != 0:
+        # an older COMRADE.EXE answers a request it does not know with a bare status
+        return {"code": 4, "refused": WIN_NET_CODES[4], "how": "none", "mode": None, "state": "none", "state_code": 0,
+                "error": 0, "address": None, "port": 0, "peer": None, "up": False}
+    if len(p) < 16:
+        raise ProtocolError("WIN_NET: short answer")
+    code, how, mode, state, err = struct.unpack_from("<BBBBH", p, 0)
+    ip, port, peer = p[6:10], struct.unpack_from("<H", p, 10)[0], p[12:16]
+    dotted = lambda b: ".".join(str(x) for x in b) if any(b) else None
+    return {"code": code, "refused": WIN_NET_CODES.get(code, f"refused ({code})"),
+            "how": {0: "none", 1: "command line", 2: "command"}.get(how, str(how)),
+            "mode": {1: "listen", 2: "connect"}.get(mode), "state": WIN_NET_STATES.get(state, str(state)),
+            "state_code": state, "error": err, "address": dotted(ip), "port": port, "peer": dotted(peer),
+            "up": state == 6}
 
 
 # DOS file-attribute bits

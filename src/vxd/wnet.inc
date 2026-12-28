@@ -32,6 +32,7 @@ VMM_RegQueryValueEx     equ 00010151h   ; C: (key, name, 0, &kind, room, &its si
 HKLM                    equ 80000002h
 ; all three: C procedures, in application time only
 SHELL_LoadLibrary       equ 00170015h   ; (the file's name) -> EAX = the module, below 32 = no
+SHELL_FreeLibrary       equ 00170016h   ; (module)
 SHELL_GetProcAddress    equ 00170017h   ; (module, an entry's number) -> EAX = selector:offset, 0 = no
 SHELL_CallDll           equ 00170018h   ; (0, selector:offset, bytes of arguments, the arguments as they
                                         ; lie on the stack: the last one first) -> EAX = its DX:AX
@@ -47,6 +48,10 @@ BLK_NIP         equ     60              ; dword: ours
 BLK_NID         equ     64              ; 12 bytes
 BLK_NHOST       equ     76              ; 48 bytes
 BLK_NGEN        equ     124             ; byte: ours, one more with each connection
+BLK_NRT         equ     125             ; byte: ours, 1 = these settings came by a command (OP_WIN_NET), not
+                                        ; from the command line; they go when Windows goes
+BLK_NFIRST      equ     50              ; all of the above: what a command changes and Windows' end puts back
+BLK_NBYTES      equ     76
 
 WNS_NONE        equ     0
 WNS_WAIT        equ     1
@@ -56,6 +61,17 @@ WNS_LISTEN      equ     4
 WNS_DIAL        equ     5
 WNS_UP          equ     6
 WNS_NONAME      equ     7
+WNS_STOPPED     equ     8               ; told to stop by a command
+
+; OP_WIN_NET's answer, its first byte
+NR_OK           equ     0
+NR_BAD          equ     4               ; not a request this is
+NR_HAVE         equ     3               ; there is such a link already (or it is still closing)
+NR_NOTHING      equ     5               ; "as the command line said": it said nothing
+NR_NONE         equ     6               ; stop: there is no such link
+WM_QUERYEND     equ     0011h
+WM_ENDSESSION   equ     0016h
+WH_CALLWNDPROC  equ     4
 
 ; the buffer Windows Sockets is given (ours, with a selector, as cap_buf's)
 WL_BYTES        equ     8000h
@@ -88,7 +104,7 @@ WL_NAMEW        equ     8               ; the name is being looked up: the answe
 WL_NAMEC        equ     9               ; ... the name server is being connected to
 
 NET_ID          equ     0C0DFh          ; Windows 3.1: our message's wParam
-WS_N            equ     14
+WS_N            equ     15
 WS_Startup      equ     0
 WS_socket       equ     1
 WS_ioctl        equ     2
@@ -103,6 +119,7 @@ WS_close        equ     10
 WS_error        equ     11
 WS_setopt       equ     12
 WS_sockname     equ     13
+WS_cleanup      equ     14
 
 ws      macro   fn
         mov     eax, fn
@@ -120,7 +137,7 @@ apushw  macro   var
 ;----------------------------------------------------------------------
 _LDATA  segment
 
-ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 6
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 6, 116
 ws_dll          db      'WINSOCK.DLL', 0
 rg_tcp          db      'System\CurrentControlSet\Services\VxD\MSTCP', 0
 rg_ns           db      'NameServer', 0
@@ -185,6 +202,16 @@ wl_task         dd      0                       ; ... the program whose time is 
 wl_cb31         dd      0                       ; ... net_cb as a program sees it
 wl_askt         dd      0                       ; ... when its time was asked for
 wl_31           db      0                       ; this is Windows 3.1
+wl_rt           db      0                       ; the link was asked for by a command (OP_WIN_NET)
+wl_shutq        db      0                       ; 1: everything is to be closed at the next look, and the link is off
+wl_ending       db      0                       ; Windows 3.1: Windows was asked to end (wl_q31)
+wl_savedok      db      0
+wl_inq          db      0                       ; inside wl_q31
+                align   4
+wl_hk31         dd      0                       ; Windows 3.1: the hook on the borrowed program's messages
+wl_hkcb         dd      0                       ; ... wl_q31 as a program sees it
+wl_rxat         dd      0                       ; when bytes last came in
+wl_saved        db      BLK_NBYTES dup (0)      ; the block's network part as the command line left it
                 align   4
 wl_ap           dd      offset wl_args+WL_ARGS  ; where the next argument goes: downwards, as a stack
 wl_args         db      WL_ARGS dup (0)
@@ -234,7 +261,16 @@ wl_init proc near
         or      esi, esi
         jz      wi_ret
         add     esi, [ebx+CB_High_Linear]
-        mov     al, [esi+BLK_NET]
+        cmp     byte ptr [esi+BLK_NRT], 0       ; a command's settings from a Windows that did not end as it
+        je      wi_0                            ; should: they went with it
+        push    edi
+        lea     edi, [esi+BLK_NFIRST]
+        mov     ecx, BLK_NBYTES
+        xor     eax, eax
+        cld
+        rep     stosb
+        pop     edi
+wi_0:   mov     al, [esi+BLK_NET]
         or      al, al
         jz      wi_ret
         mov     byte ptr wl_mode, al
@@ -260,6 +296,10 @@ wl_exit proc near
         push    esi
         mov     byte ptr wl_st, WL_OFF
         mov     byte ptr wl_mode, 0
+        mov     byte ptr wl_shutq, 0
+        call    wl_unrt
+        xor     al, al
+        call    wl_note
         mov     esi, wl_timer
         or      esi, esi
         jz      wx_1
@@ -417,7 +457,18 @@ wl_look proc near
         mov     byte ptr wl_moved, 0
         inc     wl_looks
         VxDcall VMM_Get_Cur_VM_Handle
-
+        cmp     byte ptr wl_shutq, 0            ; told to stop (OP_WIN_NET): everything closed, and off
+        je      wy_go
+        mov     al, 1
+        call    wl_shut
+        mov     byte ptr wl_shutq, 0
+        mov     byte ptr wl_st, WL_OFF
+        mov     byte ptr wl_mode, 0
+        mov     byte ptr wl_ending, 0
+        call    wl_unrt
+        mov     byte ptr wl_busy, 0
+        ret
+wy_go:
         cmp     byte ptr wl_st, WL_LOAD         ; WINSOCK.DLL, loaded
         jne     wy_0
         cmp     wl_hinst, 0
@@ -525,6 +576,7 @@ h3_got: movzx   esi, ax
         je      h3_ret
         mov     byte ptr wl_started, 0
         mov     wl_hinst, 0
+        mov     wl_hk31, 0
         mov     wl_s, 0FFFFh
         mov     wl_c, 0FFFFh
         mov     wl_u, 0FFFFh
@@ -865,27 +917,84 @@ dl_lost:
         xor     eax, eax
         ret
 dl_pull:
-        mov     ecx, wl_rxn
-        cmp     ecx, ebp
-        jbe     dl_1
-        mov     ecx, ebp
-dl_1:   mov     eax, ecx
-        or      ecx, ecx
-        jz      dl_ret
+        ; Whole frames only, as many as there is room for: the resident part
+        ; may be parsing them in what its serial link's buffer has free (a
+        ; link begun by a command has no buffer of its own there), where a
+        ; half frame cannot stay.  A frame: [AAh or ABh][type][id:2][length:2]
+        ; [payload][sum: 1 byte after AAh, 2 after ABh].  What is no frame
+        ; is dropped.
         push    esi
-        push    edi
+        push    ebx
+        push    edx
         mov     esi, wl_lin
         add     esi, WL_RX
-        rep     movsb
-        mov     ecx, wl_rxn                     ; and the rest moves down
-        sub     ecx, eax
-        mov     wl_rxn, ecx
-        mov     edi, wl_lin
-        add     edi, WL_RX
+        xor     ebx, ebx                        ; EBX = how far in, EDX = bytes handed over
+        xor     edx, edx
+dp_1:   mov     ecx, wl_rxn
+        sub     ecx, ebx
+        jbe     dp_9
+        mov     al, [esi+ebx]
+        cmp     al, 0AAh
+        je      dp_2
+        cmp     al, 0ABh
+        je      dp_2
+dp_sk:  inc     ebx
+        jmp     dp_1
+dp_2:   cmp     ecx, 6
+        jb      dp_half
+        movzx   eax, word ptr [esi+ebx+4]
+        cmp     eax, WL_RXMAX-16
+        ja      dp_sk
+        add     eax, 7
+        cmp     byte ptr [esi+ebx], 0ABh
+        jne     dp_3
+        inc     eax
+dp_3:   cmp     eax, ecx
+        ja      dp_half
+        mov     ecx, ebp
+        sub     ecx, edx
+        cmp     eax, ecx                        ; no room for it now: next time
+        ja      dp_9
+        push    esi
+        push    edi
+        add     esi, ebx
+        add     edi, edx
+        mov     ecx, eax
+        cld
         rep     movsb
         pop     edi
         pop     esi
-dl_ret: ret
+        add     edx, eax
+        add     ebx, eax
+        jmp     dp_1
+dp_half:
+        or      ebx, ebx                        ; half a frame: its rest is awaited - for three seconds,
+        jnz     dp_9                            ; then it was none (its first byte goes)
+        or      edx, edx
+        jnz     dp_9
+        VxDcall VMM_Get_System_Time
+        sub     eax, wl_rxat
+        cmp     eax, 3000
+        jb      dp_9
+        inc     ebx
+dp_9:   mov     ecx, wl_rxn                     ; what was handed over or dropped goes, the rest moves down
+        sub     ecx, ebx
+        jae     dp_a
+        xor     ecx, ecx
+dp_a:   mov     wl_rxn, ecx
+        or      ebx, ebx
+        jz      dp_b
+        push    edi
+        mov     edi, esi
+        add     esi, ebx
+        cld
+        rep     movsb
+        pop     edi
+dp_b:   mov     eax, edx
+        pop     edx
+        pop     ebx
+        pop     esi
+        ret
 dl_no:  mov     eax, -1
         ret
 do_link endp
@@ -1390,6 +1499,7 @@ st_l4a:
         jmp     st_nosock
 st_l5:  mov     byte ptr wl_started, 1
         mov     byte ptr wl_mark, 28
+        call    wl_hook31
         mov     al, WNS_DIAL
         cmp     byte ptr wl_mode, 2
         je      st_l6
@@ -1741,6 +1851,8 @@ st_u0:  mov     ecx, WL_RXMAX
         add     wl_rxn, eax
         add     wl_in, eax
         mov     byte ptr wl_moved, 1
+        VxDcall VMM_Get_System_Time
+        mov     wl_rxat, eax
         ret
 st_u5:  ws      WS_error
         cmp     ax, 10035                       ; nothing there now
@@ -1777,7 +1889,7 @@ wla_gone:
         mov     wl_c, 0FFFFh
         mov     al, WNS_NOSOCK
         call    wl_note
-        mov     eax, 30000
+        mov     eax, 120000                     ; somebody closed it, most likely by hand: not back in a moment
         call    wl_pause
         ret
 wla_0:
@@ -1837,6 +1949,459 @@ sn_none:
         mov     wl_txn, 0
 sn_ret: ret
 wl_send endp
+
+; Everything closed and Windows Sockets let go of.  In a look (or wl_q31):
+; where its calls can be made.  AL = 1: the hook on the borrowed program
+; goes too (not from inside that hook).
+wl_shut proc near
+        push    esi
+        push    edi
+        push    ebx
+        mov     bl, al
+        cmp     byte ptr wl_started, 0
+        je      sh_3
+        mov     eax, wl_c
+        cmp     eax, 0FFFFh
+        je      sh_0
+        apush   eax
+        ws      WS_close
+sh_0:   mov     eax, wl_s
+        cmp     eax, 0FFFFh
+        je      sh_1
+        apush   eax
+        ws      WS_close
+sh_1:   mov     eax, wl_u
+        cmp     eax, 0FFFFh
+        je      sh_2
+        apush   eax
+        ws      WS_close
+sh_2:   ws      WS_cleanup                      ; WSACleanup()
+sh_3:   cmp     byte ptr wl_31, 0
+        je      sh_95
+        or      bl, bl
+        jz      sh_4
+        cmp     wl_hk31, 0
+        je      sh_4
+        push    ebp
+        mov     ebp, wl_crs
+        wpushw  wl_hk31+2
+        wpushw  wl_hk31
+        w16     F_UnhookWindowsHookEx
+        pop     ebp
+        mov     wl_hk31, 0
+sh_4:   movzx   eax, word ptr wl_hinst
+        cmp     eax, 32
+        jb      sh_5
+        cmp     word ptr fn_tab[F_FreeLibrary*8+6], 0
+        je      sh_5
+        push    ebp
+        mov     ebp, wl_crs
+        VxDcall VMM_Simulate_Push               ; FreeLibrary(module)
+        w16     F_FreeLibrary
+        pop     ebp
+        jmp     sh_5
+sh_95:  movzx   eax, word ptr wl_hinst
+        cmp     eax, 32
+        jb      sh_5
+        push    eax
+        VxDcall SHELL_FreeLibrary
+        add     esp, 4
+sh_5:   mov     byte ptr wl_started, 0
+        mov     wl_hinst, 0
+        mov     wl_c, 0FFFFh
+        mov     wl_s, 0FFFFh
+        mov     wl_u, 0FFFFh
+        xor     eax, eax
+        mov     wl_rxn, eax
+        mov     wl_txn, eax
+        pop     ebx
+        pop     edi
+        pop     esi
+        ret
+wl_shut endp
+
+; A command's settings go and the command line's are back in the resident
+; part's block (after a stop, and when Windows ends).  The state it shows:
+; "stopped" if the command line asked for a link, else none.
+wl_unrt proc near
+        push    esi
+        push    edi
+        push    ecx
+        push    ebx
+        mov     byte ptr wl_rt, 0
+        mov     edi, blk_lin
+        or      edi, edi
+        jz      ur_ret
+        mov     ebx, sys_vm
+        add     edi, [ebx+CB_High_Linear]
+        cmp     byte ptr wl_savedok, 0
+        je      ur_1
+        push    edi
+        add     edi, BLK_NFIRST
+        mov     esi, offset wl_saved
+        mov     ecx, BLK_NBYTES
+        cld
+        rep     movsb
+        pop     edi
+ur_1:   mov     byte ptr [edi+BLK_NRT], 0
+        mov     dword ptr [edi+BLK_NIP], 0
+        mov     byte ptr [edi+BLK_NSTATE], 0
+        cmp     byte ptr [edi+BLK_NET], 0
+        je      ur_ret
+        mov     byte ptr [edi+BLK_NSTATE], WNS_STOPPED
+ur_ret: pop     ebx
+        pop     ecx
+        pop     edi
+        pop     esi
+        ret
+wl_unrt endp
+
+; OP_WIN_NET: the link through Windows' TCP/IP, begun and ended by a command.
+;   [0]                                   how it stands
+;   [1][0]                                begin it as the command line said (after a stop)
+;   [1][1 listen][port:2][0:4][n][pairing code][0]
+;   [1][2 connect][port:2][peer:4, 0: by name][n][pairing code][m][name]
+;   [2]                                   end it
+; -> [NR_][how: 0 none, 1 the command line's, 2 a command's][1 listen, 2 connect][state: WNS_]
+;    [Windows' error:2][this PC's address:4][port:2][peer:4]
+; A command's link lasts until it is ended or Windows is: then what the
+; command line said holds again.  EDX -> payload, ECX = its length, EDI ->
+; answer.
+do_net  proc near
+        push    esi
+        push    ebx
+        push    ebp
+        xor     ebp, ebp                        ; EBP = the answer's first byte
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      dn_bad
+        mov     ebx, sys_vm
+        add     esi, [ebx+CB_High_Linear]       ; ESI -> the resident part's block
+        or      ecx, ecx
+        jz      dn_say
+        mov     al, [edx]
+        or      al, al
+        jz      dn_say
+        cmp     al, 2
+        je      dn_stop
+        cmp     al, 1
+        jne     dn_bad
+        ; --- begin
+        cmp     ecx, 2
+        jb      dn_bad
+        cmp     byte ptr wl_shutq, 0
+        jne     dn_have
+        cmp     byte ptr wl_mode, 0
+        jne     dn_have
+        cmp     byte ptr wl_savedok, 0          ; what the command line said is kept, once
+        jne     dn_1
+        push    esi
+        push    edi
+        push    ecx
+        add     esi, BLK_NFIRST
+        mov     edi, offset wl_saved
+        mov     ecx, BLK_NBYTES
+        cld
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        mov     byte ptr wl_saved+BLK_NSTATE-BLK_NFIRST, 0
+        mov     byte ptr wl_saved+BLK_NRT-BLK_NFIRST, 0
+        mov     byte ptr wl_savedok, 1
+dn_1:   mov     al, [edx+1]
+        or      al, al
+        jnz     dn_new
+        call    wl_unrt                         ; as the command line said
+        cmp     byte ptr [esi+BLK_NET], 0
+        je      dn_nothing
+        jmp     dn_go
+dn_new: cmp     al, 2
+        ja      dn_bad
+        cmp     ecx, 9
+        jb      dn_bad
+        push    edi
+        push    ecx
+        lea     edi, [esi+BLK_NFIRST]
+        mov     ecx, BLK_NBYTES
+        xor     eax, eax
+        cld
+        rep     stosb
+        pop     ecx
+        pop     edi
+        mov     al, [edx+1]
+        mov     [esi+BLK_NET], al
+        mov     ax, [edx+2]
+        mov     [esi+BLK_NPORT], ax
+        mov     eax, [edx+4]
+        mov     [esi+BLK_NPEER], eax
+        movzx   eax, byte ptr [edx+8]           ; the pairing code
+        cmp     eax, 11
+        ja      dn_undo
+        lea     ebx, [eax+10]
+        cmp     ebx, ecx
+        ja      dn_undo
+        push    esi
+        push    edi
+        push    ecx
+        lea     edi, [esi+BLK_NID]
+        lea     esi, [edx+9]
+        mov     ecx, eax
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        movzx   eax, byte ptr [edx+ebx-1]       ; the peer's name
+        cmp     eax, 47
+        ja      dn_undo
+        push    eax
+        add     eax, ebx
+        cmp     eax, ecx
+        pop     eax
+        ja      dn_undo
+        push    esi
+        push    edi
+        push    ecx
+        lea     edi, [esi+BLK_NHOST]
+        lea     esi, [edx+ebx]
+        mov     ecx, eax
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        cmp     byte ptr [esi+BLK_NET], 2       ; connect: to whom?
+        jne     dn_2
+        cmp     dword ptr [esi+BLK_NPEER], 0
+        jne     dn_2
+        cmp     byte ptr [esi+BLK_NHOST], 0
+        je      dn_undo
+dn_2:   cmp     word ptr [esi+BLK_NPORT], 0
+        je      dn_undo
+        mov     byte ptr [esi+BLK_NRT], 1
+        mov     byte ptr wl_rt, 1
+dn_go:  mov     al, [esi+BLK_NET]
+        mov     byte ptr wl_mode, al
+        mov     ax, [esi+BLK_NPORT]
+        mov     wl_port, ax
+        mov     eax, [esi+BLK_NPEER]
+        mov     wl_peer, eax
+        mov     word ptr [esi+BLK_NERR], 0
+        mov     byte ptr wl_31, 0
+        cmp     vmm_ver, 0400h
+        jae     dn_3
+        mov     byte ptr wl_31, 1
+dn_3:   mov     byte ptr wl_ending, 0
+        mov     byte ptr wl_st, WL_LOAD
+        mov     byte ptr [esi+BLK_NSTATE], WNS_WAIT
+        mov     eax, 100
+        call    wl_arm
+        jmp     dn_say
+dn_undo:
+        call    wl_unrt
+        mov     byte ptr [esi+BLK_NSTATE], 0
+        cmp     byte ptr [esi+BLK_NET], 0
+        je      dn_bad
+        mov     byte ptr [esi+BLK_NSTATE], WNS_STOPPED
+        jmp     dn_bad
+        ; --- end
+dn_stop:
+        cmp     byte ptr wl_mode, 0
+        je      dn_none
+        mov     byte ptr wl_shutq, 1
+        cmp     byte ptr wl_st, WL_OFF          ; (nothing to close: off at once)
+        jne     dn_s1
+        mov     byte ptr wl_shutq, 0
+        mov     byte ptr wl_mode, 0
+        call    wl_unrt
+        jmp     dn_say
+dn_s1:  mov     eax, 20
+        call    wl_arm
+        jmp     dn_say
+dn_none:
+        mov     ebp, NR_NONE
+        jmp     dn_say
+dn_nothing:
+        mov     ebp, NR_NOTHING
+        jmp     dn_say
+dn_have:
+        mov     ebp, NR_HAVE
+        jmp     dn_say
+dn_bad: mov     ebp, NR_BAD
+dn_say: mov     eax, ebp
+        mov     [edi], al
+        xor     eax, eax
+        mov     [edi+1], eax
+        mov     [edi+5], eax
+        mov     [edi+9], eax
+        mov     [edi+12], eax
+        or      esi, esi
+        jz      dn_ret
+        cmp     blk_lin, 0
+        je      dn_ret
+        mov     al, 2
+        cmp     byte ptr [esi+BLK_NRT], 0
+        jne     dn_h
+        mov     al, 1
+        cmp     byte ptr [esi+BLK_NET], 0
+        jne     dn_h
+        xor     al, al
+dn_h:   mov     [edi+1], al
+        mov     al, [esi+BLK_NET]
+        mov     [edi+2], al
+        mov     al, [esi+BLK_NSTATE]
+        mov     [edi+3], al
+        mov     ax, [esi+BLK_NERR]
+        mov     [edi+4], ax
+        mov     eax, [esi+BLK_NIP]
+        mov     [edi+6], eax
+        mov     ax, [esi+BLK_NPORT]
+        mov     [edi+10], ax
+        mov     eax, [esi+BLK_NPEER]
+        mov     [edi+12], eax
+dn_ret: mov     eax, 16
+        pop     ebp
+        pop     ebx
+        pop     esi
+        ret
+do_net  endp
+
+; Windows 3.1: a hook on the messages sent to the program whose time is
+; borrowed.  When Windows is being left that program is asked first whether
+; it may end (WM_QUERYENDSESSION: Program Manager is where one leaves
+; Windows), before the program that is the TCP/IP (Trumpet's TCPMAN) is
+; asked - and that one puts a question on the screen, and holds Windows up
+; until it is answered, if a program still has its Windows Sockets open.
+; So ours are closed there and then, in that very call.  If Windows is not
+; left after all (WM_ENDSESSION says so) the link starts again.
+; In nested execution in that program's time (st_load).
+wl_hook31 proc near
+        cmp     byte ptr wl_31, 0
+        je      hk_ret
+        cmp     wl_hk31, 0
+        jne     hk_ret
+        cmp     word ptr fn_tab[F_SetWindowsHookEx*8+6], 0
+        je      hk_ret
+        cmp     word ptr fn_tab[F_CallNextHookEx*8+6], 0
+        je      hk_ret
+        cmp     wl_hkcb, 0
+        jne     hk_1
+        push    esi
+        push    edx
+        xor     edx, edx
+        mov     esi, offset wl_q31
+        VxDcall VMM_Allocate_PM_Call_Back
+        pop     edx
+        pop     esi
+        jc      hk_ret
+        mov     wl_hkcb, eax
+hk_1:   push    ebp
+        mov     ebp, wl_crs
+        wpushi  WH_CALLWNDPROC                  ; SetWindowsHookEx(kind, procedure, owner, the program)
+        wpushw  wl_hkcb+2
+        wpushw  wl_hkcb
+        wpushw  mod_sel+MOD_USER*4
+        wpushw  wl_task
+        w16     F_SetWindowsHookEx
+        pop     ebp
+        mov     wl_hk31, eax
+hk_ret: ret
+wl_hook31 endp
+
+; The hook: (code, wParam, lParam -> [lParam:4][wParam:2][message:2][window:2]).
+; EBX = the VM, EBP = its registers.
+wl_q31  proc near
+        push    0
+        movzx   eax, word ptr [ebp+CR_SS]
+        push    eax
+        push    ebx
+        VxDcall VMM_SelectorMapFlat
+        add     esp, 12
+        xor     ecx, ecx
+        cmp     eax, -1
+        je      q3_ret
+        movzx   edx, word ptr [ebp+CR_ESP]
+        lea     esi, [eax+edx]                  ; [return:4][lParam:4][wParam:2][code:2]
+        cmp     wl_hk31, 0
+        je      q3_ret
+        cmp     byte ptr wl_inq, 0
+        jne     q3_ret
+        mov     byte ptr wl_inq, 1
+        push    esi
+        test    word ptr [esi+10], 8000h
+        jnz     q3_next
+        mov     eax, [esi+4]
+        call    far_lin
+        jz      q3_next
+        movzx   edx, word ptr [eax+6]           ; the message
+        movzx   eax, word ptr [eax+4]           ; its wParam
+        cmp     edx, WM_QUERYEND
+        je      q3_ask
+        cmp     edx, WM_ENDSESSION
+        jne     q3_next
+        or      eax, eax                        ; Windows is not left after all: again in a moment
+        jnz     q3_next
+        cmp     byte ptr wl_ending, 0
+        je      q3_next
+        mov     byte ptr wl_ending, 0
+        cmp     byte ptr wl_st, WL_OFF
+        je      q3_next
+        mov     eax, 3000
+        call    wl_pause
+        jmp     q3_next
+q3_ask: cmp     byte ptr wl_st, WL_OFF
+        je      q3_next
+        cmp     byte ptr wl_ending, 0
+        jne     q3_next
+        cmp     byte ptr wl_busy, 0             ; (inside a call of ours: nothing can be closed from here)
+        jne     q3_next
+        mov     byte ptr wl_ending, 1
+        mov     byte ptr wl_busy, 1
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        push    wl_crs
+        mov     wl_crs, ebp
+        xor     al, al
+        call    wl_shut
+        pop     wl_crs
+        VxDcall VMM_End_Nest_Exec
+        mov     esi, esp
+        VxDcall VMM_Restore_Client_State
+        add     esp, CR_SIZE
+        mov     byte ptr wl_busy, 0
+        mov     eax, 60000                      ; if nothing more is heard: again after a minute
+        call    wl_pause
+        mov     al, WNS_WAIT
+        call    wl_note
+q3_next:
+        pop     esi
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        wpushw  wl_hk31+2                       ; CallNextHookEx(hook, code, wParam, lParam)
+        wpushw  wl_hk31
+        wpushw  [esi+10]
+        wpushw  [esi+8]
+        wpushw  [esi+6]
+        wpushw  [esi+4]
+        w16     F_CallNextHookEx
+        mov     ecx, eax
+        VxDcall VMM_End_Nest_Exec
+        push    ecx
+        lea     esi, [esp+4]
+        VxDcall VMM_Restore_Client_State
+        pop     ecx
+        add     esp, CR_SIZE
+        mov     byte ptr wl_inq, 0
+q3_ret: mov     [ebp+CR_EAX], cx
+        shr     ecx, 16
+        mov     [ebp+CR_EDX], cx
+        mov     eax, HOOK_ARGS
+        VxDcall VMM_Simulate_Far_Ret_N
+        ret
+wl_q31  endp
 
 ; WIN_GRAB [8] -> [status][mode][state][last call][started][looks:4][in:4][out:4]
 ;                 [lost:4][waiting in:4][waiting out:4][module:4][connection:2][listener:2]

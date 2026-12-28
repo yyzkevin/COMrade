@@ -102,6 +102,20 @@
    Windows' TCP/IP: the resident part fetches what came in on it (no payload: the bytes come
    back) and hands over what is to go out (the payload). */
 #define OP_WIN_LINK     0x2E
+/* The network link through Windows' own TCP/IP, begun and ended by a command (for a
+   COMRADE loaded without /win; with /win it is there from Windows' start):
+     [0] how it stands   [1][0] begin it as the command line said (after an end)
+     [1][1 listen][port:2][0:4][n][pairing code][0]
+     [1][2 connect][port:2][peer:4, as on the wire; 0: by name][n][pairing code][m][name]
+     [2] end it
+   -> [0 fine, 1 no Windows (or not ours to reach), 2 the network card is COMRADE's own
+       (a packet driver's link), 3 there is such a link already, 4 not a request, 5 the
+       command line asked for none, 6 there is none to end]
+      [how: 0 none, 1 the command line's, 2 a command's][1 listen, 2 connect][state: WNS_ in tsr.h]
+      [Windows' error:2][this PC's address in Windows:4][port:2][peer:4]
+   A command's link lasts until it is ended or Windows is; serial goes on beside it. */
+#define OP_WIN_NET      0x2C
+#define OP_WIN_NET_OK   0xAC
 #define OP_WIN_POKE_OK  0xA8
 #define OP_WIN_UI_OK    0xA9
 #define OP_WIN_TRIG_OK  0xAA

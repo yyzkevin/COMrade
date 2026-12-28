@@ -330,7 +330,8 @@ static void show_status( tsr_ctl __far *old )
   win_blk_t __far *w = TSR_WIN_BLK( old );
   if ( TSR_HAS_SERIAL( old ) ) { say( "  Serial       " ); say_port( old->uartBase ); say( "\n" ); }
   if ( w && w->net ) {
-    say( "  Network      left to Windows (/win): " );
+    say( w->nrt ? "  Network      through Windows, by a command (until Windows ends): "
+                : "  Network      left to Windows (/win): " );
     if ( w->net == 1 ) say( "listens on TCP port %u there\n", w->nport );
     else {
       say( "connects to " );
@@ -346,6 +347,7 @@ static void show_status( tsr_ctl __far *old )
        : w->nstate == WNS_NOSOCK ? "Windows has no TCP/IP to use (is it installed?)"
        : w->nstate == WNS_NEED95 ? "this Windows cannot do it: it takes Windows 95"
        : w->nstate == WNS_WAIT   ? "waiting for Windows' TCP/IP"
+       : w->nstate == WNS_STOPPED ? "stopped by a command"
        : "Windows is not running (with COMRADE's device)" );
     if ( w->nstate >= WNS_NOSOCK && w->nerr ) say( " (Windows' error %u)", w->nerr );
     say( "\n" );

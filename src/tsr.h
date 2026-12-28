@@ -76,7 +76,7 @@ typedef struct {
   char      nid[ 12 ];                 /* NET_ID_MAX */
   char      nhost[ 48 ];               /* NET_HOST_MAX */
   uint8_t   ngen;                      /* one more with each connection the device has had */
-  uint8_t   rsv2;
+  uint8_t   nrt;                       /* the device: 1 = these came by a command (OP_WIN_NET), until Windows ends */
 } win_blk_t;
 
 /* win_blk.nstate */
@@ -88,6 +88,7 @@ typedef struct {
 #define WNS_DIAL      5   /* connecting, or waiting to try again */
 #define WNS_UP        6   /* connected */
 #define WNS_NONAME    7   /* the peer's name could not be looked up (tries again) */
+#define WNS_STOPPED   8   /* told to stop by a command (until told to start, or Windows starts again) */
 #pragma pack( pop )
 #ifdef __cplusplus
 extern "C" {

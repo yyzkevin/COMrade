@@ -16,6 +16,7 @@ probe.py - try COMRADE's Windows device by hand, over the agent's serial line.
     ... regs                     the display's registers
     ... wins                     Windows' top-level windows, front to back
     ... ctls HWND                what is inside window HWND (hex or decimal)
+    ... net status | listen PORT | connect HOST:PORT [id=CODE] | stop | resume    the link through Windows' TCP/IP
     ... wait SECONDS STAGE...    a trigger: stages are  window:TEXT[:CLASS]  gone:TEXT[:CLASS]  control:TEXT[:CLASS]
     ... arm SECONDS STAGE...     only set the trigger (then, say: wkeys ... events 10)
     ... trig                     the trigger's state            ... disarm
@@ -120,6 +121,22 @@ async def main(argv):
             elif c == "screen":
                 from comrade import screen
                 print(screen.render(await cm.get_screen()).text)
+            elif c == "net":
+                a = cmds.pop(0)
+                if a == "status":
+                    print("net:", await w.net_status())
+                elif a == "stop":
+                    print("net:", await w.net_stop())
+                elif a == "resume":
+                    print("net:", await w.net_start(wait_s=float(cmds.pop(0)) if cmds and cmds[0][:1].isdigit() else 8.0))
+                elif a == "listen":
+                    print("net:", await w.net_start(port=int(cmds.pop(0)), listen=True, wait_s=8.0))
+                elif a == "connect":
+                    host, _, port = cmds.pop(0).rpartition(":")
+                    code = cmds.pop(0) if cmds and cmds[0].startswith("id=") else ""
+                    print("net:", await w.net_start(port=int(port), host=host, pairing=code[3:], wait_s=15.0))
+                else:
+                    raise SystemExit("net status | listen PORT | connect HOST:PORT [id=CODE] | stop | resume")
             elif c == "wins":
                 import time
                 t0 = time.monotonic()

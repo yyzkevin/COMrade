@@ -649,3 +649,49 @@ def test_a_combination_goes_one_key_at_a_time():
         ("1e9e30b0", 2), ("1d", 0), ("01", 0), ("81", 0), ("9d", 1), ("1393", 1),
         ("1d", 0), ("e04d", 0), ("e0cd", 0), ("9d", 1), ("2a1e9eaa", 1)]
     assert b"".join(c for c, _ in windows.requests(keys, 4)) == b"".join(keys)
+
+
+def test_the_network_link_by_a_command():
+    """windows.Windows.net_start / net_stop / net_status against a device that keeps the link's state."""
+    class Dev:
+        def __init__(self, refuse=0):
+            self.refuse, self.mode, self.state, self.port, self.asked = refuse, 0, 0, 0, []
+        async def request(self, op, payload=b"", timeout=None):
+            assert op == Op.WIN_NET
+            self.asked.append(bytes(payload))
+            code = 0
+            if payload[0] == 1:
+                if self.refuse:
+                    code = self.refuse
+                elif self.mode:
+                    code = 3
+                else:
+                    self.mode, self.port = payload[1], struct.unpack_from("<H", payload, 2)[0]
+                    self.state = 1
+            elif payload[0] == 2:
+                if not self.mode:
+                    code = 6
+                else:
+                    self.mode = self.state = 0
+            elif self.state == 1:                               # asked again: Windows' TCP/IP has answered by now
+                self.state = 4 if self.mode == 1 else 6
+            ans = bytes([code, 2 if self.mode else 0, self.mode, self.state, 0, 0, 10, 0, 2, 15])
+            return Op.WIN_NET_OK, ans + struct.pack("<H", self.port) + bytes(4)
+
+    async def go():
+        dev = Dev()
+        w = windows.Windows(dev)
+        st = await w.net_start(port=2001, listen=True, wait_s=3.0)
+        assert st["state"] == "listening" and st["how"] == "command" and st["address"] == "10.0.2.15"
+        with pytest.raises(windows.WindowsError, match="already"):
+            await w.net_start(port=2002, listen=True)
+        assert (await w.net_stop())["state"] == "none"
+        with pytest.raises(windows.WindowsError, match="no link"):
+            await w.net_stop()
+        st = await w.net_start(port=2323, host="gw.example", pairing="K7P2QX", wait_s=3.0)
+        assert st["up"] and dev.asked[-2][:2] == b"\x01\x02"
+        with pytest.raises(windows.WindowsError, match="packet driver"):
+            await windows.Windows(Dev(refuse=2)).net_start(port=2001, listen=True)
+        with pytest.raises(windows.WindowsError, match="not running"):
+            await windows.Windows(Dev(refuse=1)).net_start(port=2001, listen=True)
+    asyncio.run(go())

@@ -151,7 +151,8 @@ win_nip         dd      0               ; +60 the device: this PC's address in W
 win_nid         db      12 dup (0)      ; +64 the pairing code
 win_nhost       db      48 dup (0)      ; +76 the peer's name
 win_ngen        db      0               ; +124 the device: one more with each connection it has had
-                db      0
+win_nrt         db      0               ; +125 the device: 1 = the settings above came by a command, not from
+                                        ;      our command line; they last until Windows ends
 
         public  int2f_stub_
 int2f_stub_     proc    far
@@ -188,6 +189,11 @@ int2f_stub_     endp
 win_gone        proc    near
         mov     cs:win_mode, 0
         mov     cs:win_nstate, 0
+        cmp     cs:win_nrt, 0           ; a command's settings the device did not take back (Windows
+        je      i2f_nrt                 ; ended without telling it): they end here
+        mov     cs:win_nrt, 0
+        mov     cs:win_net, 0
+i2f_nrt:
         mov     word ptr cs:win_nip, 0
         mov     word ptr cs:win_nip+2, 0
         mov     cs:win_vmm, 0

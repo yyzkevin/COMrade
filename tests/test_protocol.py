@@ -1,4 +1,5 @@
 import asyncio
+import struct
 
 import pytest
 
@@ -301,3 +302,26 @@ def test_hello_says_the_network_is_windows():
     h = p.unpack_hello(b)
     assert h["network"]["in_windows"] and h["network"]["connected"] and h["network"]["address"] == "10.0.2.15"
     assert h["network"]["port"] == 2001
+
+
+def test_win_net_codec():
+    """The link through Windows' TCP/IP, by a command: the requests' bytes and the answer."""
+    assert p.pack_win_net_state() == b"\x00" and p.pack_win_net_stop() == b"\x02"
+    assert p.pack_win_net_start() == b"\x01\x00"
+    assert p.pack_win_net_start(port=2001, listen=True) == b"\x01\x01\xd1\x07\0\0\0\0\x00\x00"
+    req = p.pack_win_net_start(port=2323, host="10.0.2.2", pairing="K7P2QX")
+    assert req == b"\x01\x02\x13\x09\x0a\x00\x02\x02\x06K7P2QX\x00"
+    req = p.pack_win_net_start(port=2323, host="syslop.ai")
+    assert req == b"\x01\x02\x13\x09\0\0\0\0\x00\x09syslop.ai"
+    for bad in (dict(port=0, listen=True), dict(port=70000, host="a"), dict(port=1, host="x" * 48),
+                dict(port=1, host="a", pairing="x" * 12), dict(port=1, host="a", listen=True)):
+        with pytest.raises(ValueError):
+            p.pack_win_net_start(**bad)
+    st = p.unpack_win_net(bytes([0, 2, 1, 4, 0, 0, 10, 0, 2, 15]) + struct.pack("<H", 2001) + bytes(4))
+    assert st["how"] == "command" and st["mode"] == "listen" and st["state"] == "listening"
+    assert st["address"] == "10.0.2.15" and st["port"] == 2001 and st["peer"] is None and not st["up"] and not st["refused"]
+    st = p.unpack_win_net(bytes([2]) + bytes(15))
+    assert st["code"] == 2 and "packet driver" in st["refused"]
+    assert p.unpack_win_net(b"\x02")["code"] == 4          # an older COMRADE.EXE: a bare status
+    with pytest.raises(p.ProtocolError):
+        p.unpack_win_net(bytes(5))

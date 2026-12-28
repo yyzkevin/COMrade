@@ -108,7 +108,8 @@ F_GetWindowTask         equ 41
 F_GetModuleHandle       equ 42
 F_GetModuleFileName     equ 43
 F_GetPrivateProfileStr  equ 44
-F_COUNT                 equ 45
+F_FreeLibrary           equ 45
+F_COUNT                 equ 46
 F_UI_FIRST              equ F_GetWindowText
 F_UI_LAST               equ F_IsWindow
 
@@ -238,6 +239,8 @@ fn_tab          label   byte                    ; module, 1 = may be missing, or
                 dw      49, 0, 0                ; GetModuleFileName
                 db      MOD_KERNEL, 1
                 dw      128, 0, 0               ; GetPrivateProfileString
+                db      MOD_KERNEL, 1
+                dw      96, 0, 0                ; FreeLibrary
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)

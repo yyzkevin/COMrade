@@ -40,6 +40,7 @@ OP_WIN_GRAB     equ 26h
 OP_WIN_UI       equ 29h
 OP_WIN_TRIG     equ 2Ah
 OP_WIN_LINK     equ 2Eh             ; from the resident part only (wnet.inc)
+OP_WIN_NET      equ 2Ch             ; the link through Windows' TCP/IP, begun and ended by a command (wnet.inc)
 OP_WIN_EVENT    equ 2Fh
 ST_OK           equ 0
 ST_BAD_ARGS     equ 4
@@ -358,6 +359,8 @@ api_proc proc near
         je      ap_event
         cmp     al, OP_WIN_LINK
         je      ap_link
+        cmp     al, OP_WIN_NET
+        je      ap_net
         ; --- files and memory (vfile.inc): a handler there answers, or
         ;     returns -1 to leave the request to the resident part
         call    vf_find
@@ -400,6 +403,9 @@ ap_event:
         call    do_event
         cmp     eax, -1
         je      ap_none
+        jmp     ap_done
+ap_net:
+        call    do_net
         jmp     ap_done
 ap_link:
         call    do_link
