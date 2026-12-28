@@ -259,6 +259,8 @@ static void usage( void )
        "  /listen PORT          accept the bridge on PORT\r\n"
        "  /connect [HOST:PORT]  connect out to the bridge (default syslop.ai:2323)\r\n"
        "  /id CODE              pairing code for Syslop's gateway (with /connect)\r\n"
+       "  /win                  with /listen or /connect: no packet driver; the connection is\r\n"
+       "                        made inside Windows 95, through Windows' own TCP/IP\r\n"
        "  /dns A.B.C.D          name server (default: DHCP's, or mTCP's)\r\n"
        "  /ip A.B.C.D [/mask M] [/gw G]   static address (default DHCP)\r\n"
        "  /pkt HEX              packet driver interrupt (default: search)\r\n"
@@ -325,7 +327,33 @@ static void show_status( tsr_ctl __far *old )
   volatile net_status __far *s = TSR_NSTAT( old );
   int      dial;
   uint32_t t0;
+  win_blk_t __far *w = TSR_WIN_BLK( old );
   if ( TSR_HAS_SERIAL( old ) ) { say( "  Serial       " ); say_port( old->uartBase ); say( "\n" ); }
+  if ( w && w->net ) {
+    say( w->nrt ? "  Network      through Windows, by a command (until Windows ends): "
+                : "  Network      left to Windows (/win): " );
+    if ( w->net == 1 ) say( "listens on TCP port %u there\n", w->nport );
+    else {
+      say( "connects to " );
+      if ( w->nhost[0] ) say( "%s", (const char __far *)w->nhost ); else say_ip( w->npeer );
+      say( ":%u from there\n", w->nport );
+    }
+    if ( w->nid[0] ) say( "  Pairing      %s\n", (const char __far *)w->nid );
+    say( "  In Windows   %s",
+         w->nstate == WNS_UP     ? "connected"
+       : w->nstate == WNS_LISTEN ? "waiting for a bridge"
+       : w->nstate == WNS_DIAL   ? "not connected, trying"
+       : w->nstate == WNS_NONAME ? "the name could not be looked up, trying again"
+       : w->nstate == WNS_NOSOCK ? "Windows has no TCP/IP to use (is it installed?)"
+       : w->nstate == WNS_NEED95 ? "this Windows cannot do it: it takes Windows 95"
+       : w->nstate == WNS_WAIT   ? "waiting for Windows' TCP/IP"
+       : w->nstate == WNS_STOPPED ? "stopped by a command"
+       : "Windows is not running (with COMRADE's device)" );
+    if ( w->nstate >= WNS_NOSOCK && w->nerr ) say( " (Windows' error %u)", w->nerr );
+    say( "\n" );
+    if ( w->nip ) { say( "  Address      " ); say_ip( w->nip ); say( "\n" ); }
+    return;
+  }
   if ( !s ) { if ( TSR_HAS_NET( old ) ) say( "  Network      on (an older copy: no details)\n" ); return; }
   dial = s->host[0] || s->peer;
   if ( dial && ( ( s->state != NETS_CONNECTED && !s->links ) || s->pair == NETP_WAITING ) ) {
@@ -546,7 +574,8 @@ int main( void )
   const char   *q;
   int           i, e;
   int           unload = 0, replace = 0, baudSet = 0, portSet = 0, nolz = 1, status = 0;
-  int           nowin = 0;
+  int           nowin = 0, netwin = 0;
+  unsigned      wbuf = 0;                          /* /win with serial: the network link's parse buffer */
   int           serial = 1, net = 0, addrSet = 0;
   unsigned      lzseg, lzparas;
   tsr_ctl __far *old;
@@ -652,6 +681,7 @@ int main( void )
     else if ( opt_is( a, "/lz", 1 ) ) nolz = 0;
     else if ( opt_is( a, "/nolz", 1 ) ) nolz = 1;        /* the old default's off switch: still taken */
     else if ( opt_is( a, "/nowin", 1 ) ) nowin = 1;
+    else if ( opt_is( a, "/win", 1 ) ) netwin = 1;
     else if ( opt_is( a, "/?", 1 ) || opt_is( a, "-h", 1 ) ) { usage( ); return 0; }
     else {
       say( "COMRADE: unknown option '%s'\n", a );
@@ -659,7 +689,16 @@ int main( void )
       return 1;
     }
   }
-  if ( net && !addrSet ) {
+  if ( netwin && !net ) {
+    say( "COMRADE: /win goes with /listen or /connect\n  (it leaves that connection to Windows' own TCP/IP)\n" );
+    return 1;
+  }
+  if ( netwin && ( addrSet || nowin ) ) {
+    say( nowin ? "COMRADE: /win and /nowin do not go together\n"
+               : "COMRADE: /ip, /mask, /gw, /dns and /pkt are for a packet driver; with /win the\n  network is Windows' own\n" );
+    return 1;
+  }
+  if ( net && !netwin && !addrSet ) {
     /* No /ip, /mask, /gw or /pkt: take them from mTCP's configuration, if
        there is one -- but not an address mTCP's DHCP client leased, which may
        have run out: ask DHCP afresh instead. */
@@ -681,6 +720,13 @@ int main( void )
   if ( nc.id[0] && !( net && ( nc.peer || nc.host[0] ) ) ) {
     say( "COMRADE: /id goes with /connect\n  (it is the pairing code for the gateway COMRADE connects to)\n" );
     return 1;
+  }
+  if ( netwin ) {
+    /* The network left to Windows: no packet driver, no stack of ours.  The
+       settings stay with the resident part (win_blk), and COMRADE's device
+       makes the connection through Windows' TCP/IP once Windows runs. */
+    serial = portSet;
+    net = 0;
   }
   if ( net ) {
     serial = portSet;                             /* serial too only if asked */
@@ -744,7 +790,14 @@ int main( void )
     return 1;
   }
 
-  if ( old && !replace && !net && !TSR_HAS_NET( old ) && TSR_HAS_SERIAL( old )
+  if ( netwin ) {
+    const char __far *me = own_path( psp );
+    if ( !me || !has_device( me ) ) {
+      say( "COMRADE: /win needs COMRADE's Windows device, and this file has none.\n" );
+      return 1;
+    }
+  }
+  if ( old && !replace && !net && !netwin && !TSR_HAS_NET( old ) && TSR_HAS_SERIAL( old )
        && old->uartBase == base && old->uartIrq == irq ) {
     if ( tsr_rearm( old, divisor ) )
       say( "Warning: INT %02Xh was hooked by another program after COMRADE.\n", old->uartVec );
@@ -766,6 +819,14 @@ int main( void )
   keep = !net ? dgroup( ) + ( _STACKLOW + 15u ) / 16u
        : serial ? net_end_seg( ) + ( NET_WS_BYTES + 15u ) / 16u
        : net_end_seg( );
+  if ( netwin && serial ) {
+    /* With serial too, the network link's parse buffer is the startup stack
+       (dead once resident), kept as far as it is needed. */
+    unsigned long st = (unsigned long)dgroup( ) * 16UL + _STACKLOW;
+    unsigned long pd = (unsigned long)net_pad_seg( ) * 16UL;
+    wbuf = pd - st > 2048UL ? 2048u : (unsigned)( pd - st );
+    keep = dgroup( ) + ( _STACKLOW + wbuf + 15u ) / 16u;
+  }
 
   if ( net ) {
     nm.txf = (uint8_t __far *)MK_FP( net_pad_seg( ), 0 );
@@ -817,6 +878,15 @@ int main( void )
     if ( me && has_device( me ) ) {
       win_install( me, serial ? base : 0, psp );
       say( "COMRADE: stays reachable in Windows (386 enhanced mode).\n" );
+      if ( netwin ) {
+        unsigned k;
+        win_blk.net   = ( nc.peer || nc.host[0] ) ? 2 : 1;
+        win_blk.nport = nc.port;
+        win_blk.npeer = nc.peer;
+        for ( k = 0; k < sizeof( win_blk.nid ); k++ ) win_blk.nid[ k ] = nc.id[ k ];
+        for ( k = 0; k < sizeof( win_blk.nhost ); k++ ) win_blk.nhost[ k ] = nc.host[ k ];
+        g_net_win = 1;
+      }
     }
   }
 
@@ -873,6 +943,14 @@ int main( void )
        nolz ? "" : ", compressing replies" );
   if ( serial && !net ) say( " Listening on %Xh IRQ %d.", base, irq );
   say( "\n" );
+  if ( netwin ) {
+    say( "  Network left to Windows: once Windows 95 runs with its TCP/IP, COMRADE\n" );
+    if ( nc.host[0] ) say( "  connects to %s:%u from there", nc.host, nc.port );
+    else if ( nc.peer ) { say( "  connects to " ); say_ip( nc.peer ); say( ":%u from there", nc.port ); }
+    else say( "  listens on TCP port %u there", nc.port );
+    say( nc.id[0] ? " (pairing code %s).\n" : ".\n", nc.id );
+    if ( !serial ) say( "  Nothing reaches this PC before that: no serial line was asked for.\n" );
+  }
   if ( net ) {
     if ( nc.host[0] ) say( "  Connecting to %s:%u\n", nc.host, nc.port );
     else if ( nc.peer ) { say( "  Connecting to " ); say_ip( nc.peer ); say( ":%u\n", nc.port ); }
@@ -908,6 +986,14 @@ int main( void )
       resident_set_net_inbuf( p, n );
     }
     net_start( );
+  }
+  if ( netwin ) {
+    if ( serial ) resident_set_net_inbuf( (uint8_t __far *)MK_FP( dgroup( ), _STACKLOW ), wbuf );
+    else {
+      unsigned n;
+      uint8_t __far *p = resident_serial_inbuf( &n );   /* idle without serial */
+      resident_set_net_inbuf( p, n );
+    }
   }
   dos_keep( paras );
   return 0;   /* not reached */

@@ -40,7 +40,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
@@ -526,7 +526,8 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
 
 # Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
 _SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
-                           "mouse_move", "mouse_click", "windows_list", "window_controls", "window_wait", "script_run"})
+                           "mouse_move", "mouse_click", "windows_list", "window_controls", "window_wait", "script_run",
+                           "windows_network"})
 
 
 async def _windows(m: Machine) -> None:
@@ -1380,6 +1381,53 @@ async def window_wait(
         return await eng._poll(stages, seconds)
     except script_mod._Stuck as exc:
         raise RuntimeError(exc.why) from exc
+
+
+@mcp.tool(name="windows_network",
+          description="The network link through Windows' own TCP/IP, for a machine whose COMRADE was loaded without it "
+                      "(on its serial line, say): status tells how it stands; listen has COMRADE's device wait on a TCP "
+                      "port in Windows for a bridge on the same network; connect has it dial out to host:port (a bridge "
+                      "that listens, or a gateway, with its pairing code); stop ends it; resume begins it again as "
+                      "COMRADE's command line said (/win) after a stop. Use it when Windows 95 (or Windows 3.1 with a "
+                      "WINSOCK.DLL, Trumpet's for one) has working TCP/IP and the serial line is too slow for the work: "
+                      "pictures and files are several times faster over it. Nothing switches by itself: the link this "
+                      "request came over stays, the new one is one more route to the same machine, and it lasts only "
+                      "until it is stopped or Windows ends. Not for a machine whose COMRADE has the network card itself "
+                      "(a packet driver's link is there in Windows already).")
+@_box_op()
+async def windows_network(
+        action: Annotated[Literal["status", "listen", "connect", "stop", "resume"], Field(description="What to do")] = "status",
+        port: Annotated[int, Field(description="listen: the port to wait on. connect: the port to dial")] = 0,
+        host: Annotated[str, Field(description="connect: the bridge's or gateway's address or name")] = "",
+        pairing: Annotated[str, Field(description="connect: a gateway's pairing code, if it wants one")] = "",
+        machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "net_status", "net_start", "net_stop")
+    try:
+        if action == "status":
+            st = await w.net_status()
+        elif action == "stop":
+            st = await w.net_stop()
+        elif action == "resume":
+            st = await w.net_start(wait_s=8.0)
+        elif action == "listen":
+            st = await w.net_start(port=port, listen=True, wait_s=8.0)
+        else:
+            st = await w.net_start(port=port, host=host, pairing=pairing, wait_s=15.0)
+    except (windows_mod.WindowsError, ValueError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    out = {"link": st["how"], "state": st["state"]}
+    if st.get("code"):
+        out["refused"] = st["refused"]
+    for k in ("mode", "address", "port", "peer"):
+        if st.get(k):
+            out[k] = st[k]
+    if st.get("error"):
+        out["windows_error"] = st["error"]
+    if st["state_code"] == 4 and st.get("address"):
+        out["next"] = f"connect a bridge to {st['address']}:{st['port']} (machine_add with tcp:{st['address']}:{st['port']})"
+    elif st["state_code"] == 4:
+        out["next"] = f"connect a bridge to this PC's address in Windows, port {st['port']}"
+    return out
 
 
 @mcp.tool(name="script_run",

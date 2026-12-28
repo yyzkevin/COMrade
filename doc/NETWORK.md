@@ -164,6 +164,40 @@ Found on the PC110: the gateway there (192.168.1.1, MAC 02:12:34:56:78:9A, the P
 ARP with the target IP byte-swapped (`64 01 a8 c0` for 192.168.1.100). COMRADE now takes the reply it asked for
 regardless; mTCP never checked that field. Worth fixing in the Pico firmware.
 
+## The network inside Windows, without a packet driver (`/win`)
+
+(Windows 95, and Windows 3.1 with a `WINSOCK.DLL` such as Trumpet Winsock's: doc/WINDOWS.md has how each is reached.)
+
+`COMRADE /connect syslop.ai:2323 /ID K7P2QX /win` (or `/listen PORT /win`): nothing is done in DOS; COMRADE's device
+makes the connection through Windows' own TCP/IP when Windows 95 runs, sends the same pairing line on every
+connection that comes up, and carries the same byte stream. For a PC whose network card Windows drives. Details,
+limits and what was run: doc/WINDOWS.md, "The network left to Windows".
+
+### The same, begun later by a command
+
+A COMRADE loaded without `/win` (serial alone, say) can be told while Windows runs to open that link: request
+WIN_NET (doc/PROTOCOL.md), the bridge's `windows_network` tool, `tests/win/probe.py ... net listen 2001` or
+`net connect HOST:PORT id=CODE`, `net stop`, `net status`. Rules, as Kevin set them: nothing switches by itself; the
+link lasts until it is stopped or Windows ends, and then the command line holds again; the serial line stays up
+beside it; a COMRADE that has the network card itself (a packet driver's link) refuses, since Windows cannot have the
+card as well.
+
+How the bridge picks the new route up. A machine is given both endpoints joined with `+` (comrade/routes.py: requests
+go over the network while it answers, and fall back to the serial line):
+
+- COMRADE told to connect out (`windows_network connect`, host = the bridge's address, port 2001): the machine is
+  `serial:/dev/ttyUSB0@115200+listen:2001`. The listening route is simply not there until the command is given, and
+  the serial line carries everything until then, the command itself included.
+- COMRADE told to listen (`windows_network listen`, port 2001): the answer names the PC's address in Windows once a
+  connection has shown it (ask Windows, or `status`, for it before that); the machine is
+  `serial:/dev/ttyUSB0@115200+tcp:ADDRESS:2001`, added with `machine_add` (or given from the start, if the address
+  is known: the route stays down until the PC listens).
+- Through Syslop's gateway: `windows_network connect` with host `syslop.ai`, port 2323 and the session's pairing
+  code; the gateway hands the connection to the session as it does for `/connect ... /id`.
+
+The resident part has no parse buffer for a link it was not loaded for, so the device hands it whole frames only and
+they are parsed in what the serial link's buffer has free at that moment: the resident part is no bigger for this.
+
 ## Notes
 - Plain TCP, no TLS (DOS can't): users are told; the pairing code is the only key, and it dies with the session.
 - COMRADE and mTCP programs can't share the packet driver's IP and ARP types at once: unload COMRADE (or use its

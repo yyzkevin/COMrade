@@ -88,6 +88,8 @@ frame and one brief DOS-safe window.
 | 0x28 | WIN_POKE    | host→DOS | WIN_POKE_OK |
 | 0x29 | WIN_UI      | host→DOS | WIN_UI_OK |
 | 0x2A | WIN_TRIG    | host→DOS | WIN_TRIG_OK |
+| 0x2C | WIN_NET     | host→DOS | WIN_NET_OK (0xAC) |
+| 0x2E | (WIN_LINK) | agent↔device, never on the wire (answered with an error if it comes in on a link) | |
 | 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
@@ -133,7 +135,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
   bridges stop reading at `machine`; an older agent ends there). flags: 1 the
   network code is in this build, 2 the network link is on, 4 the serial link is
-  on, 8 TCP connected, 16 a pairing code (`/ID`) set. `ip` is ours, `peer` the
+  on, 8 TCP connected, 16 a pairing code (`/ID`) set, 32 the network link is
+  not the agent's own but Windows' (`/win`: its device there keeps the
+  connection through Windows' TCP/IP; `ip` is Windows' address then, known
+  once there is a connection; the bridge's `network.in_windows`). `ip` is ours, `peer` the
   address `/connect` dials (0 while listening, or before a host name is looked
   up), `port` ours (`/listen`) or the peer's. The bridge shows them as
   `hello["network"]` and `hello["serial"]`.
@@ -282,6 +287,27 @@ WIN_INFO's flag 10h is clear).
   1 it fired, 2 its time ran out. The other fields are WIN_TRIG state's. It goes out on the link the last request
   came in on. Should the agent be busy when the device has it, the device offers it again every 250 ms, for 20
   seconds; the trigger's state tells the same afterwards.
+
+- **WIN_NET** (0x2C) the network link through Windows' own TCP/IP, begun and ended by a command: for a COMRADE that
+  was loaded without `/win`. The device then makes the connection as `/win` has it make it from Windows' start. It
+  lasts until it is ended or Windows is (then what the command line said holds again); the link the request came in
+  on is left as it is.
+  - `0` how it stands. `2` end it. `1 | 0` begin it as the command line said (after an end).
+  - `1 | 1 | port:2 | 0:4 | n:1 | pairing code | 0` listen on the port.
+  - `1 | 2 | port:2 | peer:4 | n:1 | pairing code | m:1 | name` connect: `peer` as its four bytes go on the wire, or 0
+    and a host name (47 bytes at most), looked up in Windows. A pairing code is 11 bytes at most.
+  - → WIN_NET_OK: `code:1 | how:1 | mode:1 | state:1 | error:2 | address:4 | port:2 | peer:4`.
+    code: 0 fine; 1 Windows is not running with the device (the agent itself answers so); 2 the network card is
+    COMRADE's own, a packet driver's link (the agent answers so); 3 there is such a link already, or one is still
+    closing; 4 not a request the device knows (a port of 0, nobody to connect to, a code or name too long); 5 "as
+    the command line said", and it asked for none; 6 there is none to end.
+    how: 0 none, 1 the command line's (`/win`), 2 a command's. mode: 1 listen, 2 connect.
+    state: 0 none, 1 waiting for Windows' TCP/IP, 2 this Windows cannot do it, 3 Windows has no TCP/IP to use (no
+    `WINSOCK.DLL`, or it would not start; looked for again every 30 s), 4 listening, 5 connecting, 6 connected, 7
+    the name could not be looked up, 8 stopped by a command (a `/win` link; it comes back with `1 | 0`, or when
+    Windows starts again). error: Windows Sockets' last error number. address: this PC's in Windows, once a
+    connection has shown it.
+  - An older COMRADE.EXE answers ERROR with BAD_ARGS.
 
 ## Console capture cursor model
 

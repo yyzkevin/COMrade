@@ -7,7 +7,8 @@
    before int29_stub and int28_stub (isr.asm).  A new COMRADE follows the
    current INT 29h / INT 28h vector back to them. */
 #define TSR_SIG      "COMRADE1"
-#define TSR_CTL_VER  5               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows; 5 the card's line */
+#define TSR_CTL_VER  6               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows; 5 the card's line;
+                                        6 the network left to Windows (win_blk's last fields) */
 
 typedef void ( __interrupt __far *TSRVEC )( );
 
@@ -65,7 +66,29 @@ typedef struct {
   uint16_t  uartBase;                  /* the serial link's UART, 0: none */
   uint32_t  note;                      /* the device's notes on freeing that port (comvxd.asm, free_port) */
   void ( __far *evt )( void );         /* the device calls this when it has an event to send (isr.asm, win_event_stub) */
+  /* the network left to Windows (/win) */
+  uint8_t   net;                       /* 0 not asked for, 1 listen, 2 connect */
+  uint8_t   nstate;                    /* the device's word on its link (WNS_), 0 while Windows is not running */
+  uint16_t  nport;
+  uint32_t  npeer;                     /* 0: by name (nhost) */
+  uint16_t  nerr;                      /* Windows' last error number on it */
+  uint32_t  nip;                       /* this PC's address in Windows */
+  char      nid[ 12 ];                 /* NET_ID_MAX */
+  char      nhost[ 48 ];               /* NET_HOST_MAX */
+  uint8_t   ngen;                      /* one more with each connection the device has had */
+  uint8_t   nrt;                       /* the device: 1 = these came by a command (OP_WIN_NET), until Windows ends */
 } win_blk_t;
+
+/* win_blk.nstate */
+#define WNS_NONE      0   /* Windows is not running (or the device is not there) */
+#define WNS_WAIT      1   /* Windows is starting: its TCP/IP has not been asked yet */
+#define WNS_NEED95    2   /* this Windows cannot do it (it takes Windows 95) */
+#define WNS_NOSOCK    3   /* Windows has no TCP/IP (no WINSOCK.DLL, or it would not start) */
+#define WNS_LISTEN    4   /* listening on the port */
+#define WNS_DIAL      5   /* connecting, or waiting to try again */
+#define WNS_UP        6   /* connected */
+#define WNS_NONAME    7   /* the peer's name could not be looked up (tries again) */
+#define WNS_STOPPED   8   /* told to stop by a command (until told to start, or Windows starts again) */
 #pragma pack( pop )
 #ifdef __cplusplus
 extern "C" {
@@ -77,6 +100,10 @@ extern win_blk_t __far win_blk;
 
 #define TSR_NIC_VEC( c )     ( (c)->ver >= 5 && (c)->net ? (c)->nicVec : 0 )
 #define TSR_HAS_WIN( c )     ( (c)->ver >= 4 && (c)->isr2f )
+/* The resident copy's block for Windows: at the same place in its code segment as in ours
+   (version 6 on: the same layout). */
+#define TSR_WIN_BLK( c )     ( (c)->ver >= 6 && (c)->isr2f \
+                               ? (win_blk_t __far *)MK_FP( FP_SEG( (c)->isr2f ), FP_OFF( &win_blk ) ) : (win_blk_t __far *)0 )
 
 /* Hook INT 2Fh, to have Windows load the device in `file` (our own EXE) when
    it starts in 386 enhanced mode.  uartBase: the serial link's UART (0: no

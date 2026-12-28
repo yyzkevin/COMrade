@@ -57,7 +57,10 @@ typedef struct { uint8_t __far *buf; unsigned len, cap; } linkbuf;
 static linkbuf  g_lb[ 2 ] = { { 0, 0, INBUF_SZ }, { 0, 0, 0 } };
 static uint8_t  g_link = LINK_SERIAL;            /* where the current reply goes */
 static uint8_t  g_evt_link = LINK_SERIAL;        /* where an event goes: the link its trigger was set on */
-uint8_t         g_serial_on = 0, g_net_on = 0;
+uint8_t         g_serial_on = 0, g_net_on = 0, g_net_win = 0;
+/* The network link is Windows' and the device keeps it: asked for on the
+   command line (/win), or by a command while Windows runs (OP_WIN_NET). */
+#define NET_WIN( )  ( g_net_win || win_blk.nrt )
 volatile uint8_t g_core_busy = 0;
 static uint8_t *cbuf = 0;                        /* LZSS output scratch, OUTBUF_SZ; 0 = off */
 static uint8_t far *inDosPtr = (uint8_t far *)0;
@@ -109,6 +112,8 @@ static uint16_t crc16( const uint8_t *p, unsigned n )
   return crc;
 }
 
+static void win_tx( unsigned n );
+
 static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
 {
   unsigned i;
@@ -131,7 +136,7 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   crc = crc16( outbuf + 1, 5 + plen );             /* op..payload */
   outbuf[ 6 + plen ] = (uint8_t)( crc & 0xFF );    /* CRC-16 LE trailer */
   outbuf[ 7 + plen ] = (uint8_t)( crc >> 8 );
-  if ( g_link == LINK_NET ) net_tx( outbuf, 8 + plen );
+  if ( g_link == LINK_NET ) { if ( NET_WIN( ) ) win_tx( 8 + plen ); else net_tx( outbuf, 8 + plen ); }
   else if ( g_serial_on ) serial_tx( outbuf, 8 + plen );
 }
 
@@ -178,6 +183,13 @@ static void send_hello( unsigned reqId )
     wr16( p + 9, net_port( ) );
     if ( net_connected( ) ) p[0] |= 8;
     if ( net_paired( ) )    p[0] |= 16;
+  }
+  if ( NET_WIN( ) ) {                            /* 32: the network link is Windows', kept by the device */
+    p[0] |= 2 | 32;
+    *(uint32_t *)( p + 1 ) = win_blk.nip;
+    *(uint32_t *)( p + 5 ) = win_blk.npeer;
+    wr16( p + 9, win_blk.nport );
+    if ( win_blk.nstate == WNS_UP ) p[0] |= 8;
   }
   /* Then Windows: 0 none, 1 standard mode, 2 386 enhanced; and its VMM
      version (030Ah, 0400h) when our device is loaded and answering there. */
@@ -409,11 +421,65 @@ static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
   return 1;
 }
 
-/* The device has an event: ask it for the payload (it answers OP_WIN_EVENT
-   with the event's frame type) and send that with reqId 0, on the link the
-   trigger was set on (handle() notes it).  With the core lock held (serial.cpp, win_event). */
+/* The network left to Windows (/win): a frame for that link goes to the
+   device, which sends it on the connection it keeps there. */
+static void win_tx( unsigned n )
+{
+  g_vxd.op   = OP_WIN_LINK;
+  g_vxd.plen = n;
+  g_vxd.in   = outbuf;
+  g_vxd.out  = outbuf;
+  g_vxd.cap  = 64;
+  g_vxd.rop  = 0;
+  g_vxd.rlen = 0;
+  vxd_call( &g_vxd );
+}
+
+static void parse_frames( uint8_t link );
+
+/* The device's call (isr.asm, win_event_stub), with the core lock held.
+   What came in on its own connection (/win) is fetched and answered as on
+   any link.  Then its event, if it has one: it answers OP_WIN_EVENT with the
+   event's frame type, and that is sent with reqId 0 on the link the trigger
+   was set on (handle() notes it). */
 void resident_event( void )
 {
+  /* (Only while DOS can be called: a file request that had to wait for DOS's
+     idle call would wait long in Windows' own VM, which hardly makes one.
+     What came in stays with the device till then; it calls again in a moment.) */
+  if ( NET_WIN( ) && !g_net_on && file_safe_now( ) && !g_pend_op ) {
+    static uint8_t gen = 0;
+    linkbuf *lb = &g_lb[ LINK_NET ];
+    /* A link begun by a command has no parse buffer of its own here (this
+       copy was loaded for serial alone).  The device hands over whole frames
+       only, so they are parsed in what the serial link's buffer has free
+       right now; nothing of them stays there.  (We hold the core lock: the
+       serial link does not move meanwhile.) */
+    uint8_t lent = 0;
+    if ( !lb->cap ) {
+      linkbuf *sb = &g_lb[ LINK_SERIAL ];
+      if ( sb->cap - sb->len < 128 ) goto no_room;
+      lb->buf = sb->buf + sb->len;
+      lb->cap = sb->cap - sb->len;
+      lb->len = 0;
+      lent = 1;
+    }
+    if ( gen != win_blk.ngen ) { gen = win_blk.ngen; lb->len = 0; }   /* a new connection: not the old one's half frame */
+    if ( lb->cap - lb->len < 64 ) lb->len = 0;     /* full of what is no frame: start over */
+    g_vxd.op   = OP_WIN_LINK;
+    g_vxd.plen = 0;
+    g_vxd.in   = lb->buf;
+    g_vxd.out  = lb->buf + lb->len;
+    g_vxd.cap  = lb->cap - lb->len;
+    g_vxd.rop  = 0;
+    g_vxd.rlen = 0;
+    if ( vxd_call( &g_vxd ) && g_vxd.rop && g_vxd.rlen && g_vxd.rlen <= g_vxd.cap ) {
+      lb->len += g_vxd.rlen;
+      parse_frames( LINK_NET );
+    }
+    if ( lent ) { lb->buf = 0; lb->cap = 0; lb->len = 0; }
+  }
+no_room:
   g_link = g_evt_link;
   vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
 }
@@ -425,6 +491,18 @@ void resident_event( void )
 static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
   if ( op == OP_WIN_TRIG && plen && p[0] == 0 ) g_evt_link = g_link;   /* arming: its event comes back this way */
+  if ( op == OP_WIN_LINK ) { send_error( reqId, ST_BAD_ARGS ); return; }    /* ours and the device's alone */
+  if ( op == OP_WIN_NET ) {
+    /* The link through Windows' TCP/IP, by a command: the device's to do.
+       Not while the network card is ours (a packet driver's link), and
+       there is nobody to do it without Windows. */
+    uint8_t why = g_net_on && plen && p[0] == 1 ? 2 : 0;
+    if ( !why && vxd_pass( op, reqId, p, plen ) ) return;
+    memset( outbuf + 6, 0, 16 );
+    outbuf[6] = why ? why : 1;
+    send_payload( OP_WIN_NET_OK, reqId, 16 );
+    return;
+  }
   if ( vxd_pass( op, reqId, p, plen ) ) return;
   switch ( op ) {
     case OP_PING:       send_hello( reqId );        break;   /* PING -> HELLO probe */

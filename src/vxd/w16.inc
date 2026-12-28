@@ -99,7 +99,17 @@ F_GetParent             equ 32
 F_IsWindow              equ 33
 F_GetForegroundWindow   equ 34          ; Windows 95 only
 F_SendMessage           equ 35          ; for a field's own text (wui.inc); a list is made without it
-F_COUNT                 equ 36
+F_LoadLibrary           equ 36          ; for the network left to Windows 3.1 (wnet.inc)
+F_GetProcAddress        equ 37
+F_SetErrorMode          equ 38
+F_IsTask                equ 39
+F_FindWindow            equ 40
+F_GetWindowTask         equ 41
+F_GetModuleHandle       equ 42
+F_GetModuleFileName     equ 43
+F_GetPrivateProfileStr  equ 44
+F_FreeLibrary           equ 45
+F_COUNT                 equ 46
 F_UI_FIRST              equ F_GetWindowText
 F_UI_LAST               equ F_IsWindow
 
@@ -211,6 +221,26 @@ fn_tab          label   byte                    ; module, 1 = may be missing, or
                 dw      608, 0, 0               ; GetForegroundWindow
                 db      MOD_USER, 1
                 dw      111, 0, 0               ; SendMessage
+                db      MOD_KERNEL, 1
+                dw      95, 0, 0                ; LoadLibrary
+                db      MOD_KERNEL, 1
+                dw      50, 0, 0                ; GetProcAddress
+                db      MOD_KERNEL, 1
+                dw      107, 0, 0               ; SetErrorMode
+                db      MOD_KERNEL, 1
+                dw      320, 0, 0               ; IsTask
+                db      MOD_USER, 1
+                dw      50, 0, 0                ; FindWindow
+                db      MOD_USER, 1
+                dw      224, 0, 0               ; GetWindowTask
+                db      MOD_KERNEL, 1
+                dw      47, 0, 0                ; GetModuleHandle
+                db      MOD_KERNEL, 1
+                dw      49, 0, 0                ; GetModuleFileName
+                db      MOD_KERNEL, 1
+                dw      128, 0, 0               ; GetPrivateProfileString
+                db      MOD_KERNEL, 1
+                dw      96, 0, 0                ; FreeLibrary
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)
@@ -698,6 +728,8 @@ do_grab proc near
         je      dg_rows
         cmp     al, 9
         je      dg_dbg
+        cmp     al, 8
+        je      wl_dbg                          ; (wnet.inc) how the network link in Windows stands
         jmp     bad_args
 
 dg_take:                                        ; [0] -> [status]
@@ -854,13 +886,14 @@ ep_0:   mov     grab_err, 1
         VxDcall VMM_Allocate_PM_Call_Back
         jc      ep_fail
         mov     pm_cb, eax
-ep_1:   sub     esp, CR_SIZE
+ep_1:   call    wl_mem                          ; (room for a name a program can read; without it the
+                                                ;  running program is taken)
+        sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
         mov     grab_err, 3
-        w16     F_GetCurrentTask
-        movzx   esi, ax
+        call    w31_host                        ; (wnet.inc: Program Manager if it is there)
         or      esi, esi
         jz      ep_2
         mov     grab_err, 4
