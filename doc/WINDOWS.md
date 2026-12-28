@@ -38,8 +38,8 @@ is changed. When Windows ends, the resident part answers for itself again.
   dialog). A trigger of two stages (the Open dialog, then its Cancel button) fired about 0.6 s after it was armed
   and the keys typed, and the event was at the bridge 5 to 20 ms after the device fired it, with nothing asked
   meanwhile; a trigger whose window never comes says so when its time is up (3.00 s asked, the event at 3.00 s on
-  3.1 and 3.13 s on 95). A dialog opened and closed again by keys sent in one go was seen 12 times of 12 on
-  Windows 95 and 17 of 18 on Windows 3.1 (the one miss is not explained). Leaving Windows with a trigger armed
+  3.1 and 3.13 s on 95). A dialog opened and closed again by keys sent in one go (gone before any look could
+  see it) was seen every time on both, by the hook itself: 12 of 12 on Windows 95, 14 of 14 on Windows 3.1. Leaving Windows with a trigger armed
   (3.1: to DOS and `win` again; 95: MS-DOS mode and `exit`) leaves the resident part answering and the device
   back afterwards with no trigger; a DOS box is found by a trigger on its title, takes keys with requests right
   behind them, and Windows' windows are still listed while it has the keyboard.
