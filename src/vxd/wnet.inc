@@ -1500,12 +1500,11 @@ st_l4a:
 st_l5:  mov     byte ptr wl_started, 1
         mov     byte ptr wl_mark, 28
         call    wl_hook31
+        cmp     byte ptr wl_mode, 2             ; (listening is said once the socket listens, st_sock: a
+        jne     st_l6                           ; bridge told so a moment early was refused)
         mov     al, WNS_DIAL
-        cmp     byte ptr wl_mode, 2
-        je      st_l6
-        mov     al, WNS_LISTEN
-st_l6:  call    wl_note
-        mov     byte ptr wl_st, WL_SOCK
+        call    wl_note
+st_l6:  mov     byte ptr wl_st, WL_SOCK
         ret
 st_later:
         mov     eax, 2000

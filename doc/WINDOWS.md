@@ -197,12 +197,21 @@ ends, so does the link. Which of the two ways a PC uses is what its command line
   `DispatchMessage` calls it, and from inside that call `WINSOCK.DLL`'s entries are called by nested execution. Windows
   Sockets wants its calls from one and the same program, so it is always Program Manager (found by its window's class;
   the running program only if there is none); if that program ends, another is taken and the link starts over.
-  - The link moves only while that program takes its messages: while it waits on another program (Trumpet's "Closing
-    Trumpet Winsock may cause instability... Do you really want to do this?" when Windows is being left with the link
-    up: someone has to answer Yes) the link stands still, and the serial line goes on.
+  - The link moves only while that program takes its messages; the serial line goes on regardless.
+  - Leaving Windows with the link up. Trumpet's TCPMAN asks "Closing Trumpet Winsock may cause instability... Do you
+    really want to do this?" when it is told to close while a program still has Windows Sockets open, and Windows
+    does not end until someone answers. So the device lets go first: it keeps a hook on the messages sent to the
+    program whose time it borrows (`WH_CALLWNDPROC`, that program only), and when that program is asked whether
+    Windows may end (`WM_QUERYENDSESSION`: Program Manager is asked before TCPMAN, being where one leaves Windows)
+    it closes its sockets, calls `WSACleanup` and frees the library there and then. TCPMAN then has nobody to ask
+    about. If Windows is not left after all (another program said no: `WM_ENDSESSION` with 0) the link starts again
+    three seconds later; if nothing more is heard, after a minute. Tried: File > Exit Windows 6 times, Alt+F4 5
+    times, with a bridge connected: no question, the DOS prompt, the resident part answering on serial, and the link
+    back after `win`; an exit cancelled at Notepad's "save changes?": listening again 4 s later.
   - Trumpet's TCP/IP is a program (TCPMAN). Its `WINSOCK.DLL` starts it by itself when the device loads the library, so
-    it need not be in `load=`. Closed while the link is up, the link notices (error 10093), starts over every 30 s, and
-    TCPMAN comes back with it.
+    it need not be in `load=`. Closed while the link is up (by hand, most likely), the link notices (error 10093) and
+    leaves it alone for two minutes before it starts over, which brings TCPMAN back (tried: back after 121 s). There is
+    no telling a person's closing it from its dying; a `stop` (WIN_NET) is how to keep it closed.
   - A peer's name is looked up at the name server in Trumpet's `TRUMPWSK.INI` beside its `WINSOCK.DLL` (`dns=`), or
     `SYSTEM.INI`'s `[DNS] DNSServers=` (where Microsoft's TCP/IP-32 for Windows for Workgroups is believed to keep it:
     not tried, there was no Workgroups to try it on).
@@ -223,6 +232,24 @@ ends, so does the link. Which of the two ways a PC uses is what its command line
   hardware, a real gateway, a network with delay or loss, hours of use.
 - **Known**: when a pairing code is refused the gateway's `ERROR:` line is not kept for `/S` (the packet-driver link
   keeps it); the device tries again after 30 s when it is hung up on within 10 s, else after 5 s.
+
+## The link through Windows, begun later by a command
+
+A COMRADE loaded without `/win` can be told to open the same link while Windows runs (request WIN_NET in
+doc/PROTOCOL.md; the bridge's `windows_network` tool; doc/NETWORK.md has how the bridge takes the new route up). The
+device does exactly what it does for `/win`, from the settings the request brings instead of the command line's. It
+lasts until it is stopped or Windows ends: then the resident part's block holds what the command line said again (the
+device keeps a copy and puts it back at System_Exit; the resident part clears a command's settings itself if Windows
+went without that). A `/win` link can be stopped the same way ("stopped" until it is begun again or Windows starts
+again). The resident part was not loaded with a parse buffer for such a link, so the device hands it whole frames
+only (it does so for every link through Windows now) and they are parsed in what the serial link's buffer has free.
+
+Tried on Windows 95 OSR2 and on Windows 3.1 with Trumpet Winsock, COMRADE loaded as `/COM1` alone: listen, connect
+with a pairing line (by address and by name), stop, start again; 200 requests on it and on serial beside it; pictures,
+a 20 KB file, lists, a trigger's event, keys in a DOS box with requests behind them; leaving Windows ends it and it is
+not there after `win` (or after MS-DOS mode and `exit`). Refused, each with its reason: in DOS (no Windows), with a
+packet driver's link (the card is COMRADE's), a second link while one is there, a stop with none. A Windows 3.1 with no
+`WINSOCK.DLL`: begun, and its state says Windows has no TCP/IP to use.
 
 ## Not done yet
 
