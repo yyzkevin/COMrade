@@ -69,7 +69,7 @@ du_make:                                        ; [0][what][window:2] -> [status
         cmp     ecx, 4
         jb      bad_args
         mov     al, [edx+1]
-        cmp     al, 1
+        cmp     al, 2
         ja      bad_args
         cmp     cap_busy, 0                     ; a list may be half made right now
         je      du_m1
@@ -290,6 +290,135 @@ wt_1:   mov     wi_tlen, ecx
         ret
 win_text endp
 
+; A field's text is what it holds, not a caption: GetWindowText gives nothing
+; for one in another program (Windows 95: a 32-bit program's), so the control
+; is asked itself, with SendMessage.  That waits for the program that owns it,
+; so it is done only for a list of controls that was asked for (never for the
+; trigger, never in the hook), and only for the classes below.  wi_hwnd's text
+; -> the buffer (T_OFF), ECX = wi_tlen = its length (0: none).
+WM_GETTEXT      equ     0Dh
+LB_GETCURSEL    equ     409h
+LB_GETTEXT      equ     40Ah
+LB_GETTEXTLEN   equ     40Bh
+cls_edit        db      4, 'EDIT'
+cls_combo       db      8, 'COMBOBOX'
+cls_rich        db      8, 'RICHEDIT'
+cls_list        db      7, 'LISTBOX'
+field_text proc near
+        push    esi
+        push    edx
+        mov     wi_tlen, 0
+        cmp     word ptr fn_tab[F_SendMessage*8+6], 0
+        je      ft_none
+        call    win_class
+        mov     esi, offset cls_edit
+        call    cls_is
+        jnc     ft_text
+        mov     esi, offset cls_combo
+        call    cls_is
+        jnc     ft_text
+        mov     esi, offset cls_rich
+        call    cls_is
+        jnc     ft_text
+        mov     esi, offset cls_list
+        call    cls_is
+        jc      ft_none
+        wpushw  wi_hwnd                         ; a list: the line that is chosen
+        wpushi  LB_GETCURSEL
+        wpushi  0
+        wpushi  0
+        wpushi  0
+        w16     F_SendMessage
+        cmp     ax, 0FFFFh
+        je      ft_none
+        movzx   edx, ax
+        wpushw  wi_hwnd
+        wpushi  LB_GETTEXTLEN
+        mov     eax, edx
+        VxDcall VMM_Simulate_Push
+        wpushi  0
+        wpushi  0
+        w16     F_SendMessage
+        or      eax, eax
+        jz      ft_none
+        cmp     eax, T_MAX
+        jae     ft_none
+        mov     eax, cap_lin
+        mov     byte ptr [eax+T_OFF], 0
+        wpushw  wi_hwnd
+        wpushi  LB_GETTEXT
+        mov     eax, edx
+        VxDcall VMM_Simulate_Push
+        wpushw  cap_mem
+        wpushi  T_OFF
+        w16     F_SendMessage
+        jmp     ft_len
+ft_text:
+        mov     eax, cap_lin
+        mov     byte ptr [eax+T_OFF], 0
+        wpushw  wi_hwnd                         ; SendMessage(window, WM_GETTEXT, room, where)
+        wpushi  WM_GETTEXT
+        wpushi  T_MAX
+        wpushw  cap_mem
+        wpushi  T_OFF
+        w16     F_SendMessage
+ft_len: mov     esi, cap_lin                    ; its length is counted here: what came back is not trusted,
+        add     esi, T_OFF                      ; and a text with other than letters in it (a list that keeps
+        xor     ecx, ecx                        ; numbers, not texts) is none
+ft_1:   cmp     ecx, T_MAX
+        jae     ft_2
+        mov     al, [esi+ecx]
+        or      al, al
+        jz      ft_2
+        cmp     al, 20h
+        jb      ft_none
+        inc     ecx
+        jmp     ft_1
+ft_2:   mov     wi_tlen, ecx
+        pop     edx
+        pop     esi
+        ret
+ft_none:
+        xor     ecx, ecx
+        mov     wi_tlen, ecx
+        pop     edx
+        pop     esi
+        ret
+field_text endp
+
+; Is the class in the buffer (C_OFF, wi_clen) the one at ESI ([len][capitals])?
+; Carry clear if so.
+cls_is  proc near
+        push    eax
+        push    ecx
+        push    edi
+        movzx   ecx, byte ptr [esi]
+        cmp     ecx, wi_clen
+        jne     ci_no
+        mov     edi, cap_lin
+        add     edi, C_OFF
+ci_1:   mov     al, [edi+ecx-1]
+        cmp     al, 'a'
+        jb      ci_2
+        cmp     al, 'z'
+        ja      ci_2
+        sub     al, 20h
+ci_2:   cmp     al, [esi+ecx]
+        jne     ci_no
+        dec     ecx
+        jnz     ci_1
+        pop     edi
+        pop     ecx
+        pop     eax
+        clc
+        ret
+ci_no:  pop     edi
+        pop     ecx
+        pop     eax
+        stc
+        ret
+cls_is  endp
+
 ; wi_hwnd's class -> the buffer (C_OFF), ECX = wi_clen.
 win_class proc near
         wpushw  wi_hwnd
@@ -366,7 +495,12 @@ ue_5:   mov     eax, esi
         mov     [edi+13], ax
         add     edi, 15
         call    win_text
-        mov     [edi], cl
+        or      ecx, ecx
+        jnz     ue_6
+        cmp     ui_what, 1                      ; (what 2: captions only, nothing is asked of the program)
+        jne     ue_6
+        call    field_text
+ue_6:   mov     [edi], cl
         inc     edi
         mov     esi, cap_lin
         add     esi, T_OFF

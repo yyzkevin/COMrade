@@ -393,11 +393,15 @@ class Windows:
         x, y, w, h (screen pixels), and enabled, parent (its owner, 0 if none). Dialogs are among them."""
         return await self._list(protocol.UI_TOP)
 
-    async def controls(self, hwnd: int) -> list:
+    async def controls(self, hwnd: int, fields: bool = True) -> list:
         """Every window inside window `hwnd` (a dialog's buttons, fields, lists; and what is inside those),
         each before what it holds: dicts with hwnd, id, title (its text), cls, visible, enabled, x, y, w, h
-        (screen pixels), parent. A control that shows only on another page of the dialog is not visible."""
-        return await self._list(protocol.UI_INSIDE, hwnd)
+        (screen pixels), parent. A control that shows only on another page of the dialog is not visible.
+
+        A text field's title is what is typed in it, a combo box's what it shows, a list box's the chosen
+        line: the device asks those controls themselves, which waits for the program that owns them.
+        `fields=False` asks nothing of the program (captions only): for a program that may have hung."""
+        return await self._list(protocol.UI_INSIDE if fields else protocol.UI_CAPTIONS, hwnd)
 
     async def trigger_state(self) -> dict:
         _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_state())

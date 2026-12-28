@@ -615,6 +615,7 @@ def unpack_win_poke(p: bytes) -> None:
 # WIN_UI: Windows' windows, as USER lists them. The device makes the list when Windows may be asked
 # (make), says when it is ready (state), and hands its bytes over in pieces (read).
 UI_TOP, UI_INSIDE = 0, 1            # the top-level windows, front to back / every window inside one
+UI_CAPTIONS = 2                     # as UI_INSIDE, but no control is asked for what it holds (captions only)
 WIN_UI_PIECE = 3000                 # bytes asked for at a time
 WIN_TEXT = "cp1252"                 # titles and classes are Windows' own bytes
 

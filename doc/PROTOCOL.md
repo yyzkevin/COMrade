@@ -240,7 +240,10 @@ that starts with a status byte. Without the device the agent answers `ERROR BAD_
   picture, so: make, ask until it is ready, read). The first byte says what:
   - `0 | what:1 | window:2` make the list → `status:1` at once (`BUSY`: it is in the middle of one, ask again).
     what 0: the top-level windows, the one in front first (dialogs are among them). what 1: every window inside
-    `window` (a dialog's controls, and what is inside those), each before what it holds.
+    `window` (a dialog's controls, and what is inside those), each before what it holds. A control with no
+    caption whose class is Edit, ComboBox, RichEdit or ListBox is asked itself (SendMessage: WM_GETTEXT, or a
+    list's chosen line) and that is its title; this waits for the program that owns it. what 2: the same list
+    with nothing asked of the program (captions only).
   - `1` → `status:1 | state:1 | reason:1 | count:2 | bytes:4 | active:2 | cut_short:1`. state as WIN_GRAB's;
     reason, if it failed: 1 Windows gave no such moment, 2 this USER lacks a call, 3 and 4 no memory. `active` is the
     window the user works in. `cut_short`: the list was full (24000 bytes) before every window was in it.
