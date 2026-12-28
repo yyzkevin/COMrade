@@ -21,6 +21,7 @@ device can't give the GDI picture.
 from __future__ import annotations
 
 import asyncio
+import re
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -152,6 +153,31 @@ def scancodes(strokes) -> list:
             for st in strokes]
 
 
+_SHIFTS = (b"\x2a", b"\x36")
+
+
+def requests(keys, batch: int) -> list:
+    """Key presses (scancodes()'s) as what goes into each request: [(scan codes, how many presses they end)].
+    A combination ({Ctrl+Esc}) goes one key at a time: Windows looks whether Ctrl is down when it handles Esc, and
+    when all of it came at once Ctrl is up again by then (Windows 95's Start menu didn't open)."""
+    out, part = [], []
+    for k in keys:
+        codes = re.findall(rb"\xe0?[^\xe0]", bytes(k), re.S)
+        if len(codes) <= 2 or (len(codes) == 4 and codes[0] in _SHIFTS):     # a key, or a capital
+            part.append(k)
+            if len(part) == batch:
+                out.append((b"".join(part), len(part)))
+                part = []
+            continue
+        if part:
+            out.append((b"".join(part), len(part)))
+            part = []
+        out += [(c, 0) for c in codes[:-1]] + [(codes[-1], 1)]
+    if part:
+        out.append((b"".join(part), len(part)))
+    return out
+
+
 def key_code(key: str, up: bool) -> bytes:
     from .screens.box86 import SCAN                 # set 1; +0x100 marks an E0 key
     if key not in SCAN:
@@ -219,9 +245,8 @@ class Windows:
         key press, as scancodes() gives them. A few go at a time with a pause after, because a DOS box takes
         them into the BIOS's 15-key buffer and loses what doesn't fit. Returns how many scan codes went."""
         keys = [keys] if isinstance(keys, (bytes, bytearray)) else list(keys)
-        total = 0
-        for i in range(0, len(keys), batch):
-            part = b"".join(keys[i:i + batch])
+        total, parts = 0, requests(keys, batch)
+        for i, (part, ends) in enumerate(parts):
             sent, idle = 0, 0.0
             while sent < len(part):
                 _, p = await self.cm.request(Op.WIN_KEYS, protocol.pack_win_keys(part[sent:sent + 32]))
@@ -235,8 +260,8 @@ class Windows:
                 if idle > timeout:
                     raise WindowsError(f"Windows stopped taking keys after {total + sent} scan codes")
             total += sent
-            if delay_ms > 0 and i + batch < len(keys):
-                await asyncio.sleep(delay_ms * len(keys[i:i + batch]) / 1000.0)
+            if delay_ms > 0 and ends and i + 1 < len(parts):
+                await asyncio.sleep(delay_ms * ends / 1000.0)
         return total
 
     # ---- the mouse: Windows' mouse_event ----
