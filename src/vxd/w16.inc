@@ -247,6 +247,7 @@ cap_usage       dd      0                       ; and how it is to give colours
 vf_answers      dd      0
 mod_sel         dd      MOD_COUNT dup (0)       ; each module table's selector
 safe_t          dd      0                       ; when a program's own time was asked for, 0 = not
+safe_out        dd      0                       ; how often it was asked for and has not come yet
 
 ; --- wui.inc: Windows' windows, the trigger, the event
 T_OFF           equ     0               ; in the buffer GDI is given too (cap_buf): a window's text,
@@ -822,6 +823,11 @@ ev_post proc near
         sub     eax, ecx
         cmp     eax, 1500
         jb      ep_ret
+        cmp     safe_out, 2                     ; asked twice and neither has come (a program that is
+        jb      ep_0                            ; busy, or gone): no third for a while, its queue of
+        cmp     eax, 10000                      ; messages is short
+        jb      ep_ret
+        mov     safe_out, 0
 ep_0:   mov     grab_err, 1
         call    w16_ok
         jc      ep_fail
@@ -864,6 +870,7 @@ ep_2:   VxDcall VMM_End_Nest_Exec
 ep_ok:  VxDcall VMM_Get_System_Time
         or      eax, 1
         mov     safe_t, eax
+        inc     safe_out
 ep_ret: ret
 ep_95:  mov     grab_err, 6
         push    0
@@ -941,6 +948,10 @@ safe_work endp
 ; EBP = its registers.  Returns to it as a timer procedure does.
 tick_cb proc near
         mov     safe_t, 0
+        cmp     safe_out, 0
+        je      tc_0
+        dec     safe_out
+tc_0:
         call    jobs_any
         jz      tc_ret
         sub     esp, CR_SIZE
@@ -964,7 +975,10 @@ appy_cb proc near
         push    edi
         push    ebp
         mov     safe_t, 0
-        call    jobs_any
+        cmp     safe_out, 0
+        je      ac_0
+        dec     safe_out
+ac_0:   call    jobs_any
         jz      ac_ret
         VxDcall VMM_Get_Cur_VM_Handle
         mov     ebp, [ebx+CB_Client_Pointer]

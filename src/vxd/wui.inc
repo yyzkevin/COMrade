@@ -1296,6 +1296,7 @@ wui_exit proc near
         mov     ui_state, GS_NONE
         mov     cap_busy, 0
         mov     safe_t, 0
+        mov     safe_out, 0
         mov     esi, tm_handle
         or      esi, esi
         jz      we_1
