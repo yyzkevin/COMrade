@@ -141,6 +141,7 @@ wl_started      db      0                       ; WSAStartup is done
 wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
+wl_evq          db      0                       ; the event that calls the resident part is set
 wl_mark         db      0                       ; (for finding faults) how far the last look got
                 align   4
 wl_ap           dd      offset wl_args+WL_ARGS  ; where the next argument goes: downwards, as a stack
@@ -306,31 +307,20 @@ wl_appy proc near
         jnz     wy_00
         inc     eax                             ; (0: "out of memory"; kept apart from "not tried")
 wy_00:  mov     wl_hinst, eax
-wy_0:   call    wl_step                         ; the sockets: what came in
-
-        mov     ecx, 4                          ; the resident part fetches it, and answers
-wy_1:   mov     eax, wl_rxn
-        or      eax, eax
-        jz      wy_2
-        push    eax
-        push    ecx
-        call    wl_tsr
-        pop     ecx
-        pop     eax
-        cmp     eax, wl_rxn                     ; none taken (it is busy): next time
-        je      wy_2
-        loop    wy_1
-wy_2:
-        cmp     wl_txn, 0                       ; what is to go out
-        je      wy_3
+wy_0:   cmp     wl_txn, 0                       ; what is to go out
+        je      wy_1
         call    wl_send
+wy_1:   call    wl_step                         ; the sockets: what came in
+        cmp     wl_rxn, 0                       ; the resident part is to fetch it and answer: called
+        je      wy_3                            ; from an event (wl_ev), not from here (it takes nested
+        cmp     byte ptr wl_evq, 0              ; execution, which application time does not allow)
+        jne     wy_3
+        mov     byte ptr wl_evq, 1
+        mov     esi, offset wl_ev
+        call    sys_event
 wy_3:
         mov     byte ptr wl_busy, 0
-        call    jobs_any                        ; a picture asked for meanwhile
-        jz      wy_4
-        mov     esi, offset ev_post
-        call    sys_event
-wy_4:   cmp     byte ptr wl_moved, 0
+        cmp     byte ptr wl_moved, 0
         je      wy_5
         VxDcall VMM_Get_System_Time
         mov     wl_hot, eax
@@ -347,6 +337,29 @@ wy_ret: pop     ebp
         pop     ebx
         ret
 wl_appy endp
+
+; The event: the resident part fetches what came in (as often as it takes
+; some), and what it answered goes out at the next look, asked for at once.
+; EBX = the system VM.
+wl_ev   proc near
+        mov     byte ptr wl_evq, 0
+        mov     ecx, 4
+wv_1:   mov     eax, wl_rxn
+        or      eax, eax
+        jz      wv_2
+        push    eax
+        push    ecx
+        call    wl_tsr
+        pop     ecx
+        pop     eax
+        cmp     eax, wl_rxn                     ; none taken (it is busy): at the next look
+        je      wv_2
+        loop    wv_1
+wv_2:   cmp     wl_txn, 0
+        je      wv_3
+        call    wl_ask
+wv_3:   ret
+wl_ev   endp
 
 ; Call the resident part (its entry for events, isr.asm win_event_stub): a
 ; far call in V86 mode.  It asks back for what came in (do_link).  EBX = VM.
