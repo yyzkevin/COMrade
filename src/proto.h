@@ -119,6 +119,10 @@
    A command's link lasts until it is ended or Windows is; serial goes on beside it. */
 #define OP_WIN_NET      0x2C
 #define OP_WIN_NET_OK   0xAC
+/* A search of memory, done by the device (src/vxd/vfind.inc; doc/PROTOCOL.md): [0] begin, [1] how it stands,
+   [2] stop, [3] the places found, [4] go on, [5] whose an address is. */
+#define OP_WIN_FIND     0x2D
+#define OP_WIN_FIND_OK  0xAD
 #define OP_WIN_POKE_OK  0xA8
 #define OP_WIN_UI_OK    0xA9
 #define OP_WIN_TRIG_OK  0xAA

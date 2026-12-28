@@ -365,6 +365,16 @@ class Windows:
             out += got[:n]
         return bytes(out)
 
+    async def mem_find(self, pattern, kind: str = "text", start: int = 0, length: int = 0, ignore_case: bool = False,
+                       wide: bool = False, dotall: bool = False, max_matches: int = 64, timeout_s: float = 60.0,
+                       progress=None) -> dict:
+        """Search memory on the machine (the device does it; memfind.py says what can be looked for). `length` 0:
+        to the end of the address space. -> {"matches": [{address, length, before, bytes, owner?}], "stopped":
+        "done" | "enough" | "time", "state": {...}, "seconds"}."""
+        from . import memfind
+        spec = memfind.make_spec(pattern, kind, ignore_case, wide, dotall)
+        return await memfind.find_on_machine(self.cm, spec, start, length, max_matches, timeout_s, progress=progress)
+
     async def poke(self, addr: int, data: bytes) -> int:
         chunk = min(getattr(self.cm, "chunk_max", None) or protocol.DEFAULT_CHUNK_MAX, protocol.WIN_VMEM_MAX)
         for off in range(0, len(data), chunk):
