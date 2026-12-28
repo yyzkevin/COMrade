@@ -99,7 +99,16 @@ F_GetParent             equ 32
 F_IsWindow              equ 33
 F_GetForegroundWindow   equ 34          ; Windows 95 only
 F_SendMessage           equ 35          ; for a field's own text (wui.inc); a list is made without it
-F_COUNT                 equ 36
+F_LoadLibrary           equ 36          ; for the network left to Windows 3.1 (wnet.inc)
+F_GetProcAddress        equ 37
+F_SetErrorMode          equ 38
+F_IsTask                equ 39
+F_FindWindow            equ 40
+F_GetWindowTask         equ 41
+F_GetModuleHandle       equ 42
+F_GetModuleFileName     equ 43
+F_GetPrivateProfileStr  equ 44
+F_COUNT                 equ 45
 F_UI_FIRST              equ F_GetWindowText
 F_UI_LAST               equ F_IsWindow
 
@@ -211,6 +220,24 @@ fn_tab          label   byte                    ; module, 1 = may be missing, or
                 dw      608, 0, 0               ; GetForegroundWindow
                 db      MOD_USER, 1
                 dw      111, 0, 0               ; SendMessage
+                db      MOD_KERNEL, 1
+                dw      95, 0, 0                ; LoadLibrary
+                db      MOD_KERNEL, 1
+                dw      50, 0, 0                ; GetProcAddress
+                db      MOD_KERNEL, 1
+                dw      107, 0, 0               ; SetErrorMode
+                db      MOD_KERNEL, 1
+                dw      320, 0, 0               ; IsTask
+                db      MOD_USER, 1
+                dw      50, 0, 0                ; FindWindow
+                db      MOD_USER, 1
+                dw      224, 0, 0               ; GetWindowTask
+                db      MOD_KERNEL, 1
+                dw      47, 0, 0                ; GetModuleHandle
+                db      MOD_KERNEL, 1
+                dw      49, 0, 0                ; GetModuleFileName
+                db      MOD_KERNEL, 1
+                dw      128, 0, 0               ; GetPrivateProfileString
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)

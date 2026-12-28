@@ -86,6 +86,7 @@ WL_REST         equ     7               ; until wl_until, then again
 WL_NAMEW        equ     8               ; the name is being looked up: the answer is awaited
 WL_NAMEC        equ     9               ; ... the name server is being connected to
 
+NET_ID          equ     0C0DFh          ; Windows 3.1: our message's wParam
 WS_N            equ     14
 WS_Startup      equ     0
 WS_socket       equ     1
@@ -125,6 +126,14 @@ rg_ns           db      'NameServer', 0
 rg_dhcp         db      'System\CurrentControlSet\Services\VxD\DHCP\DhcpInfo0'
 rg_dhcpn        db      '0', 0
 rg_opt          db      'OptionInfo', 0
+s31_shell       db      'Progman', 0
+s31_mod         db      'WINSOCK', 0
+s31_ini         db      'TRUMPWSK.INI', 0
+s31_sec         db      'Trumpet Winsock', 0
+s31_key         db      'dns', 0
+s31_sys         db      'SYSTEM.INI', 0
+s31_sec2        db      'DNS', 0
+s31_key2        db      'DNSServers', 0
 ws_line1        db      'SYSLOP '
 ws_line2        db      ' LINK comrade', 13, 10
                 align   4
@@ -169,6 +178,12 @@ wl_evq          db      0                       ; the event that calls the resid
 wl_inask        db      0                       ; wl_more is asking
 wl_sync         db      0                       ; and was answered inside the asking
 wl_mark         db      0                       ; (for finding faults) how far the last look got
+                align   4
+wl_crs          dd      0                       ; Windows 3.1: the program's registers, for a call
+wl_host         dd      0                       ; ... the program whose time is borrowed (a task)
+wl_cb31         dd      0                       ; ... net_cb as a program sees it
+wl_askt         dd      0                       ; ... when its time was asked for
+wl_31           db      0                       ; this is Windows 3.1
                 align   4
 wl_ap           dd      offset wl_args+WL_ARGS  ; where the next argument goes: downwards, as a stack
 wl_args         db      WL_ARGS dup (0)
@@ -226,9 +241,10 @@ wl_init proc near
         mov     wl_port, ax
         mov     eax, [esi+BLK_NPEER]
         mov     wl_peer, eax
-        mov     al, WNS_NEED95
         cmp     vmm_ver, 0400h
-        jb      wi_say                          ; Windows 3.1: not with what it has
+        jae     wi_95
+        mov     byte ptr wl_31, 1               ; Windows 3.1: with whatever WINSOCK.DLL it was given
+wi_95:
         mov     byte ptr wl_st, WL_LOAD
         mov     eax, 3000
         call    wl_arm
@@ -276,6 +292,17 @@ wl_arm  endp
 wl_ask  proc near
         cmp     byte ptr wl_asked, 0
         jne     wk_ret
+        cmp     byte ptr wl_31, 0
+        je      wk_95
+        mov     byte ptr wl_asked, 1            ; Windows 3.1: a message to a program, posted from an event
+        pushad
+        VxDcall VMM_Get_System_Time
+        mov     wl_askt, eax
+        mov     esi, offset wl_post31
+        call    sys_event
+        popad
+        ret
+wk_95:
         mov     byte ptr wl_asked, 1            ; (before asking: the answer can come inside the asking)
         push    0
         push    0
@@ -328,6 +355,16 @@ wl_tick proc near
         mov     wl_timer, 0
         cmp     byte ptr wl_st, WL_OFF
         je      wt_ret
+        cmp     byte ptr wl_31, 0
+        je      wt_ask
+        cmp     byte ptr wl_asked, 0
+        je      wt_ask
+        VxDcall VMM_Get_System_Time             ; Windows 3.1: the program did not get to our message (busy,
+        sub     eax, wl_askt                    ; or gone): ask again after a while
+        cmp     eax, 3000
+        jb      wt_ask
+        mov     byte ptr wl_asked, 0
+wt_ask:
         call    wl_ask
         mov     eax, 20
         cmp     byte ptr wl_st, WL_UP
@@ -363,6 +400,18 @@ wy_in:  cmp     byte ptr wl_st, WL_OFF
         jne     wy_ret
         cmp     cap_busy, 0                     ; a picture or a list is being made: next time
         jne     wy_ret
+        call    wl_look
+wy_ret: pop     ebp
+        pop     edi
+        pop     esi
+        pop     ebx
+        ret
+wl_appy endp
+
+; One look: what is to go out, the sockets, what came in.  In application
+; time (Windows 95), or inside a program's own time in nested execution
+; (Windows 3.1, net_cb).
+wl_look proc near
         mov     byte ptr wl_busy, 1
         mov     byte ptr wl_moved, 0
         inc     wl_looks
@@ -373,9 +422,14 @@ wy_in:  cmp     byte ptr wl_st, WL_OFF
         cmp     wl_hinst, 0
         jne     wy_0
         mov     byte ptr wl_mark, 24
-        push    offset ws_dll
+        cmp     byte ptr wl_31, 0
+        je      wy_l95
+        call    wl_load31
+        jmp     wy_l
+wy_l95: push    offset ws_dll
         VxDcall SHELL_LoadLibrary
         add     esp, 4
+wy_l:
         mov     byte ptr wl_mark, 25
         or      eax, eax
         jnz     wy_00
@@ -399,18 +453,313 @@ wy_3:
         VxDcall VMM_Get_System_Time
         mov     wl_hot, eax
 wy_5:   cmp     byte ptr wl_st, WL_UP           ; bytes moved a moment ago: look again at once
-        jne     wy_ret
+        jne     wo_done
         VxDcall VMM_Get_System_Time
         sub     eax, wl_hot
         cmp     eax, 60
-        ja      wy_ret
+        ja      wo_done
         call    wl_more
-wy_ret: pop     ebp
-        pop     edi
-        pop     esi
-        pop     ebx
+wo_done:
         ret
-wl_appy endp
+wl_look endp
+
+; ---------------------------------------------------------------- Windows 3.1
+; There is no "application time" there, and no service that calls a library
+; for a device.  The same is had as the pictures have it (w16.inc): a
+; WM_TIMER message with a procedure's address is posted to a program, whose
+; DispatchMessage calls it - net_cb, a call-back into here - and from inside
+; that call WINSOCK.DLL's entries are called by nested execution, in a real
+; program's own time, which is what Windows Sockets expects.  Sockets belong
+; to the program that started Windows Sockets, so it is always the same
+; program: Program Manager if it is there, else whichever was running; when
+; it is gone, another is taken and the link starts over.
+
+; The event (EBX = the system VM, EBP = its registers): post the message.
+wl_post31 proc near
+        cmp     byte ptr wl_st, WL_OFF
+        je      p3_no
+        cmp     cap_busy, 0
+        jne     p3_no
+        cmp     byte ptr wl_busy, 0
+        jne     p3_no
+        call    w16_ok
+        jc      p3_no
+        cmp     word ptr fn_tab[F_LoadLibrary*8+6], 0   ; (the entries this takes)
+        je      p3_no
+        cmp     word ptr fn_tab[F_GetProcAddress*8+6], 0
+        je      p3_no
+        cmp     word ptr fn_tab[F_IsTask*8+6], 0
+        je      p3_no
+        cmp     wl_cb31, 0
+        jne     p3_1
+        xor     edx, edx
+        mov     esi, offset net_cb
+        VxDcall VMM_Allocate_PM_Call_Back
+        jc      p3_no
+        mov     wl_cb31, eax
+p3_1:   call    wl_mem
+        jc      p3_no
+        mov     edi, wl_lin                     ; "Progman", where a program can read it
+        mov     eax, dword ptr s31_shell
+        mov     [edi+WL_NAME+10h], eax
+        mov     eax, dword ptr s31_shell+4
+        mov     [edi+WL_NAME+14h], eax
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        mov     esi, wl_host
+        or      esi, esi
+        jz      p3_find
+        wpushi  esi
+        w16     F_IsTask
+        or      ax, ax
+        jnz     p3_have
+p3_find:
+        cmp     word ptr fn_tab[F_FindWindow*8+6], 0
+        je      p3_cur
+        cmp     word ptr fn_tab[F_GetWindowTask*8+6], 0
+        je      p3_cur
+        wpushw  wl_sel                          ; FindWindow("Progman", 0)
+        wpushi  WL_NAME+10h
+        wpushi  0
+        wpushi  0
+        w16     F_FindWindow
+        or      ax, ax
+        jz      p3_cur
+        movzx   eax, ax
+        VxDcall VMM_Simulate_Push
+        w16     F_GetWindowTask
+        or      ax, ax
+        jnz     p3_got
+p3_cur: w16     F_GetCurrentTask
+p3_got: movzx   esi, ax
+        cmp     esi, wl_host
+        je      p3_have
+        mov     wl_host, esi                    ; another program: what the old one had is gone with it
+        mov     byte ptr wl_started, 0
+        mov     wl_hinst, 0
+        mov     wl_s, 0FFFFh
+        mov     wl_c, 0FFFFh
+        mov     wl_u, 0FFFFh
+        mov     wl_rxn, 0
+        mov     wl_txn, 0
+        mov     byte ptr wl_st, WL_LOAD
+p3_have:
+        or      esi, esi
+        jz      p3_2
+        wpushi  esi                             ; PostAppMessage(task, WM_TIMER, id, procedure)
+        wpushi  WM_TIMER
+        wpushi  NET_ID
+        wpushw  wl_cb31+2
+        wpushw  wl_cb31
+        w16     F_PostAppMessage
+        movzx   esi, ax
+p3_2:   VxDcall VMM_End_Nest_Exec
+        push    esi
+        lea     esi, [esp+4]
+        VxDcall VMM_Restore_Client_State
+        pop     esi
+        add     esp, CR_SIZE
+        or      esi, esi
+        jnz     p3_ret
+p3_no:  mov     byte ptr wl_asked, 0
+p3_ret: ret
+wl_post31 endp
+
+; The program's DispatchMessage calls this (EBX = the VM, EBP = its
+; registers): a timer procedure, (window, message, id, time).
+net_cb  proc near
+        mov     byte ptr wl_asked, 0
+        cmp     byte ptr wl_st, WL_OFF
+        je      nc_ret
+        cmp     byte ptr wl_busy, 0
+        jne     nc_ret
+        cmp     cap_busy, 0
+        jne     nc_ret
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        mov     wl_crs, ebp
+        w16     F_GetCurrentTask                ; only in the program the sockets belong to
+        movzx   eax, ax
+        cmp     eax, wl_host
+        jne     nc_1
+        call    wl_look
+        mov     ebp, wl_crs
+nc_1:   VxDcall VMM_End_Nest_Exec
+        mov     esi, esp
+        VxDcall VMM_Restore_Client_State
+        add     esp, CR_SIZE
+nc_ret: mov     eax, TICK_ARGS
+        VxDcall VMM_Simulate_Far_Ret_N
+        ret
+net_cb  endp
+
+; LoadLibrary("WINSOCK.DLL") -> EAX = the module (below 32: no).  Without
+; Windows' own "cannot find" box when there is none.
+wl_load31 proc near
+        push    ebp
+        push    esi
+        push    edi
+        mov     ebp, wl_crs
+        call    wl_mem
+        jc      l3_no
+        mov     edi, wl_lin
+        mov     eax, dword ptr ws_dll
+        mov     [edi+WL_NAME], eax
+        mov     eax, dword ptr ws_dll+4
+        mov     [edi+WL_NAME+4], eax
+        mov     eax, dword ptr ws_dll+8
+        mov     [edi+WL_NAME+8], eax
+        wpushi  8001h                           ; no boxes for a file that is not there
+        w16     F_SetErrorMode
+        movzx   edi, ax
+        wpushw  wl_sel
+        wpushi  WL_NAME
+        w16     F_LoadLibrary
+        movzx   esi, ax
+        wpushi  edi
+        w16     F_SetErrorMode
+        mov     eax, esi
+        jmp     l3_ret
+l3_no:  mov     eax, 8
+l3_ret: pop     edi
+        pop     esi
+        pop     ebp
+        ret
+wl_load31 endp
+
+; Entry EAX of ws_fn, the arguments given: by nested execution.
+ws_call31 proc near
+        push    ecx
+        push    edx
+        push    esi
+        push    ebp
+        mov     byte ptr wl_last, al
+        mov     esi, eax
+        mov     ebp, wl_crs
+        mov     edx, offset wl_args+WL_ARGS
+c3_1:   cmp     edx, wl_ap
+        jbe     c3_2
+        sub     edx, 2
+        movzx   eax, word ptr [edx]
+        VxDcall VMM_Simulate_Push
+        jmp     c3_1
+c3_2:   mov     wl_ap, offset wl_args+WL_ARGS
+        mov     edx, ws_fn[esi*4]
+        mov     ecx, edx
+        shr     ecx, 16
+        movzx   edx, dx
+        VxDcall VMM_Simulate_Far_Call
+        VxDcall VMM_Resume_Exec
+        movzx   eax, word ptr [ebp+CR_EDX]
+        shl     eax, 16
+        mov     ax, [ebp+CR_EAX]
+        pop     ebp
+        pop     esi
+        pop     edx
+        pop     ecx
+        ret
+ws_call31 endp
+
+; Windows 3.1's name server -> EAX, 0 = none known.  Trumpet Winsock keeps
+; it in TRUMPWSK.INI beside its WINSOCK.DLL ("dns="), Microsoft's TCP/IP-32
+; in SYSTEM.INI ([DNS] DNSServers=).  The strings a program must be able to
+; read go into the answer's room in our buffer.
+S3_SEC  equ     WL_ANS
+S3_KEY  equ     WL_ANS+20h
+S3_NUL  equ     WL_ANS+3Fh
+S3_FILE equ     WL_ANS+40h
+S3_OUT  equ     WL_ANS+100h
+wl_put31 proc near                              ; ESI -> a string, EDI = where in the buffer
+        push    eax
+        add     edi, wl_lin
+pu_1:   mov     al, [esi]
+        mov     [edi], al
+        inc     esi
+        inc     edi
+        or      al, al
+        jnz     pu_1
+        pop     eax
+        ret
+wl_put31 endp
+wl_ini31 proc near                              ; the strings are in place: read it -> EAX
+        wpushw  wl_sel
+        wpushi  S3_SEC
+        wpushw  wl_sel
+        wpushi  S3_KEY
+        wpushw  wl_sel
+        wpushi  S3_NUL
+        wpushw  wl_sel
+        wpushi  S3_OUT
+        wpushi  60
+        wpushw  wl_sel
+        wpushi  S3_FILE
+        w16     F_GetPrivateProfileStr
+        mov     esi, wl_lin
+        add     esi, S3_OUT
+        mov     byte ptr [esi+60], 0
+in_1:   cmp     byte ptr [esi], ' '
+        jne     in_2
+        inc     esi
+        jmp     in_1
+in_2:   call    wl_dotted
+        ret
+wl_ini31 endp
+wl_server31 proc near
+        push    ebp
+        push    esi
+        push    edi
+        mov     ebp, wl_crs
+        xor     eax, eax
+        cmp     word ptr fn_tab[F_GetPrivateProfileStr*8+6], 0
+        je      s3_ret
+        mov     edi, wl_lin
+        mov     byte ptr [edi+S3_NUL], 0
+        cmp     word ptr fn_tab[F_GetModuleFileName*8+6], 0
+        je      s3_ms
+        wpushw  wl_hinst                        ; where WINSOCK.DLL is: its TRUMPWSK.INI is beside it
+        wpushw  wl_sel
+        wpushi  S3_FILE
+        wpushi  100
+        w16     F_GetModuleFileName
+        movzx   ecx, ax
+        jecxz   s3_ms
+        mov     edi, wl_lin
+        add     edi, S3_FILE
+s3_1:   cmp     byte ptr [edi+ecx-1], '\'
+        je      s3_2
+        dec     ecx
+        jnz     s3_1
+s3_2:   mov     esi, offset s31_ini
+        lea     edi, [ecx+S3_FILE]
+        call    wl_put31
+        mov     esi, offset s31_sec
+        mov     edi, S3_SEC
+        call    wl_put31
+        mov     esi, offset s31_key
+        mov     edi, S3_KEY
+        call    wl_put31
+        call    wl_ini31
+        or      eax, eax
+        jnz     s3_ret
+s3_ms:  mov     esi, offset s31_sys
+        mov     edi, S3_FILE
+        call    wl_put31
+        mov     esi, offset s31_sec2
+        mov     edi, S3_SEC
+        call    wl_put31
+        mov     esi, offset s31_key2
+        mov     edi, S3_KEY
+        call    wl_put31
+        call    wl_ini31
+s3_ret: pop     edi
+        pop     esi
+        pop     ebp
+        ret
+wl_server31 endp
 
 ; The event: the resident part fetches what came in (as often as it takes
 ; some), and what it answered goes out at the next look, asked for at once.
@@ -537,6 +886,8 @@ wl_push endp
 ; Call entry EAX of ws_fn with the arguments given (apush).  Application time
 ; only.  Returns EAX = its DX:AX.
 ws_call proc near
+        cmp     byte ptr wl_31, 0
+        jne     ws_call31
         push    ecx
         push    edx
         mov     byte ptr wl_last, al
@@ -805,6 +1156,8 @@ wl_answer endp
 ; known.  From the registry: MSTCP's NameServer ("a.b.c.d,..."), or option 6
 ; of what DHCP's leases keep (DhcpInfo00.., OptionInfo: kind, length, data).
 wl_server proc near
+        cmp     byte ptr wl_31, 0
+        jne     wl_server31
         push    ebx
         push    esi
         push    edi
@@ -983,12 +1336,25 @@ st_load:
         mov     wl_hinst, 0
         jmp     st_nosock
 st_l3:  xor     esi, esi                        ; its entries, by number
-st_l4:  movzx   eax, word ptr ws_ord[esi*2]
+st_l4:  cmp     byte ptr wl_31, 0
+        je      st_l495
+        push    ebp                             ; Windows 3.1: GetProcAddress(module, 0:number)
+        mov     ebp, wl_crs
+        wpushw  wl_hinst
+        wpushi  0
+        movzx   eax, word ptr ws_ord[esi*2]
+        VxDcall VMM_Simulate_Push
+        w16     F_GetProcAddress
+        pop     ebp
+        jmp     st_l4a
+st_l495:
+        movzx   eax, word ptr ws_ord[esi*2]
         push    eax
         movzx   eax, word ptr wl_hinst
         push    eax
         VxDcall SHELL_GetProcAddress
         add     esp, 8
+st_l4a:
         or      eax, eax
         jz      st_nosock
         mov     ws_fn[esi*4], eax
