@@ -19,7 +19,7 @@ with the bridge's own code: 14 checks a link (a file written, read back and hash
 `run_command`, Ctrl+C on a running program, the text screen, WIN_INFO, the desktop's picture, the mouse, the
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
 
-All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (25c68cc9) on each:
+All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (8f0b8260) on each:
 
 | | Windows NT 4 Workstation (SP1) | Windows 2000 Professional | Windows XP Professional SP3 |
 |---|---|---|---|
