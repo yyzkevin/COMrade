@@ -272,7 +272,7 @@ prompt), and `dos_status` says so.
 | `doc/PROTOCOL.md` | wire protocol spec |
 | `doc/SCREEN.md` | the screen channel: endpoints, tools, the socket protocol, writing a driver |
 | `doc/WINDOWS.md` | COMRADE while Windows runs: what works, how the device (`src/vxd/`) is loaded and reached |
-| `doc/NT.md` | COMRADE on Windows NT (NT 4, 2000, XP): a service and a kernel driver (`src/nt/`) speaking the same protocol; built, not yet run on Windows |
+| `doc/NT.md` | COMRADE on Windows NT (NT 4, 2000, XP): a service and a kernel driver (`src/nt/`) speaking the same protocol; run on Windows 2000 in an emulator so far |
 | `STATUS.md` | architecture, design rationale, hardware bring-up |
 | `tests/` | Python unit suite + the QEMU end-to-end harness |
 

@@ -12,11 +12,30 @@ tools and no NT mode: `file_*`, `dir_*`, `run_command`, `console_read`, `screen`
 `mouse_*`, `mem_*`, `io_*` are the same tools. One byte of HELLO says it is NT (below), and the bridge treats the
 machine as it treats Windows 95 with the device loaded.
 
-**Where this stands: first cut, built, not yet run on Windows.** `build-nt.sh` builds both files with Open Watcom.
-The protocol core (`src/nt/core.c`), which is everything that touches the wire, is tested on the build machine
-against the bridge's own codec (`tests/test_nt.py`, 16 tests). `src/nt/win32.c` and `src/nt/driver.c` compile and
-link clean, and the driver image passes `tools/ntsys.py`, but **neither has been started on a Windows NT machine**.
-That is the next step, on an emulator first and a real machine before this merges.
+**Where this stands: first cut, run on Windows 2000 in an emulator.** `build-nt.sh` builds both files with Open
+Watcom. The protocol core (`src/nt/core.c`) is tested on the build machine against the bridge's own codec
+(`tests/test_nt.py`, 16 tests).
+
+What has run, on Windows 2000 Professional (5.00.2195, no service pack) in QEMU 10 (Pentium, 256 MB, Cirrus
+display at 800x600 in 256 colours, AMD PCnet, a serial port on a socket), installed with `/COM1 /listen 2001` and
+driven with the bridge's own code, over TCP and again over the serial line, 11 checks of 11 on each:
+
+- the service installs, starts with Windows before anyone logs on, and loads the driver; HELLO says NT 5.00 with
+  both links and the driver;
+- a 55 KB file written, read back and hashed; `C:\` listed with its long names;
+- `run_command`: `ver` and `dir c:\comrade` come back as typed at a prompt;
+- the picture through GDI matches the emulator's own screenshot, at the desktop and at the logon dialog;
+  the Windows key opened the Start menu, Enter at the logon dialog logged on; the mouse moves;
+- the driver: physical memory (the BIOS date at FFFF5h, the BIOS data area), linear memory (`MZ` at the kernel's
+  base, 80400000h), ports (the CMOS clock);
+- the agent replaced itself: the running EXE renamed with `run_command`, both new files written with `file_write`
+  and checked with `file_hash`, REBOOT, and the new build answered.
+
+One fault found there and fixed: the driver's first WIN_PEEK stopped Windows (a calling-convention mismatch on
+`MmGetPhysicalAddress`, see driver.c).
+
+Not run: real hardware, Windows NT 4 and XP, `/connect` and `/ID`, 16- and 24-bit colour, Ctrl+Alt+Del, Ctrl+C in
+the shell. Not to be merged before a real machine.
 
 ## What answers what
 
@@ -93,9 +112,8 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 
 ## Not done yet
 
-- **Running it on Windows NT**: see "Where this stands". NT 4, 2000 and XP on an emulator, then a real machine.
-  Expect the untested parts to be where the faults are: the service's start and stop, the desktop calls from a
-  service (window station, the logon desktop, Ctrl+Alt+Del), the shell's pipes, the driver's load.
+- **Running it on more than one Windows 2000 in an emulator**: see "Where this stands". NT 4 and XP, then a real
+  machine.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
 - **Ctrl+C to the program in the shell** without ending the shell.
@@ -107,3 +125,12 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 - **A full-screen DOS box or text-mode setup** can't be read (no WIN_VGA on NT).
 - **Windows NT 3.51, 64-bit Windows, Vista and later** (services there have no desktop): not tried, not expected to
   work as it is.
+
+## Windows 2000 in QEMU, for testing this
+
+What it took (QEMU 10): `-M pc,acpi=off -cpu pentium -accel tcg -win2k-hack`, an IDE disk, `-vga cirrus`,
+`-net nic,model=pcnet`. With KVM the first start after the text part of setup hangs at "Starting up". Setup may
+reset while "Installing Components" and begin its second part again (Windows 2000's disk driver and a fast disk);
+it got through on a later try. Setup's text part stops twice for Enter (the partition, the file system) even
+with an answer file. An answer file on a floppy (`winnt.sif`) with `[GuiRunOnce]` can copy COMRADNT's two files off
+the same floppy and run `/install` at the first logon.
