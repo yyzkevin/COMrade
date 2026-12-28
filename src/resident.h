@@ -33,6 +33,6 @@ void resident_event( void );           /* fetch the Windows device's event and s
 /* serial.cpp: BIOS ticks counted by our timer hook (network mode only). */
 uint32_t core_ticks( void );
 void     core_timer_install( void );
-void     core_nic_hook( uint8_t irq );     /* the card's interrupt line is known: run the core behind it */
+void     core_nic_hook( uint8_t vec );     /* the card's interrupt vector (0: unknown): run the core behind it too */
 
 #endif

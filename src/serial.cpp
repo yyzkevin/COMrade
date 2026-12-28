@@ -214,9 +214,8 @@ static void flags_set( unsigned f );
 
 /* The network card's own interrupt.  The timer alone would answer a frame at
    the next tick, up to 55 ms late; behind the packet driver's handler (which
-   takes the frame and sends the EOI) the core runs at once.  Hooked when the
-   card's line is known (netisr.asm, rcv_which), by a direct write: this runs
-   where DOS can't be called. */
+   takes the frame and sends the EOI) the core runs at once.  Hooked before
+   going resident, when the packet driver names its vector (net_irq_vec). */
 static INTVEC  oldNic = 0;
 static uint8_t nicVec = 0;
 static tsr_ctl __far *g_tc = 0;
@@ -239,20 +238,14 @@ static void nic_ctl_fill( void )
   g_tc->oldNic = oldNic;
 }
 
-void core_nic_hook( uint8_t irq )
+void core_nic_hook( uint8_t vec )
 {
-  INTVEC __far *v;
-  unsigned f;
-  if ( nicVec || irq < 3 || irq > 15 ) return;
-  v = (INTVEC __far *)MK_FP( 0, 4 * ( ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 ) ) );
-  f = flags_cli( );
-  oldNic = *v;
-  if ( oldNic ) {                                /* (no handler there: not the card's line after all) */
-    nicVec = ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 );
-    *v = (INTVEC)nic_isr;
-    nic_ctl_fill( );
-  }
-  flags_set( f );
+  if ( nicVec || !vec ) return;
+  oldNic = _dos_getvect( vec );
+  if ( !oldNic ) return;
+  nicVec = vec;
+  _dos_setvect( vec, (INTVEC)nic_isr );
+  nic_ctl_fill( );
 }
 
 void timer_ctl_fill( tsr_ctl __far *c )

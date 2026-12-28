@@ -21,7 +21,6 @@
 #include "types.h"
 #include "net.h"
 #include "resident.h"
-#include "tsr.h"
 
 typedef uint8_t __far *FP;
 
@@ -31,7 +30,6 @@ extern "C" void     pkt_api( PKTREGS __far *r );
 extern "C" void     pkt_set_vec( unsigned off, unsigned seg );
 extern "C" void     pkt_set_ring( unsigned off, unsigned seg, unsigned size );
 extern "C" uint16_t __far *pkt_ring_state( void );   /* rx_w, rx_r, rx_used */
-extern "C" unsigned pkt_irq( void );                  /* the card's interrupt line, 0xFF: not seen yet */
 extern "C" void __far *pkt_recv_ptr( void );
 
 /* ------------------------------------------------------------ constants */
@@ -74,7 +72,6 @@ static uint8_t  mac[ 6 ];
 static uint32_t my_ip, my_mask, my_gw;
 static uint16_t ip_id;
 static uint16_t __far *rxs;                /* rx_w, rx_r, rx_used (netisr.asm) */
-static uint8_t nic_hooked;                 /* core_nic_hook() has been told the card's line */
 static uint8_t  started;
 static const uint8_t type_ip[ 2 ]  = { 0x08, 0x00 };
 static const uint8_t type_arp[ 2 ] = { 0x08, 0x06 };
@@ -822,12 +819,6 @@ void net_poll( void )
     }
     rx_free( off, len );
   }
-  /* The card's line shows with its first frame.  Not hooked while Windows runs:
-     a vector written inside one virtual machine is that machine's alone. */
-  if ( !nic_hooked && !win_blk.mode ) {
-    unsigned q = pkt_irq( );
-    if ( q != 0xFF ) { core_nic_hook( (uint8_t)q ); nic_hooked = 1; }
-  }
   now = now_ticks( );
   if ( dh_state != D_STATIC ) dhcp_tick( now );
   dns_tick( now );
@@ -939,6 +930,21 @@ void net_close( void )
 }
 
 uint8_t net_pkt_int( void ) { return pktInt; }
+
+/* The card's hardware interrupt vector, as the packet driver gives it for just
+   this ("interrupt to hook for post-EOI processing", get_parameters); 0: the
+   driver doesn't say.  Asked once, before going resident. */
+uint8_t net_irq_vec( void )
+{
+  PKTREGS r;
+  uint16_t v;
+  r.ax = 0x0A00; r.bx = 0; r.cx = 0; r.dx = 0; r.si = 0; r.di = 0; r.ds = 0; r.es = 0;
+  pkt_api( &r );
+  if ( ( r.flags & 1 ) || !r.es ) return 0;
+  if ( *(uint8_t __far *)MK_FP( r.es, r.di + 2 ) < 14 ) return 0;        /* the list stops short of it */
+  v = *(uint16_t __far *)MK_FP( r.es, r.di + 12 );
+  return ( ( v >= 0x0A && v <= 0x0F ) || ( v >= 0x70 && v <= 0x77 ) ) ? (uint8_t)v : 0;
+}
 void net_handles( uint16_t *ip, uint16_t *arp ) { *ip = hIp; *arp = hArp; }
 void net_mac( uint8_t *m ) { _fmemcpy( m, mac, 6 ); }
 

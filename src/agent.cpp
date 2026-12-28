@@ -815,7 +815,11 @@ int main( void )
   if ( net ) {
     uint32_t t0, ip, mask, gw, lease;
     g_net_on = 1;
-    core_timer_install( );                        /* the stack runs from here on */
+    {
+      uint8_t nv = net_irq_vec( );                /* (asked before the timer can be in the driver too) */
+      core_timer_install( );                      /* the stack runs from here on, */
+      core_nic_hook( nv );                        /* and behind the card's own interrupt, if the driver names it */
+    }
     if ( net_dhcp_state( ) == NETD_WAITING ) {
       say( "COMRADE: waiting for DHCP..." );
       t0 = core_ticks( );

@@ -54,8 +54,6 @@ rx_off          dw      0               ; the ring (far)
 rx_seg          dw      0
 rx_size         dw      0               ; even
 rx_drops        dw      0
-rx_irq          db      0FFh            ; the card's interrupt line, once a frame has shown it (0FFh: not yet)
-                db      0
 
 ;-----------------------------------------------------------------------
 ; Receive upcall.  Preserves everything but ES:DI (AX=0 return) and AX.
@@ -63,9 +61,6 @@ rx_irq          db      0FFh            ; the card's interrupt line, once a fram
 pkt_recv_       proc    far
         or      ax, ax
         jnz     rcv_done
-        cmp     cs:rx_irq, 0FFh
-        je      rcv_which               ; (once, usually: see rcv_irq below)
-rcv_known:
         cmp     cx, RX_MAXFRAME         ; AX=0: CX = frame length
         ja      rcv_drop
         push    bx
@@ -139,51 +134,6 @@ rcv_done:                               ; AX=1: the frame is in
         pop     es
         ret
 pkt_recv_       endp
-
-;-----------------------------------------------------------------------
-; Which interrupt line is the card on?  The packet driver doesn't say, but the
-; upcall runs inside its interrupt handler, so the line is the one "in
-; service" in the interrupt controllers right now.  serial.cpp hooks that
-; vector behind the driver (core_nic_hook), and from then on a frame is
-; answered when it arrives instead of at the next timer tick (55 ms).  With
-; the timer or keyboard in service too it isn't clear which is ours: we look
-; again at the next frame.  AX = 0 on return (the upcall's first call).
-rcv_which:
-        push    dx
-        mov     al, 0Bh                 ; OCW3: read the in-service register
-        out     0A0h, al
-        jmp     short $+2
-        in      al, 0A0h
-        mov     ah, al                  ; AH = lines 8..15 in service
-        mov     al, 0Bh
-        out     20h, al
-        jmp     short $+2
-        in      al, 20h                 ; AL = lines 0..7
-        test    al, 3
-        jnz     rcw_done
-        mov     dl, 8
-        or      ah, ah
-        jnz     rcw_scan
-        mov     ah, al
-        and     ah, 0F8h                ; 3..7 (2 is the cascade)
-        jz      rcw_done
-        xor     dl, dl
-rcw_scan:
-        shr     ah, 1
-        jc      rcw_got
-        inc     dl
-        jmp     rcw_scan
-rcw_got:
-        mov     cs:rx_irq, dl
-rcw_done:
-        mov     al, 0Ah                 ; back to the request register, as it is after power-on
-        out     0A0h, al
-        jmp     short $+2
-        out     20h, al
-        pop     dx
-        xor     ax, ax
-        jmp     rcv_known
-
 
 ;-----------------------------------------------------------------------
 ; void pkt_api( PKTREGS __far *r )   (watcall: DX:AX = r)
@@ -276,13 +226,6 @@ pkt_recv_ptr_   proc    far
         mov     ax, offset pkt_recv_
         ret
 pkt_recv_ptr_   endp
-
-        public  pkt_irq_                ; unsigned pkt_irq(void): the card's line, 0FFh: not known yet
-pkt_irq_        proc    far
-        mov     al, cs:rx_irq
-        xor     ah, ah
-        ret
-pkt_irq_        endp
 
         public  pkt_drops_              ; unsigned pkt_drops(void)
 pkt_drops_      proc    far
