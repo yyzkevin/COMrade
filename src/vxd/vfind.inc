@@ -55,7 +55,7 @@ FJ_TICK_MS      equ 2               ; between slices
 FJ_BUDGET_MS    equ 12              ; a slice ends early after this long
 FJ_BATCH        equ 1024            ; page-table entries fetched at a time
 
-_LDATA  segment dword public use32 'DATA'
+_LDATA  segment dword public use32 'CODE'
 
 fj_lo           label   byte                ; (from here to fj_hi is never searched)
 fj_state        db      FJ_NONE
