@@ -12,30 +12,42 @@ tools and no NT mode: `file_*`, `dir_*`, `run_command`, `console_read`, `screen`
 `mouse_*`, `mem_*`, `io_*` are the same tools. One byte of HELLO says it is NT (below), and the bridge treats the
 machine as it treats Windows 95 with the device loaded.
 
-**Where this stands: first cut, run on Windows 2000 in an emulator.** `build-nt.sh` builds both files with Open
-Watcom. The protocol core (`src/nt/core.c`) is tested on the build machine against the bridge's own codec
-(`tests/test_nt.py`, 16 tests).
+**Where this stands: run on Windows NT 4, 2000 and XP in an emulator; not yet on real hardware.** `build-nt.sh`
+builds both files with Open Watcom. The protocol core (`src/nt/core.c`) is tested on the build machine against the
+bridge's own codec (`tests/test_nt.py`, 18 tests). `tests/win/ntcheck.py` is the check run on each Windows below,
+with the bridge's own code: 14 checks a link (a file written, read back and hashed, long names, `C:\` listed,
+`run_command`, Ctrl+C on a running program, the text screen, WIN_INFO, the desktop's picture, the mouse, the
+Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
 
-What has run, on Windows 2000 Professional (5.00.2195, no service pack) in QEMU 10 (Pentium, 256 MB, Cirrus
-display at 800x600 in 256 colours, AMD PCnet, a serial port on a socket), installed with `/COM1 /listen 2001` and
-driven with the bridge's own code, over TCP and again over the serial line, 11 checks of 11 on each:
+All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (25c68cc9) on each:
 
-- the service installs, starts with Windows before anyone logs on, and loads the driver; HELLO says NT 5.00 with
-  both links and the driver;
-- a 55 KB file written, read back and hashed; `C:\` listed with its long names;
-- `run_command`: `ver` and `dir c:\comrade` come back as typed at a prompt;
-- the picture through GDI matches the emulator's own screenshot, at the desktop and at the logon dialog;
-  the Windows key opened the Start menu, Enter at the logon dialog logged on; the mouse moves;
-- the driver: physical memory (the BIOS date at FFFF5h, the BIOS data area), linear memory (`MZ` at the kernel's
-  base, 80400000h), ports (the CMOS clock);
-- the agent replaced itself: the running EXE renamed with `run_command`, both new files written with `file_write`
-  and checked with `file_hash`, REBOOT, and the new build answered.
+| | Windows NT 4 Workstation (SP1) | Windows 2000 Professional | Windows XP Professional SP3 |
+|---|---|---|---|
+| Machine | Pentium, 64 MB, VGA 640x480 in 16 colours | Pentium, 256 MB, Cirrus 800x600 in 256 colours | Pentium III (KVM), 512 MB, Cirrus 800x600 in 32 bits |
+| Over the serial line | 14 of 14 | 14 of 14 | 14 of 14 |
+| Over TCP (`/listen`) | not run: the emulated network card's driver didn't start there | 14 of 14 | 14 of 14 (firewall off) |
+| Dial-out (`/connect` with `/ID`, set through the agent itself, and back) | not run (no network) | passed | passed |
+| Ctrl+Alt+Del | the logon dialog from "Press Ctrl+Alt+Delete", and the security dialog when logged on | the security dialog | Task Manager |
+| Starts with Windows, before anyone logs on | yes | yes | yes |
+| REBOOT | yes | yes | yes |
+| Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | - | yes, both ways | yes |
 
-One fault found there and fixed: the driver's first WIN_PEEK stopped Windows (a calling-convention mismatch on
-`MmGetPhysicalAddress`, see driver.c).
+On each the picture through GDI was compared with the emulator's own screenshot (Windows 2000: the same but for
+the pointer), the Windows key opened the Start menu, and on Windows 2000 Enter typed at the logon dialog logged on.
+NT 4 SP1 has no `SendInput`, so typing there went the older way (`keybd_event`).
 
-Not run: real hardware, Windows NT 4 and XP, `/connect` and `/ID`, 16- and 24-bit colour, Ctrl+Alt+Del, Ctrl+C in
-the shell. Not to be merged before a real machine.
+Faults found by running it, all fixed on this branch:
+
+- The driver's first WIN_PEEK stopped Windows 2000: a calling-convention mismatch on `MmGetPhysicalAddress`
+  (driver.c).
+- Ctrl+C ended the shell and left its program running and printing.
+- `/install` with new switches, typed through the agent, came back without the serial link (the copy just stopped
+  still had the port), and before that didn't live through the restart it asked for.
+- A picture that doesn't pack (Windows XP's photograph of a desktop, in 24 bits) never arrived: parts of it went
+  in frames longer than the bridge's de-framer takes. No answer is over 8192 bytes now.
+
+Not run: real hardware; TCP on NT 4; other service packs; 16-bit colour; a second user on Windows XP (fast user
+switching). Not to be merged before a real machine.
 
 ## What answers what
 
@@ -119,8 +131,7 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 
 ## Not done yet
 
-- **Running it on more than one Windows 2000 in an emulator**: see "Where this stands". NT 4 and XP, then a real
-  machine.
+- **A real machine**: see "Where this stands".
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
 - **More in the driver.** What it has now is what the protocol already asked of ring 0. Next, in the order that
@@ -132,7 +143,19 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 - **Windows NT 3.51, 64-bit Windows, Vista and later** (services there have no desktop): not tried, not expected to
   work as it is.
 
-## Windows 2000 in QEMU, for testing this
+## Windows in QEMU, for testing this
+
+Windows XP (SP3): `-M pc -accel kvm -cpu pentium3`, IDE, `-vga cirrus`, `-net nic,model=rtl8139`; installs
+unattended from an answer file on a floppy (`winnt.sif` with `Repartition=Yes`), and `[GuiRunOnce]` can turn the
+firewall off and run `COMRADNT /install` off the same floppy.
+
+Windows NT 4 (the 1996 CD, SP1): `-M pc,acpi=off -accel kvm -cpu pentium -m 64`, a 2 GB IDE disk, `-vga cirrus`.
+Setup is walked by keyboard (no answer file from the CD). In its display step, Test hangs on a yellow screen:
+Cancel instead (it runs in VGA). Neither the AMD PCnet driver on the CD nor the NE2000 one (`ne2k_isa`) started
+the network. A ready-made Virtual PC image of NT 4 SP6a stopped with STOP 0x0000000A at start-up.
+
+Windows 2000:
+
 
 What it took (QEMU 10): `-M pc,acpi=off -cpu pentium -accel tcg -win2k-hack`, an IDE disk, `-vga cirrus`,
 `-net nic,model=pcnet`. With KVM the first start after the text part of setup hangs at "Starting up". Setup may
