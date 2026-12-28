@@ -66,8 +66,17 @@ static int serial_open( void )
   DCB          dcb;
   COMMTIMEOUTS to;
 
+  int          tries;
+
   sprintf( name, "\\\\.\\COM%d", cfg_com );
-  g_com = CreateFileA( name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL );
+  /* A copy of this service that was just stopped (/install with new switches)
+     may still be on its way out with the port open: wait for it. */
+  for ( tries = 0; tries < 30; tries++ ) {
+    g_com = CreateFileA( name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL );
+    if ( g_com != INVALID_HANDLE_VALUE
+         || ( GetLastError( ) != ERROR_ACCESS_DENIED && GetLastError( ) != ERROR_SHARING_VIOLATION ) ) break;
+    Sleep( 500 );
+  }
   if ( g_com == INVALID_HANDLE_VALUE ) { say( "COM%d: can't be opened (error %lu)", cfg_com, GetLastError( ) ); return 0; }
   memset( &dcb, 0, sizeof( dcb ) );
   dcb.DCBlength = sizeof( dcb );
