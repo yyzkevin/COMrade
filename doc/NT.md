@@ -82,6 +82,9 @@ The switches are the DOS agent's where they mean the same. `/install` registers 
 Windows from then on, before anyone logs on), and the service loads the driver. `COMRADNT /remove` stops and removes
 both. `COMRADNT /run ...` runs it in the foreground instead, for trying it.
 
+`/install` again with other switches changes a running agent's links, and can be typed through the agent itself
+(`run_command`), as `COMRADE /R` on DOS: the link drops while the service restarts and comes back as asked.
+
 Plain TCP, no TLS, as on DOS: the pairing code is the only key.
 
 Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away until the port is let through:

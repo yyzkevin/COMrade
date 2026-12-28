@@ -645,10 +645,15 @@ static DWORD WINAPI shell_thread( LPVOID arg )
   return 0;
 }
 
-static void shell_stop( void )
+/* End the shell.  What it started is ended with it when a new shell takes
+   its place; when the service itself stops it is left alone, so that
+   `COMRADNT /install ...` typed at this very shell (run_command) can stop
+   the service, change its switches and start it again - as COMRADE /R does
+   on DOS. */
+static void shell_stop( int family )
 {
   if ( g_sh_proc ) {
-    kill_family( g_sh_pid, 0 );                  /* what it started, then the shell itself */
+    if ( family ) kill_family( g_sh_pid, 0 );
     TerminateProcess( g_sh_proc, 1 ); CloseHandle( g_sh_proc ); g_sh_proc = NULL; g_sh_pid = 0;
   }
   if ( g_sh_in )   { CloseHandle( g_sh_in ); g_sh_in = NULL; }
@@ -668,7 +673,7 @@ static int shell_start( void )
   char   cmd[ MAX_PATH + 8 ], dir[ MAX_PATH ];
   DWORD  tid;
 
-  shell_stop( );
+  shell_stop( 1 );
   sa.nLength = sizeof( sa ); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
   if ( !CreatePipe( &in_rd, &in_wr, &sa, 0 ) ) return 0;
   if ( !CreatePipe( &out_rd, &out_wr, &sa, 0 ) ) { CloseHandle( in_rd ); CloseHandle( in_wr ); return 0; }
@@ -944,7 +949,7 @@ static int agent_start( void )
 
 static void agent_stop( void )
 {
-  shell_stop( );
+  shell_stop( 0 );
   if ( g_drv != INVALID_HANDLE_VALUE ) { CloseHandle( g_drv ); g_drv = INVALID_HANDLE_VALUE; }
 }
 
@@ -990,6 +995,18 @@ static VOID WINAPI service_main( DWORD argc, LPSTR *argv )
 
 /* ---- installing ---- */
 
+/* Stop a service and wait until it has (15 s at most). */
+static void stop_and_wait( SC_HANDLE svc )
+{
+  SERVICE_STATUS st;
+  int i;
+  ControlService( svc, SERVICE_CONTROL_STOP, &st );
+  for ( i = 0; i < 60; i++ ) {
+    if ( !QueryServiceStatus( svc, &st ) || st.dwCurrentState == SERVICE_STOPPED ) break;
+    Sleep( 250 );
+  }
+}
+
 static int install( const char *args )
 {
   SC_HANDLE scm, svc;
@@ -1001,9 +1018,7 @@ static int install( const char *args )
   sprintf( bin, "\"%s\" /service%s", exe, args );
   svc = OpenServiceA( scm, SERVICE_NAME, SERVICE_ALL_ACCESS );
   if ( svc ) {
-    SERVICE_STATUS st;
-    ControlService( svc, SERVICE_CONTROL_STOP, &st );
-    Sleep( 1500 );
+    stop_and_wait( svc );
     ChangeServiceConfigA( svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin,
                           NULL, NULL, NULL, NULL, NULL, NULL );
   } else {
@@ -1021,11 +1036,9 @@ static int install( const char *args )
 
 static void remove_one( SC_HANDLE scm, const char *name )
 {
-  SERVICE_STATUS st;
   SC_HANDLE svc = OpenServiceA( scm, name, SERVICE_ALL_ACCESS );
   if ( !svc ) return;
-  ControlService( svc, SERVICE_CONTROL_STOP, &st );
-  Sleep( 1500 );
+  stop_and_wait( svc );
   DeleteService( svc );
   CloseServiceHandle( svc );
 }
