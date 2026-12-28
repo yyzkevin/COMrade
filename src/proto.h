@@ -62,6 +62,8 @@
                                     bottom row first, packed as WIN_VMEM's */
 #define OP_WIN_PEEK     0x27     /* [linear address:4][len:2] -> memory as Windows' system VM sees it */
 #define OP_WIN_POKE     0x28     /* [linear address:4][bytes] */
+/* On Windows NT the agent is a service with a kernel driver (src/nt, doc/NT.md) and answers all of the
+   above itself, in the same form; HELLO's "windows" byte is 3 there. */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81

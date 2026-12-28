@@ -2,11 +2,12 @@
 
 The single human-readable spec for the binary protocol spoken over the serial
 line between the DOS resident agent (`COMRADE.EXE`) and the Python bridge
-(`comrade`). The two codecs that must match this doc:
+(`comrade`). The codecs that must match this doc:
 
 - **DOS side:** `src/proto.h` (opcodes/constants) + the emit/parse code in
   `src/resident.cpp`, `src/fileops.cpp`, `src/dirlist.cpp`, `src/capture.cpp`,
   `src/lzss.cpp`.
+- **Windows NT side:** `src/nt/core.c`, with the same `src/proto.h` (doc/NT.md).
 - **Host side:** `comrade/protocol.py` (the full codec; also used by the test
   double `tests/mock_dos.py`).
 
@@ -200,6 +201,16 @@ the device. The requests below are the device's own; it answers them with the re
 that starts with a status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says whether it is there: after
 `flags | ip | peer | port` come `windows:1` (0 none, 1 standard mode, 2 386 enhanced) and `vmm:2` (the VMM's version,
 030Ah or 0400h, once the device answers; else 0).
+
+**Windows NT** (`windows` = 3, and the word after it the system's version: 0400h NT 4, 0500h 2000, 0501h XP). The
+agent there is a service with a kernel driver (doc/NT.md) and speaks this protocol as it stands: no request or
+answer has a different form. What differs is what stands behind a few of them: KEYS_SEND, CONSOLE_GET and SCREEN_GET
+are the agent's own command shell (cmd.exe) where on DOS they are the prompt and the console; KEYS_RAW types on the
+desktop, as WIN_KEYS does; MEM_READ / MEM_WRITE are physical memory; WIN_PEEK / WIN_POKE go by the kernel's linear
+addresses; WIN_GRAB's picture is ready at once; WIN_VGA, WIN_DAC and WIN_VMEM answer with status `BAD_ARGS`;
+WIN_INFO's `device` is 81h and its flags can have 10h (the kernel driver answers; without it memory and ports answer
+with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO and may send an answer of up to 40000 bytes (a part
+of WIN_GRAB's picture).
 
 - **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is

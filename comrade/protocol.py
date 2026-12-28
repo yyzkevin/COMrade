@@ -466,6 +466,7 @@ def unpack_win_info(p: bytes) -> dict:
     return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
             "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "packed": bool(flags & 4),
             "windows_calls": bool(flags & 8),
+            "driver": bool(flags & 0x10),           # Windows NT: COMRADE's kernel driver answers (memory, ports)
             "answered": struct.unpack_from("<I", p, 18)[0] if len(p) >= 22 else None}
 
 
@@ -731,6 +732,10 @@ def pack_error(code: int, msg: str = "") -> bytes:
 
 # -------------------------------------------------- DOS -> host payload parsers (host side)
 
+WIN_MODES = ("none", "standard", "enhanced", "nt")      # HELLO's "windows" byte
+WIN_MODE_NT = 3
+
+
 def unpack_hello(p: bytes):
     ver, cols, rows, chunk_max = struct.unpack_from("<BBBH", p, 0)
     machine, off = _unpack_str(p, 5)
@@ -749,9 +754,10 @@ def unpack_hello(p: bytes):
         out["serial"] = bool(flags & 4)
     if len(p) >= off + 14:
         # Newer still: Windows. mode 0 none, 1 standard, 2 386 enhanced; vmm is set once COMRADE's
-        # device is loaded there and answers the WIN_* requests.
+        # device is loaded there and answers the WIN_* requests. mode 3 is Windows NT (COMRADNT, src/nt): the
+        # agent is a service there and answers them itself, and the version is the system's (4.00, 5.00, 5.01).
         mode, vmm = p[off + 11], struct.unpack_from("<H", p, off + 12)[0]
-        out["windows"] = {"mode": ("none", "standard", "enhanced")[mode] if mode < 3 else str(mode),
+        out["windows"] = {"mode": WIN_MODES[mode] if mode < len(WIN_MODES) else str(mode),
                           "device": bool(vmm), "version": f"{vmm >> 8}.{vmm & 255:02d}" if vmm else None}
     return out
 

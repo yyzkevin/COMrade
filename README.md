@@ -264,7 +264,7 @@ prompt), and `dos_status` says so.
 
 | Path | What |
 |---|---|
-| `src/` | the DOS agent (C++/asm, Open Watcom); `src/vxd/`: its device for Windows' 386 enhanced mode |
+| `src/` | the DOS agent (C++/asm, Open Watcom); `src/vxd/`: its device for Windows' 386 enhanced mode; `src/nt/`: the Windows NT agent (`build-nt.sh`) |
 | `comrade/` | the Python MCP bridge (`bootstrap.py`: installing COMRADE over a CTTY console) |
 | `tools/pi-relay.py` | serial↔TCP relay for a remote/Windows control host |
 | `dist/COMRADE.EXE` | prebuilt agent binary |
@@ -272,6 +272,7 @@ prompt), and `dos_status` says so.
 | `doc/PROTOCOL.md` | wire protocol spec |
 | `doc/SCREEN.md` | the screen channel: endpoints, tools, the socket protocol, writing a driver |
 | `doc/WINDOWS.md` | COMRADE while Windows runs: what works, how the device (`src/vxd/`) is loaded and reached |
+| `doc/NT.md` | COMRADE on Windows NT (NT 4, 2000, XP): a service and a kernel driver (`src/nt/`) speaking the same protocol; built, not yet run on Windows |
 | `STATUS.md` | architecture, design rationale, hardware bring-up |
 | `tests/` | Python unit suite + the QEMU end-to-end harness |
 

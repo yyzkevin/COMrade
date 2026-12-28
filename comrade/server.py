@@ -1587,6 +1587,7 @@ async def update_agent(host_path: str | None = None,
                        dos_path: str = "C:\\COMRADE.EXE", backup: bool = True,
                        timeout: float = 90.0, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    _not_on_nt(cm, "update_agent")
     host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     with open(host_path, "rb") as f:
         new_bytes = f.read()
@@ -1609,6 +1610,14 @@ async def update_agent(host_path: str | None = None,
             "new_version": new_version, "rebooted": went_down,
             "bytes_written": len(new_bytes), "backup": bak,
             "dos_path": dos_path}
+
+
+def _not_on_nt(cm, tool: str) -> None:
+    """COMRADE.EXE is the DOS agent. A Windows NT machine runs COMRADNT.EXE, a service with a driver beside it
+    (doc/NT.md): writing the DOS program there and rebooting would update nothing."""
+    if ((cm.hello or {}).get("windows") or {}).get("mode") == "nt":
+        raise RuntimeError(f"{tool} is for the DOS agent (COMRADE.EXE); this machine runs the Windows NT one "
+                           "(COMRADNT.EXE and COMRADNT.SYS), which has no update tool yet (doc/NT.md)")
 
 
 def _exe_version(path: str):
@@ -1636,6 +1645,7 @@ def _exe_version(path: str):
 @_box_op()
 async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    _not_on_nt(cm, "check_update")
     host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     running = (cm.hello or {}).get("machine")
     available = _exe_version(host_path)
