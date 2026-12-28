@@ -20,6 +20,7 @@ All logging goes to stderr -- stdout is the MCP JSON-RPC channel.
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 import re
 import socket
@@ -119,6 +120,18 @@ CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap re
 EVENTS_KEPT = 64
 
 
+# Health: whether the agent answers on this link and how fast, kept from the requests the tools make and, when the
+# link has been quiet for HEALTH_IDLE seconds with nothing in flight, from one PING of our own (answered from
+# interrupt level: nothing is typed, nothing wakes). A miss is asked again after HEALTH_RETRY; two in a row and
+# the link is taken for dead and dropped, so the reconnect loop takes over (it is what asks a link that doesn't
+# answer, every 15 s at most, and never types into a DOS prompt).
+HEALTH_IDLE = 15.0
+HEALTH_WAIT = 3.0
+HEALTH_RETRY = 5.0
+HEALTH_MISSES = 2
+HEALTH_PING_FRESH = 30.0     # a PING's round trip is the figure shown while it is this recent
+
+
 class ConnectionManager:
     def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX,
                  liveness_timeout: float = 4.0):
@@ -151,6 +164,19 @@ class ConnectionManager:
         # What the machine said unasked (reqId 0), other than HELLO: (op, payload), oldest first. Only the
         # last EVENTS_KEPT are kept, so that nobody reading them costs nothing.
         self.events: asyncio.Queue = asyncio.Queue()
+        # Health (see HEALTH_IDLE above)
+        self.health_idle, self.health_wait, self.health_retry = HEALTH_IDLE, HEALTH_WAIT, HEALTH_RETRY
+        self._health_task: asyncio.Task | None = None
+        self._last_io = time.monotonic()   # the last request sent or frame heard
+        self._ever = False                 # it has answered on this link at some time
+        self._heard_at = 0.0               # when it last did (time.time())
+        self._ms: float | None = None      # the last request's round trip
+        self._ping_ms: float | None = None  # the last PING's, and when
+        self._ping_at = 0.0
+        self._misses = 0                   # our own PINGs unanswered in a row
+        self._state_since = time.time()
+        self._state_was = "none"
+        self.health_pings = 0              # PINGs sent because the link was idle
 
     # ------------------------------------------------------------- lifecycle
 
@@ -164,6 +190,8 @@ class ConnectionManager:
         """
         self._open_stream = open_stream
         self._closing = False
+        if self.health_idle and (self._health_task is None or self._health_task.done()):
+            self._health_task = asyncio.create_task(self._health_loop())
         if not await self._connect_attempt():
             self._schedule_reconnect()
 
@@ -230,7 +258,7 @@ class ConnectionManager:
 
     async def stop(self):
         self._closing = True
-        for task in (self._liveness_task, self._reconnect_task, self._reader_task):
+        for task in (self._health_task, self._liveness_task, self._reconnect_task, self._reader_task):
             if task:
                 task.cancel()
                 try:
@@ -300,6 +328,8 @@ class ConnectionManager:
                     frames = []
                 if self._framer.peer_crc is not None:    # mirror the box's wire format
                     self._tx_crc = self._framer.peer_crc
+                if frames:
+                    self._heard()
                 for op, req_id, payload in frames:
                     log.debug("rx frame op=%#x reqId=%d len=%d", op, req_id, len(payload))
                     if req_id == 0:
@@ -426,6 +456,68 @@ class ConnectionManager:
             n += 1
         return n
 
+    # ------------------------------------------------------------- health
+
+    def _heard(self, ms: float | None = None, ping: bool = False):
+        """The agent said something on this link (an answer, with its round trip, or anything unasked)."""
+        self._last_io = time.monotonic()
+        self._heard_at = time.time()
+        self._ever = True
+        self._misses = 0
+        if ms is not None:
+            self._ms = ms
+            if ping:
+                self._ping_ms, self._ping_at = ms, self._heard_at
+
+    def _health_state(self) -> str:
+        if self.console_mode:
+            return "console"                       # a DOS prompt has the line
+        if self.connected.is_set():
+            return "ok" if self._misses < HEALTH_MISSES else "lost"
+        return "lost" if self._ever else "none"    # it answered before / it never has
+
+    def health(self) -> dict:
+        """{state: ok | lost | none | console, ms, at, since, misses}: ms is the last round trip (a PING's while
+        one is recent, since a file request's says more about DOS than about the link), at when it last answered
+        and since when the state began (both time.time(); at is None if it never answered)."""
+        state = self._health_state()
+        if state != self._state_was:
+            self._state_was, self._state_since = state, time.time()
+        ms = self._ping_ms if (self._ping_ms is not None and time.time() - self._ping_at <= HEALTH_PING_FRESH) else self._ms
+        return {"state": state, "ms": None if ms is None else round(ms, 1),
+                "at": round(self._heard_at, 1) if self._ever else None,
+                "since": round(self._state_since, 1), "misses": self._misses}
+
+    async def _health_loop(self):
+        """Ask the agent when nobody else has for a while. Only on a link that is up and answering COMRADE's
+        protocol, with no request in flight: never into a DOS prompt, never beside a tool's work."""
+        try:
+            while not self._closing:
+                await asyncio.sleep(min(1.0, max(0.05, self.health_idle / 5)))
+                if (self._closing or not self.connected.is_set() or self.console_mode
+                        or self._writer is None or self._pending):
+                    continue
+                wait = self.health_retry if self._misses else self.health_idle
+                if time.monotonic() - self._last_io < wait:
+                    continue
+                self.health_pings += 1
+                try:
+                    await self.request(Op.PING, b"", self.health_wait, _liveness=True)
+                except TimeoutError as exc:
+                    if self._closing or not self.connected.is_set():
+                        continue
+                    self._misses += 1
+                    self._last_io = time.monotonic()
+                    if self._misses >= HEALTH_MISSES:
+                        log.warning("DOS agent not answering on an idle link (%s); dropping it to reconnect", exc)
+                        self.health()                      # (the state is noted as lost from now)
+                        self.drops += 1
+                        self._drop_link()
+                except (ConnectionError, OSError, DosError):
+                    continue                               # the link went, or a console took the line
+        except asyncio.CancelledError:
+            pass
+
     # ------------------------------------------------------------- request core
 
     def _alloc_req(self) -> int:
@@ -473,10 +565,16 @@ class ConnectionManager:
         rid = self._alloc_req()
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[rid] = fut
+        t0 = self._last_io = time.monotonic()
         try:
             self._writer.write(self._wire(op, rid, payload))
             await self._writer.drain()
-            return await asyncio.wait_for(fut, timeout=timeout)
+            res = await asyncio.wait_for(fut, timeout=timeout)
+            self._heard((time.monotonic() - t0) * 1000.0, ping=(op == Op.PING))
+            return res
+        except DosError:
+            self._heard((time.monotonic() - t0) * 1000.0)      # an error is an answer too
+            raise
         except asyncio.TimeoutError:
             self._pending.pop(rid, None)
             if not _liveness:
@@ -789,7 +887,7 @@ class ConnectionManager:
     def status(self) -> dict:
         mode = "comrade" if self.connected.is_set() else ("console" if self.console_mode else "waiting")
         out = {"connected": self.connected.is_set(), "mode": mode, "dos": self.hello,
-               "chunk_max": self.chunk_max, "silent_drops": self.drops}
+               "chunk_max": self.chunk_max, "silent_drops": self.drops, "health": self.health()}
         if self.console_mode:
             out["console_prompt"] = self.console_prompt
             out["hint"] = ("A plain DOS prompt (CTTY) is on this line, not COMRADE: "

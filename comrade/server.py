@@ -36,6 +36,7 @@ import asyncio
 import re
 import base64
 import functools
+import json
 import logging
 import os
 import time
@@ -117,6 +118,11 @@ class NoAgent:
                            "it. screen, keys_send, key_down, key_up, screenshot and the mouse tools do.")
 
 
+def _route_kind(sp: dict) -> str:
+    """"serial" for a serial line (a port, a serial server, or one reached over TCP: line:), "network" otherwise."""
+    return "serial" if sp["transport"] in ("serial", "rfc2217") or sp.get("line") else "network"
+
+
 class Machine:
     """One DOS box: its connection, and whether THIS process owns its link.
 
@@ -180,9 +186,21 @@ class Machine:
         return self.both
 
     def channels(self) -> list[str]:
-        kinds = [sp["transport"] for sp in (self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec])]
-        return (["serial" if k in ("serial", "rfc2217") else "network" for k in kinds if k != "none"]
+        specs = self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec]
+        return ([_route_kind(sp) for sp in specs if sp["transport"] != "none"]
                 + (["screen"] if self.screen or self.win else []))
+
+    def health(self) -> dict:
+        """Whether COMRADE answers on each of the machine's routes, and how fast: {held, route, routes}. `held` is
+        whether this bridge has the machine's link now (another session's bridge may; then nothing is known
+        here), `route` the one requests go over ("serial" or "network"), and `routes` each one's
+        {state: ok | lost | none | console, ms, at, since, misses} (ConnectionManager.health)."""
+        if not self.routes or not self.active:
+            return {"held": bool(self.active), "route": None, "routes": {}}
+        kinds = [(_route_kind(sp), cm) for sp, cm in self.routes]
+        using = self.cm.pick() if isinstance(self.cm, DualLink) else self.cm
+        return {"held": True, "route": next((k for k, cm in kinds if cm is using), None),
+                "routes": {k: cm.health() for k, cm in kinds}}
 
     def endpoint(self) -> str:
         parts = [] if self.spec["transport"] == "none" else [self.agent_endpoint()]
@@ -685,6 +703,46 @@ def bundled_exe() -> str | None:
     return None
 
 
+def _health_snapshot() -> dict:
+    return {name: m.health() for name, m in sorted(_machines.items()) if m.routes}
+
+
+def _write_health(path: str, snap: dict) -> None:
+    """{"at": now, "machines": {name: Machine.health()}} to `path`, whole or not at all (a rename)."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": round(time.time(), 1), "machines": snap}, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.debug("health file %s: %s", path, exc)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+async def _health_file_loop(path: str, every: float = 1.0) -> None:
+    """COMRADE_HEALTH_FILE: every machine's health where a host program can read it without calling a tool.
+    Written when something changed, once a second at most, and at least every 30 s so its age says the bridge
+    is alive; removed when the bridge stops."""
+    last, last_at = None, 0.0
+    try:
+        while True:
+            snap = _health_snapshot()
+            if snap != last or time.monotonic() - last_at >= 30.0:
+                _write_health(path, snap)
+                last, last_at = snap, time.monotonic()
+            await asyncio.sleep(every)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def _lifespan(_server: FastMCP):
     _state["started"] = True
@@ -696,9 +754,17 @@ async def _lifespan(_server: FastMCP):
     global _listing
     _listing = _Listing() if CONFIG.get("machines_from") else None
     await _look_for_machines()
+    health_path = os.environ.get("COMRADE_HEALTH_FILE", "").strip()
+    health_task = asyncio.create_task(_health_file_loop(health_path)) if health_path else None
     try:
         yield {"machines": _machines}
     finally:
+        if health_task is not None:
+            health_task.cancel()
+            try:
+                await health_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         for m in list(_machines.values()):
             await m.stop()
         _machines.clear()
@@ -729,6 +795,7 @@ async def dos_status(machine: MachineArg = None) -> dict:
     st = cm.status()
     if m is not None:
         st["channels"] = m.channels()
+        st["health"] = m.health()
         if m.best_screen() is not None:
             st["screen"] = m.best_screen().status()
     if m is not None and m.lock is not None:
@@ -768,6 +835,7 @@ async def machines_list() -> dict:
     for name, m in sorted(_machines.items()):
         st = m.cm.status()
         st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
+        st["health"] = m.health()
         if m.screen is not None:
             st["screen"] = m.screen.status()
         if not m.active and (m.routes or not m.listed):
