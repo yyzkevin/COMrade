@@ -151,3 +151,15 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   at a time. A window is matched by its title and class only, and the hook's own quick match only when the title
   is the one the window was made with.
 - **OS/2**: no.
+
+### A field's own text
+
+In the list of a window's controls, a control with no caption whose class is Edit, ComboBox, RichEdit or ListBox is
+asked itself (SendMessage: WM_GETTEXT; a list box's chosen line with LB_GETCURSEL and LB_GETTEXT), since
+GetWindowText gives nothing for a field in another program on Windows 95. Seen on Windows 95 (Notepad's Open
+dialog: `hello.txt`, `Text Documents`; the Run box; Display Properties' lists: `(None)`; Network's logon box) and on
+Windows 3.1 (the Run box and the Open dialog's File Name). This waits for the program that owns the control: a
+program that has hung holds the device's Windows calls until it answers. So it is done only for a list of controls
+that was asked for, never for a trigger and never in the hook, and `controls(hwnd, fields=False)` (what 2) asks
+nothing. Not tried: a hung program, a list box that keeps numbers and not texts (its line is dropped unless it
+reads as text), the four-part address field of TCP/IP Properties (the rig has no network card).
