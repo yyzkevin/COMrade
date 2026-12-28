@@ -132,6 +132,7 @@ wl_looks        dd      0                       ; (for finding faults) looks, by
 wl_in           dd      0
 wl_out          dd      0
 wl_lost         dd      0
+wl_aerr         dd      0                       ; accept's last error
 wl_port         dw      0
 wl_mode         db      0
 wl_st           db      WL_OFF
@@ -798,11 +799,9 @@ st_s0:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0
         movzx   esi, ax
         cmp     esi, 0FFFFh
         jne     st_s1
-        ws      WS_error
+        ws      WS_error                        ; no socket to be had: Windows Sockets is there, TCP/IP is not
         call    wl_err
-        mov     eax, 5000
-        call    wl_pause
-        ret
+        jmp     st_nosock
 st_s1:  push    esi
         call    wl_nowait
         pop     esi
@@ -960,7 +959,11 @@ wl_accept proc near
         ws      WS_accept
         movzx   esi, ax
         cmp     esi, 0FFFFh
-        je      wc_ret
+        jne     wla_0
+        ws      WS_error                        ; "would wait" is the usual answer
+        mov     wl_aerr, eax
+        ret
+wla_0:
         push    esi
         mov     eax, wl_c
         cmp     eax, 0FFFFh
@@ -1051,7 +1054,9 @@ wl_dbg  proc near
         mov     [edi+35], ax
         mov     al, byte ptr wl_mark
         mov     [edi+37], al
-        mov     eax, 38
+        mov     eax, wl_aerr
+        mov     [edi+38], ax
+        mov     eax, 40
         ret
 wl_dbg  endp
 
