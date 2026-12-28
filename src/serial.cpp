@@ -164,14 +164,18 @@ static void __interrupt __far uart_isr( void )
    the interrupt handlers: only with the core lock, on the private stack. */
 static void __far event_service( void )
 {
+  win_blk.rsv = 3;
   resident_event( );
+  win_blk.rsv = 4;
   core_service( );                               /* releases the lock */
 }
 
 void __far __loadds win_event( void )
 {
+  win_blk.rsv = 1;
   _disable( );
   if ( g_core_busy ) { _enable( ); return; }
+  win_blk.rsv = 2;
   g_core_busy = 1;
   g_fn = event_service;
   pump_priv( );

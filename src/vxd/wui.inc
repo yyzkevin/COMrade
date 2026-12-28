@@ -430,7 +430,27 @@ do_trig proc near
         je      dt_state
         cmp     al, 2
         je      dt_off
+        cmp     al, 9
+        je      dt_dbg
         jmp     bad_args
+
+dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
+        mov     al, ev_dbg
+        mov     [edi+1], al
+        mov     al, ev_tries
+        mov     [edi+2], al
+        mov     eax, hook_calls
+        mov     [edi+3], eax
+        mov     eax, tm_ticks
+        mov     [edi+7], eax
+        mov     esi, blk_lin
+        add     esi, [ebx+CB_High_Linear]
+        mov     eax, [esi+BLK_EVT]
+        mov     [edi+11], eax
+        mov     al, [esi+39]
+        mov     [edi+15], al
+        mov     eax, 16
+        ret
 
 dt_off:                                         ; [2] -> [status]
         mov     trig_state, TS_NONE
@@ -826,6 +846,7 @@ tm_start endp
 tm_proc proc near
         pushad
         mov     tm_handle, 0
+        inc     tm_ticks
         cmp     trig_state, TS_ARMED
         jne     tp_1
         VxDcall VMM_Get_System_Time
@@ -907,8 +928,10 @@ ev_make endp
 ; asks back for the event (do_event) and sends it; if not it returns at
 ; once, and tm_proc comes here again.  EBX = the VM, EBP = its registers.
 ev_tsr proc near
+        mov     ev_dbg, 1
         cmp     ev_pending, 0
         je      et_ret
+        mov     ev_dbg, 2
         mov     esi, blk_lin
         or      esi, esi
         jz      et_ret
@@ -918,6 +941,7 @@ ev_tsr proc near
         mov     eax, ecx
         or      eax, edx
         jz      et_ret
+        mov     ev_dbg, 3
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
@@ -928,6 +952,7 @@ ev_tsr proc near
         movzx   edx, word ptr [esi+BLK_EVT]
         VxDcall VMM_Simulate_Far_Call
         VxDcall VMM_Resume_Exec
+        mov     ev_dbg, 4
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
