@@ -447,7 +447,9 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         add     esi, [ebx+CB_High_Linear]
         mov     eax, [esi+BLK_EVT]
         mov     [edi+11], eax
-        mov     eax, 15
+        mov     eax, trig_looks
+        mov     [edi+15], eax
+        mov     eax, 19
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -625,6 +627,7 @@ trig_work endp
 
 ; The stages not yet met, in order, as far as they are met now.
 trig_eval proc near
+        inc     trig_looks
 te_loop:
         cmp     trig_state, TS_ARMED
         jne     te_ret

@@ -298,6 +298,7 @@ trig_elapsed    dd      0
 trig_tlen       dd      0
 ev_len          dd      0
 tm_ticks        dd      0
+trig_looks      dd      0
 ev_dbg          db      0
                 align   4
 ui_state        db      GS_NONE
