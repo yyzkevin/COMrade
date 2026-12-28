@@ -116,6 +116,7 @@ def test_wire():
     assert q[13] == 2 and struct.unpack_from("<H", q, 14)[0] == len(r.a) and len(q) == 16 + len(r.a) + 32
     st = memfind.unpack_state(bytes([0, 4, 1]) + struct.pack("<IIBIIIIII", 0x1234, 0xFFFFFFFF, 2, 9, 100, 40, 1, 250, 7))
     assert st["state"] == "full" and st["next"] == 0x1234 and st["held"] == 2 and st["found"] == 9 and st["ms"] == 250
+    assert st["pages_seen_before"] == 0 and memfind.pack_start(0, 0, s, every_view=True)[1] == 1
     hit = struct.pack("<IHBB", 0x80001234, 5, 3, 8) + b"xyzHello" + bytes(24)
     assert memfind.unpack_hits(bytes([0, 1]) + hit) == [{"address": 0x80001234, "length": 5, "before": 3, "bytes": b"xyzHello"}]
     who = memfind.unpack_who(bytes([0]) + struct.pack("<HIIBB", 0x127, 0x80500000, 0x1FFF, 0xF3, 7) + b"NOTEPAD")

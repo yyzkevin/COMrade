@@ -30,9 +30,12 @@
 ;      never brings a page back from the swap file: what is paged out is not
 ;      searched.  A place is found when all of it lies in the page it starts in
 ;      and the one after (both there).  The first megabyte and the HMA are the
-;      system VM's, as with MEM_READ; the same memory seen again further up
-;      (the system VM's own high addresses) is left out, and so are this
-;      device's own buffers and the request itself, which hold the pattern.
+;      system VM's, as with MEM_READ.  The same page of memory often shows at
+;      several addresses (the system VM's memory again further up, and where
+;      Windows 3.1 maps it for its programs): it is looked through once, at
+;      the lowest of them (start's flags bit 0: at each).  This device's own
+;      buffers and the resident part's memory, which hold the pattern and the
+;      places found, are left out.
 ;      Above that, memory is as it stands when each slice runs: in Windows 95
 ;      a 32-bit program's own addresses (00400000-7FFFFFFF) are those of
 ;      whichever program runs at that moment.
@@ -54,6 +57,8 @@ FJC_HOLES        equ 32768           ; pages that are not there, passed in a sli
 FJ_TICK_MS      equ 2               ; between slices
 FJ_BUDGET_MS    equ 12              ; a slice ends early after this long
 FJ_BATCH        equ 1024            ; page-table entries fetched at a time
+FJ_SEENFRAMES   equ 20000h          ; pages of the machine's own memory told apart (512 MB)
+FJ_XMAX         equ 40              ; pages of the resident part left out
 
 _LDATA  segment dword public use32 'CODE'
 
@@ -61,7 +66,7 @@ fj_lo           label   byte                ; (from here to fj_hi is never searc
 fj_state        db      FJ_NONE
 fj_kind         db      0
 fj_max          db      0
-fj_pad          db      0
+fj_flags        db      0
 fj_cur          dd      0                   ; the next address to try
 fj_first0       dd      0                   ; where it began
 fj_last         dd      0                   ; the last address to try
@@ -75,8 +80,12 @@ fj_ms           dd      0                   ; time spent, without the waits for 
 fj_t0           dd      0
 fj_ticks        dd      0
 fj_tm           dd      0
-fj_req_lo       dd      0
-fj_req_hi       dd      0
+fj_req_lo       dd      0                   ; in the page in hand: not from here
+fj_req_hi       dd      0                   ;   to here (the resident part's own memory)
+fj_seen         dd      0                   ; -> a bit for each page of memory looked through
+fj_dups         dd      0                   ; pages passed because they were seen at another address
+fj_claim        dd      -1                  ; the page (as asked for) whose bit this search set last
+fj_xn           dd      0
 fj_plen         dd      0
 fj_proglen      dd      0
 fj_p            dd      0                   ; the page in hand, as asked for
@@ -102,6 +111,7 @@ fj_firstb       db      256 dup (0)
 fj_prog         db      FJ_PROGMAX + 40 dup (0)
 fj_pte          dd      FJ_BATCH + 2 dup (0)
 fj_stack        dd      FJ_STACKN * 2 dup (0)
+fj_xtab         dd      FJ_XMAX * 2 dup (0) ; page of memory, from | to shl 16
 fj_hits         db      FJ_MAXHITS * FJ_HITBYTES dup (0)
 fj_hi           label   byte
 
@@ -112,11 +122,12 @@ _LTEXT  segment dword public use32 'CODE'
 
 ; WIN_FIND.  EBX = VM, EDX -> request, ECX = its length, EDI -> answer, EBP =
 ; room.  Returns EAX = the answer's length.
-;   [0][flags][start:4][length:4, 0 = to the end][places, 0 = 64][pages a slice:2, 0 = 256][kind]
+;   [0][flags, 1 = every address a page shows at][start:4][length:4, 0 = to the end][places, 0 = 64][pages a slice:2, 0 = 256][kind]
 ;        kind 1: [n][pattern n][mask n]      kind 2: [n:2][program n][first bytes: 32]
 ;                                           -> [status]   (ST_BUSY while one runs)
 ;   [1]  how it stands -> [status][state][kind][next:4][last:4][places held][places in all:4]
 ;                         [pages passed:4][pages looked through:4][gave up:4][ms:4][slices:4]
+;                         [pages seen before at another address:4]
 ;   [2]  stop          -> [status]
 ;   [3][from]          -> [status][count] count x [address:4][length:2][before][bytes][32 bytes]
 ;   [4]  go on after "full" (the places held are let go) -> [status]
@@ -219,17 +230,7 @@ dfs_f1: mov     al, cl
         jb      dfs_f1
         pop     ecx
         mov     fj_kind, 1
-dfs_go: ; --- the request itself holds the pattern: where it lies, as searched
-        push    ebx                             ; (EBX was used above: the VM again)
-        VxDcall VMM_Get_Cur_VM_Handle
-        mov     eax, edx
-        sub     eax, [ebx+CB_High_Linear]
-        pop     ebx
-        mov     esi, sys_vm
-        add     eax, [esi+CB_High_Linear]
-        mov     fj_req_lo, eax
-        add     eax, ecx
-        mov     fj_req_hi, eax
+dfs_go:
         ; --- the range
         mov     eax, [edx+2]
         mov     fj_cur, eax
@@ -263,6 +264,28 @@ dfs_s1: mov     fj_slice, eax
         mov     fj_ms, eax
         mov     fj_ticks, eax
         mov     fj_pcount, eax
+        mov     fj_dups, eax
+        mov     fj_claim, -1
+        mov     al, [edx+1]
+        mov     fj_flags, al
+        ; --- each page of the machine's memory is looked through once, at the lowest address it shows at
+        ;     (flags bit 0: at every address it shows at); the resident part's own memory, which holds the
+        ;     requests and the answers, not at all
+        cmp     fj_seen, 0
+        jne     dfs_b1
+        push    1                               ; filled with zeros
+        push    FJ_SEENFRAMES / 8
+        VxDcall VMM_HeapAllocate
+        add     esp, 8
+        mov     fj_seen, eax
+dfs_b1: mov     edi, fj_seen
+        or      edi, edi
+        jz      dfs_b2
+        mov     ecx, FJ_SEENFRAMES / 32
+        xor     eax, eax
+        cld
+        rep     stosd
+dfs_b2: call    fj_xbuild
         VxDcall VMM_Get_System_Time
         mov     fj_t0, eax
         mov     fj_state, FJ_RUN
@@ -304,7 +327,9 @@ dfi_state:
 dst_1:  mov     [edi+28], eax
         mov     eax, fj_ticks
         mov     [edi+32], eax
-        mov     eax, 36
+        mov     eax, fj_dups
+        mov     [edi+36], eax
+        mov     eax, 40
         ret
 
 dfi_stop:
@@ -541,7 +566,44 @@ ft_v:   call    fj_view
         call    fj_pteof
         test    al, 1
         jz      ft_absent
-        mov     edx, fj_v
+        mov     ecx, eax
+        shr     ecx, 12                         ; ECX = the page of memory behind it
+        xor     edx, edx
+        mov     fj_req_lo, edx
+        mov     fj_req_hi, edx
+        mov     edx, fj_p
+        cmp     edx, fj_claim                   ; (back in a page after a find)
+        je      ft_nd
+        test    fj_flags, 1
+        jnz     ft_nd
+        mov     edx, fj_seen
+        or      edx, edx
+        jz      ft_nd
+        cmp     ecx, FJ_SEENFRAMES
+        jae     ft_nd
+        bts     dword ptr [edx], ecx
+        jc      ft_dup
+        mov     edx, fj_p
+        mov     fj_claim, edx
+ft_nd:  mov     edx, fj_xn                      ; the resident part's?
+        or      edx, edx
+        jz      ft_x9
+ft_x1:  dec     edx
+        cmp     fj_xtab[edx*8], ecx
+        je      ft_x2
+        or      edx, edx
+        jnz     ft_x1
+        jmp     ft_x9
+ft_x2:  mov     eax, fj_xtab[edx*8+4]
+        mov     ecx, fj_v
+        shl     ecx, 12
+        movzx   edx, ax
+        add     edx, ecx
+        mov     fj_req_lo, edx
+        shr     eax, 16
+        add     eax, ecx
+        mov     fj_req_hi, eax
+ft_x9:  mov     edx, fj_v
         cmp     edx, 0FFFFFh
         jne     ft_r1
         or      edx, -1                         ; (the very last byte of all is not read)
@@ -599,6 +661,7 @@ ft_pgdone:
         cmp     eax, FJ_BUDGET_MS
         jb      ft_page
         jmp     ft_yield
+ft_dup: inc     fj_dups
 ft_absent:
         inc     fj_pages
         call    fj_nextpg
@@ -614,6 +677,71 @@ ft_done:
 ft_end: popad
         ret
 fj_tick endp
+
+; Where the resident part lies (from its PSP to the end of its block), page
+; by page: the page of memory behind each, and what of it is the resident
+; part's.  Its buffers hold the requests and the answers, the pattern and the
+; places found among them.
+fj_xbuild proc near
+        pushad
+        mov     fj_xn, 0
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      xb_end
+        mov     ebx, sys_vm
+        mov     ebx, [ebx+CB_High_Linear]
+        movzx   eax, word ptr [esi+ebx+BLK_PSP]
+        cmp     eax, 10h
+        jb      xb_end
+        mov     ecx, eax
+        dec     ecx
+        shl     ecx, 4                          ; its block's header
+        movzx   edx, word ptr [ecx+ebx+3]       ; its size, in paragraphs
+        shl     eax, 4
+        shl     edx, 4
+        add     edx, eax                        ; EAX..EDX: the resident part
+        cmp     edx, 0A0000h
+        ja      xb_end
+xb_1:   cmp     eax, edx
+        jae     xb_end
+        mov     esi, eax
+        shr     esi, 12
+        mov     edi, esi
+        inc     edi
+        shl     edi, 12
+        cmp     edi, edx
+        jbe     xb_2
+        mov     edi, edx                        ; EDI = where this page's piece ends
+xb_2:   push    eax
+        mov     eax, ebx
+        shr     eax, 12
+        add     eax, esi
+        call    fj_pteof
+        mov     ebp, eax
+        pop     eax
+        test    ebp, 1
+        jz      xb_3
+        shr     ebp, 12
+        mov     ecx, fj_xn
+        cmp     ecx, FJ_XMAX
+        jae     xb_end
+        mov     fj_xtab[ecx*8], ebp
+        push    eax
+        and     eax, 0FFFh
+        mov     ebp, edi
+        dec     ebp
+        and     ebp, 0FFFh
+        inc     ebp
+        shl     ebp, 16
+        or      eax, ebp
+        mov     fj_xtab[ecx*8+4], eax
+        pop     eax
+        inc     fj_xn
+xb_3:   mov     eax, edi
+        jmp     xb_1
+xb_end: popad
+        ret
+fj_xbuild endp
 
 ; On to the page after fj_p.  Carry if there is none.
 fj_nextpg proc near
@@ -647,7 +775,7 @@ fs_try: cmp     esi, offset fj_lo               ; not in this device's own buffe
         jb      fs_3
         cmp     esi, offset fj_hi
         jb      fs_no
-fs_3:   cmp     esi, fj_req_lo                  ; nor in the request
+fs_3:   cmp     esi, fj_req_lo                  ; nor in the resident part's memory
         jb      fs_4
         cmp     esi, fj_req_hi
         jb      fs_no
@@ -832,6 +960,8 @@ fw_1:   push    0
         sub     ebx, eax
         jb      fw_2
         cmp     ebx, ecx
+        ja      fw_2
+        cmp     ecx, 0FFFFFFh                   ; (not one that spans everything)
         ja      fw_2
         cmp     ecx, fo_limit
         jae     fw_2

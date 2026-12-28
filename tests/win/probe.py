@@ -106,7 +106,7 @@ async def main(argv):
                 for off in range(0, len(data), 16):
                     row = data[off:off + 16]
                     print(f"{addr + off:08X}  {row.hex(' '):<47}  {''.join(chr(v) if 32 <= v < 127 else '.' for v in row)}")
-            elif c == "find":                               # find <kind[,i][,w]> <pattern> <start hex> <length hex, 0 = to the end> [max]
+            elif c == "find":                               # find <kind[,i][,w][,a]> <pattern> <start hex> <length hex, 0 = to the end> [max]
                 from comrade import memfind
                 kinds = cmds.pop(0).split(",")
                 pat, start, length = cmds.pop(0), int(cmds.pop(0), 16), int(cmds.pop(0), 16)
@@ -114,12 +114,12 @@ async def main(argv):
                 clk = __import__("time").monotonic
                 t0 = clk()
                 r = await w.mem_find(pat, kinds[0], start, length, "i" in kinds, "w" in kinds, max_matches=mx,
-                                     timeout_s=float(os.environ.get("FIND_TIMEOUT", "120")))
+                                     timeout_s=float(os.environ.get("FIND_TIMEOUT", "120")), every_view="a" in kinds)
                 st = r["state"]
                 print(f"find: {len(r['matches'])} places, {r['stopped']}, {clk() - t0:.2f} s; device "
                       f"{st.get('ms')} ms in {st.get('slices')} slices, {st.get('pages')} pages passed, "
                       f"{st.get('pages_there')} there ({st.get('pages_there', 0) / 256:.1f} MB), next "
-                      f"{st.get('next', 0):08X}, gave up {st.get('gave_up')}")
+                      f"{st.get('next', 0):08X}, gave up {st.get('gave_up')}, seen before {st.get('pages_seen_before')}")
                 for h in r["matches"][:int(os.environ.get("FIND_SHOW", "12"))]:
                     m = memfind.show(h)
                     own = h.get("owner") or {}

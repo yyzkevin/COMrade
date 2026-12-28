@@ -497,9 +497,11 @@ def make_spec(pattern, kind: str = "text", ignore_case: bool = False, wide: bool
 
 # ---------------------------------------------------------------- the device's requests
 
-def pack_start(start: int, length: int, spec: Spec, places: int = HITS_MAX, slice_pages: int = 0) -> bytes:
-    """length 0: to the end of the address space."""
-    return struct.pack("<BBIIBH", 0, 0, start & 0xFFFFFFFF, length & 0xFFFFFFFF, max(1, min(HITS_MAX, places)),
+def pack_start(start: int, length: int, spec: Spec, places: int = HITS_MAX, slice_pages: int = 0,
+               every_view: bool = False) -> bytes:
+    """length 0: to the end of the address space. every_view: a page of memory that shows at several addresses
+    is looked through at each (the device's default: once, at the lowest)."""
+    return struct.pack("<BBIIBH", 0, 1 if every_view else 0, start & 0xFFFFFFFF, length & 0xFFFFFFFF, max(1, min(HITS_MAX, places)),
                        max(0, min(0xFFFF, slice_pages))) + spec.body()
 
 
@@ -508,7 +510,8 @@ def unpack_state(p: bytes) -> dict:
         raise ValueError(f"WIN_FIND state: status {p[0] if p else '?'}")
     st, kind, cur, last, held, total, pages, there, gave, ms, ticks = struct.unpack_from("<BBIIBIIIIII", p, 1)
     return {"state": STATES.get(st, str(st)), "state_code": st, "kind": kind, "next": cur, "last": last, "held": held,
-            "found": total, "pages": pages, "pages_there": there, "gave_up": gave, "ms": ms, "slices": ticks}
+            "found": total, "pages": pages, "pages_there": there, "gave_up": gave, "ms": ms, "slices": ticks,
+            "pages_seen_before": struct.unpack_from("<I", p, 37)[0] if len(p) >= 41 else 0}
 
 
 def unpack_hits(p: bytes) -> list:
@@ -557,17 +560,17 @@ def show(hit: dict) -> dict:
 
 async def find_on_machine(cm, spec: Spec, start: int = 0, length: int = 0, max_matches: int = HITS_MAX,
                           timeout_s: float = 60.0, slice_pages: int = 0, whose: int = 8,
-                          progress=None) -> dict:
+                          progress=None, every_view: bool = False) -> dict:
     """Run the search in COMRADE's device and bring back the places. Raises protocol.DosError / ValueError when
     the device has no WIN_FIND (an older COMRADE, no Windows): the caller then searches on this side."""
     async def ask(payload: bytes) -> bytes:
         _, p = await cm.request(FIND_OP, payload)
         return p
 
-    p = await ask(pack_start(start, length, spec, min(HITS_MAX, max_matches), slice_pages))
+    p = await ask(pack_start(start, length, spec, min(HITS_MAX, max_matches), slice_pages, every_view))
     if not p or p[0] == 5:
         await ask(b"\x02")                                      # one left running by a caller that went away
-        p = await ask(pack_start(start, length, spec, min(HITS_MAX, max_matches), slice_pages))
+        p = await ask(pack_start(start, length, spec, min(HITS_MAX, max_matches), slice_pages, every_view))
     if not p or p[0]:
         raise ValueError(f"WIN_FIND refused the search (status {p[0] if p else '?'})")
     t0 = time.monotonic()
