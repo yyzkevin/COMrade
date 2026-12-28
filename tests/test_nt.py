@@ -180,6 +180,7 @@ async def test_win_info(nt):
     i = await windows.Windows(cm).info()
     assert i["device"] == 0x81 and i["version"] == "5.00"
     assert i["packed"] and i["windows_calls"] and i["driver"]
+    assert not i["windows_list"]                        # no WIN_UI on NT yet: the bridge must not ask for it
     assert i["keyboard_vm"] == i["system_vm"]           # no DOS boxes to tell apart
 
 
@@ -251,10 +252,12 @@ async def test_keys_and_mouse_go_to_the_desktop(nt):
     await w.click(320, 240)
     await w.move_by(-2, 3)
     log = (root / "desktop.log").read_text().splitlines()
-    assert log[0] == "keys 1d 38 e0 53 e0 d3 b8 9d"
-    assert log[1] == "mouse 8001 32819 32836"           # the middle of pixel (320, 240) of 640 x 480
-    assert log[2:4] == ["mouse 0002 0 0", "mouse 0004 0 0"]
-    assert log[4] == "mouse 0001 -2 3"                  # a distance is signed
+    typed = " ".join(x[5:] for x in log if x.startswith("keys "))      # (in however many requests the bridge sent them)
+    mice = [x for x in log if x.startswith("mouse ")]
+    assert typed == "1d 38 e0 53 e0 d3 b8 9d"
+    assert mice[0] == "mouse 8001 32819 32836"          # the middle of pixel (320, 240) of 640 x 480
+    assert mice[1:3] == ["mouse 0002 0 0", "mouse 0004 0 0"]
+    assert mice[3] == "mouse 0001 -2 3"                 # a distance is signed
     # raw scan codes (KEYS_RAW) are the same keyboard
     assert await cm.send_keys_raw(bytes([0x1E, 0x9E])) == 2
     assert (root / "desktop.log").read_text().splitlines()[-1] == "keys 1e 9e"

@@ -56,6 +56,7 @@ static uint8_t  outbuf[ OUTBUF_SZ ];
 typedef struct { uint8_t __far *buf; unsigned len, cap; } linkbuf;
 static linkbuf  g_lb[ 2 ] = { { 0, 0, INBUF_SZ }, { 0, 0, 0 } };
 static uint8_t  g_link = LINK_SERIAL;            /* where the current reply goes */
+static uint8_t  g_evt_link = LINK_SERIAL;        /* where an event goes: the link its trigger was set on */
 uint8_t         g_serial_on = 0, g_net_on = 0;
 volatile uint8_t g_core_busy = 0;
 static uint8_t *cbuf = 0;                        /* LZSS output scratch, OUTBUF_SZ; 0 = off */
@@ -408,12 +409,22 @@ static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
   return 1;
 }
 
+/* The device has an event: ask it for the payload (it answers OP_WIN_EVENT
+   with the event's frame type) and send that with reqId 0, on the link the
+   trigger was set on (handle() notes it).  With the core lock held (serial.cpp, win_event). */
+void resident_event( void )
+{
+  g_link = g_evt_link;
+  vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
+}
+
 /* One request.  While Windows runs with COMRADE's device in it, the device
    answers (vxd_pass): files, memory and the Windows requests are its work
    there, and this copy only carries the bytes.  Whatever it leaves alone, and
    everything when there is no device, is answered here. */
 static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
+  if ( op == OP_WIN_TRIG && plen && p[0] == 0 ) g_evt_link = g_link;   /* arming: its event comes back this way */
   if ( vxd_pass( op, reqId, p, plen ) ) return;
   switch ( op ) {
     case OP_PING:       send_hello( reqId );        break;   /* PING -> HELLO probe */

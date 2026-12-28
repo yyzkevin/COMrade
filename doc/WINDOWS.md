@@ -13,6 +13,8 @@ is changed. When Windows ends, the resident part answers for itself again.
 | The screen | text, by the agent | no | Windows' picture as GDI copies it; a DOS box from the display itself | Windows' picture as GDI copies it |
 | The keyboard | BIOS buffer, 8042 | no | typed into the VM that has it (VKD) | the same |
 | The mouse | no | no | to a pixel or by a distance, with its buttons, through `mouse_event` | the same |
+| Windows' windows | no | no | listed by USER: titles, classes, places; a dialog's controls with their text | the same |
+| A trigger | no | no | the device watches for a window, a control, and says so by itself | the same |
 
 **Where this stands.** What has run, all over a serial line at 115200:
 
@@ -29,6 +31,21 @@ is changed. When Windows ends, the resident part answers for itself again.
   written and read back; memory by linear address; Windows shut down and the resident part answered again.
   A DOS box in a window takes typing through the device and from the keyboard while requests keep being answered
   (60 of 60), and is closed again. Not tried there: a DOS box that fills the screen, other colour depths.
+
+- Windows' windows and the trigger, on both (Windows 3.1 on QEMU, Windows 95 on 86Box): the top-level windows are
+  listed in 0.03 to 0.09 s and a dialog's controls (14 in Notepad's Open dialog on 3.1, 16 on 95, with their text
+  and places) in 0.03 to 0.07 s; a button clicked at the middle of the place listed for it acts (Cancel closes the
+  dialog). A trigger of two stages (the Open dialog, then its Cancel button) fired about 0.6 s after it was armed
+  and the keys typed, and the event was at the bridge 5 to 20 ms after the device fired it, with nothing asked
+  meanwhile; a trigger whose window never comes says so when its time is up (3.00 s asked, the event at 3.00 s on
+  3.1 and 3.13 s on 95). A dialog opened and closed again by keys sent in one go (gone before any look could
+  see it) was seen every time on both, by the hook itself: 12 of 12 on Windows 95, 14 of 14 on Windows 3.1. Leaving Windows with a trigger armed
+  (3.1: to DOS and `win` again; 95: MS-DOS mode and `exit`) leaves the resident part answering and the device
+  back afterwards with no trigger; a DOS box is found by a trigger on its title, takes keys with requests right
+  behind them, and Windows' windows are still listed while it has the keyboard.
+  Not tried: a program that is hung while its windows are asked about (the device's Windows calls would wait for
+  it, as a picture does), triggers left armed for hours, more than one bridge at a time. On Windows 95 the text
+  of an edit field or a combo box in another program's dialog came back empty; buttons and labels have theirs.
 
 Nothing has run on real hardware or with the link over TCP yet, and the display drivers tried are the ones above.
 
@@ -53,6 +70,11 @@ shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through i
 - `file_*`, `dir_*` and the rest of the file tools are the same tools; the device answers them through Windows.
 - `mem_read`, `mem_write`, `mem_dump`: up to `0xFFFFF` as always. Above that the address is a linear address as
   Windows' system VM has it (Windows' own memory, its programs'), read and written by the device.
+- Windows' windows by name, not by picture: `Windows.windows()` lists the top-level windows (title, class, place,
+  which is in front), `Windows.controls(hwnd)` what is inside one (a dialog's buttons and fields with their text and
+  places, so a button can be clicked at its middle), and `Windows.wait_for(stages, timeout_s)` waits for a window,
+  then a control in it, without asking the machine anything meanwhile: the device watches and says so itself
+  (comrade/windows.py; `tests/win/probe.py` has `wins`, `ctls`, `wait`).
 - `run_command`, `console_read` and `keys_send(via="agent")` are DOS's: they don't reach Windows.
 
 `COMRADE /NOWIN` keeps Windows from loading the device. Windows still starts and the link still stays up in standard
@@ -69,6 +91,7 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
                                keys:   VKD_Force_Keys, into the VM with the keyboard
                                mouse:  USER's mouse_event, called in the system VM
                                screen: GDI copies it to a bitmap; the device reads the bits
+                               windows: USER lists them; a trigger watches them and tells unasked
                                files:  through Windows' file system      memory: by linear address
 ```
 
@@ -96,7 +119,51 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   goes to whichever VM is running, so the resident handler, run in the DOS box, waited on it for ever with
   interrupts off: the keyboard and the link were gone. The device therefore leaves the port's eight registers
   untrapped itself, in every VM and in each new one (`open_port`, `vm_ports`).
+- **Windows' windows.** USER is asked what windows there are (`GetWindow` from the desktop's first child on,
+  `GetWindowText`, `GetClassName`, `GetWindowRect` and so on), at the same moment a picture is taken: a program's
+  own time. So the bridge can find a dialog by its title and a button by its text, and click the middle of the
+  place USER gives for it, without reading a picture (`WIN_UI`; `windows()` and `controls()` in windows.py).
+- **The trigger.** The bridge can leave a small table in the device: a few stages (a window with this in its
+  title is there; it is gone; a control with this text is in the window found) and a time limit (`WIN_TRIG`;
+  `wait_for()`). The device looks at Windows' windows itself: when a hook says a window was made, put in front
+  or closed, and four times a second anyway. The hook is Windows' own kind (`SetWindowsHookEx`, the one told of
+  every window), but its procedure is a callback into the device and its owner is USER's own module: there is
+  no program or library of COMRADE's in Windows. It only sets a flag and passes the call on; the looking is done
+  at the next moment a program may ask USER. The hook is there only while a trigger is armed.
+- **The event.** When the trigger fires or its time is up, the machine speaks first. The device cannot send: the
+  resident part has the link. So the device calls the resident part (a far call into V86 mode in the system VM,
+  when that VM may be interrupted; `win_event_stub`, isr.asm), which takes its core lock if it is free, asks the
+  device for the event and sends it as a frame with reqId 0. If the resident part is busy with a request just
+  then, it returns at once and the device calls again 250 ms later. The bridge keeps such frames in a queue
+  (`ConnectionManager.next_event`); `wait_for()` waits there, asks for the trigger's state only if nothing has
+  come for a while, and lists the windows itself if the device has no triggers or lost this one.
 - **HELLO** says how Windows stands: none, standard or enhanced, and the VMM's version once the device answers.
+
+## The network inside Windows
+
+COMRADE's own network link (a DOS packet driver and its own TCP/IP, `/listen` or `/connect`, README "Over Ethernet")
+keeps working while Windows runs, with no handoff: the resident part goes on owning the card, and a request that comes
+in over TCP is passed to the device exactly as one from the serial line is. The connection made in DOS stays up
+through Windows' start and its exit (it is the same connection, not a redial).
+
+- **Windows must leave the card alone.** Windows 3.1 has no driver of its own for it. Windows 95 with no network
+  components installed never looks at a plain ISA (not Plug and Play) NE2000: nothing to set, and it stays that way
+  from start to start (run over four starts). A Windows 95 that has the card installed (Control Panel, Network)
+  drives it itself: COMRADE's network link is dead from Windows' start on, in MS-DOS mode afterwards too, until the
+  PC is restarted; the serial line goes on. Its setup also takes the packet driver's line out of AUTOEXEC.BAT
+  (`rem - By Windows 95 Network ...`), after which COMRADE used to refuse to load at all; with a serial line asked
+  for too it now says so and goes resident on that alone. To give the card back to COMRADE: Control Panel, Network,
+  select the adapter, Remove, OK, restart, and put the packet driver's line back. Run: it then stays that way over
+  the next restarts. Not run: a Plug and Play or PCI card, which Windows 95 finds by itself at every start.
+- **Windows itself has no network then.** For a Windows that needs the network, the device has to talk through
+  Windows' own TCP/IP: not built.
+- **Speed.** The core now runs behind the card's own interrupt as well as from the timer (the packet driver names its
+  vector, or the first frame shows which line it is), so a request is answered when it arrives, not at the next tick:
+  200 requests take 0.2 s (11 s before), a 640x480 picture 0.21 s on Windows 95 in 86Box (1.34 s on its serial line).
+- **Both links at once.** Each answer goes back on the link its request came in on; a trigger's event goes out on the
+  link the trigger was set on.
+- Run on Windows 3.1 (QEMU, NE2000 at 300h, IRQ 10, Crynwr's driver) and Windows 95 OSR2 (86Box, the same card), in a
+  windowed and a full-screen DOS box too, listening and dialling out with a pairing line. Not on real hardware.
 
 ## Not done yet
 
@@ -106,4 +173,19 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   ends. Planned, not started.
 - **A DOS box that fills the screen in a mode of its card's own** (SVGA games) can't be read; text and the
   standard VGA modes can.
+- **Triggers on more than windows**: the text of a field changing, a menu opening, a picture's pixels. One trigger
+  at a time. A window is matched by its title and class only, and the hook's own quick match only when the title
+  is the one the window was made with.
 - **OS/2**: no.
+
+### A field's own text
+
+In the list of a window's controls, a control with no caption whose class is Edit, ComboBox, RichEdit or ListBox is
+asked itself (SendMessage: WM_GETTEXT; a list box's chosen line with LB_GETCURSEL and LB_GETTEXT), since
+GetWindowText gives nothing for a field in another program on Windows 95. Seen on Windows 95 (Notepad's Open
+dialog: `hello.txt`, `Text Documents`; the Run box; Display Properties' lists: `(None)`; Network's logon box) and on
+Windows 3.1 (the Run box and the Open dialog's File Name). This waits for the program that owns the control: a
+program that has hung holds the device's Windows calls until it answers. So it is done only for a list of controls
+that was asked for, never for a trigger and never in the hook, and `controls(hwnd, fields=False)` (what 2) asks
+nothing. Not tried: a hung program, a list box that keeps numbers and not texts (its line is dropped unless it
+reads as text), the four-part address field of TCP/IP Properties (the rig has no network card).

@@ -19,6 +19,16 @@ int      serial_rx_get( void );       /* next byte, or -1 if empty */
    Returns bytes accepted (may be < len if the TX ring is full). */
 unsigned serial_tx( const uint8_t *buf, unsigned len );
 
+/* isr.asm: where COMRADE's Windows device calls when it has an event to send
+   (see evt_isr_c in serial.cpp). */
+#ifdef __cplusplus
+extern "C" {
+#endif
+void __far win_event_stub( void );
+#ifdef __cplusplus
+}
+#endif
+
 /* Hook INT 28h (DOS idle) so deferred file ops drain in a DOS-safe window. */
 void serial_hook_idle( void );
 

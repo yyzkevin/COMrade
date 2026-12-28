@@ -792,8 +792,16 @@ int main( void )
     }
     nm.rxsize = NET_RXRING;
     e = net_open( &nc, &nm );
-    if ( e ) { say( "COMRADE: %s.\n", net_error( e ) ); return 1; }
-    say( "COMRADE: packet driver at INT %02Xh.\n", net_pkt_int( ) );
+    if ( e ) {
+      say( "COMRADE: %s.\n", net_error( e ) );
+      if ( !serial ) return 1;
+      /* With a serial line asked for too, that one alone is better than no
+         COMRADE at all: Windows 95's network setup, for one, takes a packet
+         driver's line out of AUTOEXEC.BAT without asking. */
+      say( "COMRADE: going on with the serial line alone.\n" );
+      net  = 0;
+      keep = dgroup( ) + ( _STACKLOW + 15u ) / 16u;
+    } else say( "COMRADE: packet driver at INT %02Xh.\n", net_pkt_int( ) );
   }
 
   if ( serial ) {
@@ -815,7 +823,14 @@ int main( void )
   if ( net ) {
     uint32_t t0, ip, mask, gw, lease;
     g_net_on = 1;
-    core_timer_install( );                        /* the stack runs from here on */
+    {
+      uint8_t nv = net_irq_vec( );                /* (asked before the timer can be in the driver too) */
+      core_timer_install( );                      /* the stack runs from here on, */
+      if ( nv ) {                                 /* and behind the card's own interrupt: the driver names it, */
+        core_nic_hook( nv );
+        net_irq_known( );
+      }                                           /* or its first frame shows it (net.cpp, nic_find) */
+    }
     if ( net_dhcp_state( ) == NETD_WAITING ) {
       say( "COMRADE: waiting for DHCP..." );
       t0 = core_ticks( );

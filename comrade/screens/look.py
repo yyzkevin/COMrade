@@ -73,6 +73,15 @@ def _flat(s: str) -> str:
     return re.sub(r"\s+", " ", s).lower().strip()
 
 
+def _alike(s: str) -> str:
+    """The letters that reading a picture mixes up, as one: an underlined R (a menu's shortcut letter) comes out as B."""
+    return _flat(s.replace("R", "B"))
+
+
+def _short(w: str) -> bool:
+    return len(re.findall(r"[^\W_]", w)) < 3
+
+
 class Look:
     """One look at the screen: its text lines, or its picture."""
 
@@ -123,10 +132,10 @@ class Look:
             self._words = ocr(self.img)
         return self._words
 
-    def can_tell(self, what: str) -> None:
-        """Refuse a text that couldn't be found for sure on this screen."""
+    def can_tell(self, what: str, every: bool = False) -> None:
+        """Refuse a text that couldn't be found for sure on this screen. (Of several, one that can will do, unless `every`.)"""
         if self.lines is None:
-            if any(len(re.findall(r"[^\W_]", w)) < 3 for w in _either(what)):
+            if (any if every else all)(_short(w) for w in _either(what) or [""]):
                 raise ScreenError(f'"{what}" can\'t be told for sure on this screen, which is a picture: wait for whole words '
                                   "of three letters or more, or for 'settle'")
             _tesseract()
@@ -134,8 +143,12 @@ class Look:
     def has(self, what: str) -> str | None:
         """Which of the texts "a|b" is on the screen."""
         self.can_tell(what)
-        here = _flat(" ".join(self.words()))
-        return next((w for w in _either(what) if _flat(w) in here), None)
+        words = " ".join(self.words())
+        here = _flat(words)
+        if self.lines is not None:
+            return next((w for w in _either(what) if _flat(w) in here), None)
+        alike = _alike(words)
+        return next((w for w in _either(what) if not _short(w) and (_flat(w) in here or _alike(w) in alike)), None)
 
 
 class Source:
@@ -213,7 +226,7 @@ async def wait(source: Source, press=None, until: str = "", gone: str = "", seco
         _pillow()                                       # say so before any key goes out
     for w in (until, gone):
         if w not in ("", "change", "settle"):
-            first.can_tell(w)
+            first.can_tell(w, every=w is gone)
     if did:
         await press()
     start = since = time.monotonic()

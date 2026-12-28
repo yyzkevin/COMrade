@@ -64,6 +64,7 @@ static unsigned char idle_stack[ 3072 ];         /* private stack for the INT 28
    which crashes the box on heavy command output). */
 extern "C" void __far int28_stub( void );
 extern "C" void idle_set_stack( unsigned ss, unsigned sp );
+extern "C" void evt_set( unsigned ds, unsigned sp, unsigned busy );
 
 
 /* A would-be "chain to the previous INT 28h handler" thunk -- retained but
@@ -141,7 +142,11 @@ static void __interrupt __far uart_isr( void )
     }
     if ( ( lsr & 0x20 ) && ( txTail != txHead ) ) {  /* THR empty + data queued */
       uint8_t n = txBurst;                       /* a FIFO takes 16 at once: a sixteenth of the interrupts, */
-      do {                                       /* which is what a transfer costs inside Windows */
+      if ( n > 1 && ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) {   /* which is what a transfer costs inside Windows */
+        outp( R_FCR, 0x01 );                     /* Windows can turn it off as it starts: on again, or only the */
+        if ( ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) n = 1;     /* last of every 16 bytes would go out */
+      }
+      do {
         outp( R_THR, txbuf[ txTail ] );
         txTail = ( txTail + 1 ) & TX_MASK;
       } while ( --n && txTail != txHead );
@@ -157,6 +162,17 @@ static void __interrupt __far uart_isr( void )
     g_fn = core_service;                         /* releases the lock itself */
     pump_priv( );                                /* MUST be called directly from an ISR */
   }
+}
+
+/* The Windows device's call, when it has something to say unasked: isr.asm's
+   win_event_stub (a far call in V86 mode, in the system VM, when that VM may
+   be interrupted) takes the core lock if it is free, and comes here on the
+   private stack.  The event is fetched from the device and sent.  If the lock
+   is taken the stub just returns: the device calls again. */
+extern "C" void evt_isr_c( void )
+{
+  resident_event( );
+  core_service( );                               /* + whatever arrived meanwhile; releases the lock */
 }
 
 /* ---------------------------------------------------------- timer (network)
@@ -190,17 +206,62 @@ static void __interrupt __far timer_isr( void )
   }
 }
 
-void timer_ctl_fill( tsr_ctl __far *c )
-{
-  c->isr08 = (TSRVEC)timer_isr;
-  c->old08 = oldInt08;
-}
-
 /* Leaves the interrupt flag as it found it: called with interrupts off too. */
 static unsigned flags_cli( void );
 #pragma aux flags_cli = "pushf" "pop ax" "cli" value [ax];
 static void flags_set( unsigned f );
 #pragma aux flags_set = "push ax" "popf" parm [ax];
+
+/* The network card's own interrupt.  The timer alone would answer a frame at
+   the next tick, up to 55 ms late; behind the packet driver's handler (which
+   takes the frame and sends the EOI) the core runs at once.  Hooked when the
+   vector is known: the driver names it (net_irq_vec) or a frame shows it
+   (net.cpp, nic_find).  A direct write: this runs where DOS can't be called. */
+static INTVEC  oldNic = 0;
+static uint8_t nicVec = 0;
+static tsr_ctl __far *g_tc = 0;
+
+static void __interrupt __far nic_isr( void )
+{
+  call_vec( &oldNic );                           /* the packet driver: frame taken, EOI sent */
+  if ( !g_core_busy ) {
+    g_core_busy = 1;
+    g_fn = core_service;
+    pump_priv( );
+  }
+}
+
+static void nic_ctl_fill( void )
+{
+  if ( !g_tc ) return;
+  g_tc->nicVec = nicVec;
+  g_tc->isrNic = (TSRVEC)nic_isr;
+  g_tc->oldNic = oldNic;
+}
+
+void core_nic_hook( uint8_t vec )
+{
+  INTVEC __far *v = (INTVEC __far *)MK_FP( 0, 4 * vec );
+  unsigned f;
+  if ( nicVec || !vec ) return;
+  f = flags_cli( );
+  oldNic = *v;
+  if ( oldNic ) {                                /* (nothing on that vector: not the card's after all) */
+    nicVec = vec;
+    *v = (INTVEC)nic_isr;
+    nic_ctl_fill( );
+  }
+  flags_set( f );
+}
+
+void timer_ctl_fill( tsr_ctl __far *c )
+{
+  c->isr08 = (TSRVEC)timer_isr;
+  c->old08 = oldInt08;
+  g_tc = c;
+  nic_ctl_fill( );
+}
+
 
 uint32_t core_ticks( void )
 {
@@ -226,6 +287,9 @@ void serial_hook_idle( void )
 {
   idle_set_stack( FP_SEG( (void __far *)idle_stack ),            /* DGROUP (DS floats) */
                   FP_OFF( (void __far *)( idle_stack + sizeof( idle_stack ) - 2 ) ) );
+  evt_set( FP_SEG( (void __far *)priv_stack ),                   /* for win_event_stub: the core's stack and lock */
+           FP_OFF( (void __far *)( priv_stack + sizeof( priv_stack ) - 2 ) ),
+           FP_OFF( (void __far *)&g_core_busy ) );
   oldInt28 = _dos_getvect( 0x28 );
   _dos_setvect( 0x28, (INTVEC)int28_stub );
 }

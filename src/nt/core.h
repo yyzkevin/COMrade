@@ -39,11 +39,12 @@
 #define WIN_MODE_NT  3
 
 /* WIN_INFO: "device" has its high bit set for this program (the VxD says its
-   own version, 1..); flags as the VxD's, and 10h: the kernel driver answers. */
+   own version, 1..); flags as the VxD's (its 10h, "lists windows", is not set
+   here: no WIN_UI yet), and 80h: the kernel driver answers. */
 #define NT_DEVICE        0x81
 #define WINF_PACK        0x04
 #define WINF_CALLS       0x08
-#define WINF_DRIVER      0x10
+#define WINF_DRIVER      0x80
 
 /* ---- core.c ---- */
 void core_init( void );

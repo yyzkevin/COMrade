@@ -69,6 +69,8 @@ class Op(IntEnum):
     WIN_GRAB = 0x26
     WIN_PEEK = 0x27
     WIN_POKE = 0x28
+    WIN_UI = 0x29
+    WIN_TRIG = 0x2A
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -95,6 +97,9 @@ class Op(IntEnum):
     WIN_GRAB_OK = 0xA6
     WIN_PEEK_OK = 0xA7
     WIN_POKE_OK = 0xA8
+    WIN_UI_OK = 0xA9
+    WIN_TRIG_OK = 0xAA
+    WIN_EVENT = 0xAF       # unasked (reqId 0): the device has something to say
 
 
 class Status(IntEnum):
@@ -465,8 +470,8 @@ def unpack_win_info(p: bytes) -> dict:
     dev, vmm, vm, sysvm, kbvm, flags = struct.unpack_from("<BHIIIB", p, 1)
     return {"device": dev, "version": f"{vmm >> 8}.{vmm & 255:02d}", "vmm": vmm, "vm": vm, "system_vm": sysvm,
             "keyboard_vm": kbvm, "display_mapped": bool(flags & 1), "packed": bool(flags & 4),
-            "windows_calls": bool(flags & 8),
-            "driver": bool(flags & 0x10),           # Windows NT: COMRADE's kernel driver answers (memory, ports)
+            "windows_calls": bool(flags & 8), "windows_list": bool(flags & 16),
+            "driver": bool(flags & 0x80),           # Windows NT: COMRADE's kernel driver answers (memory, ports)
             "answered": struct.unpack_from("<I", p, 18)[0] if len(p) >= 22 else None}
 
 
@@ -606,6 +611,129 @@ def pack_win_poke(addr: int, data: bytes) -> bytes:
 
 def unpack_win_poke(p: bytes) -> None:
     _win_status(p, "WIN_POKE")
+
+
+# WIN_UI: Windows' windows, as USER lists them. The device makes the list when Windows may be asked
+# (make), says when it is ready (state), and hands its bytes over in pieces (read).
+UI_TOP, UI_INSIDE = 0, 1            # the top-level windows, front to back / every window inside one
+UI_CAPTIONS = 2                     # as UI_INSIDE, but no control is asked for what it holds (captions only)
+WIN_UI_PIECE = 3000                 # bytes asked for at a time
+WIN_TEXT = "cp1252"                 # titles and classes are Windows' own bytes
+
+
+def pack_win_ui_make(what: int, hwnd: int = 0) -> bytes:
+    return struct.pack("<BBH", 0, what, hwnd & 0xFFFF)
+
+
+def unpack_win_ui_make(p: bytes) -> None:
+    _win_status(p, "WIN_UI")
+
+
+def pack_win_ui_state() -> bytes:
+    return b"\x01"
+
+
+def unpack_win_ui_state(p: bytes) -> dict:
+    _win_status(p, "WIN_UI")
+    if len(p) < 12:
+        raise ProtocolError("WIN_UI: short answer")
+    state, err, count, size, active, cut = struct.unpack_from("<BBHIHB", p, 1)
+    return {"state": state, "err": err, "count": count, "bytes": size, "active": active, "truncated": bool(cut)}
+
+
+def pack_win_ui_read(offset: int, length: int) -> bytes:
+    return b"\x02" + struct.pack("<IH", offset, length)
+
+
+def unpack_win_ui_read(p: bytes) -> bytes:
+    _win_status(p, "WIN_UI")
+    if len(p) < 3:
+        raise ProtocolError("WIN_UI: short answer")
+    taken = struct.unpack_from("<H", p, 1)[0]
+    if len(p) < 3 + taken:
+        raise ProtocolError("WIN_UI: fewer bytes than it says")
+    return p[3:3 + taken]
+
+
+def parse_win_ui(data: bytes) -> list:
+    """The list's records: [window:2][parent:2][id:2][flags][x:2][y:2][w:2][h:2][len][title][len][class];
+    flags 1 it shows, 2 it is enabled, 4 it is the active window. x and y are screen pixels (they can be
+    negative: a window partly off the screen)."""
+    out, i = [], 0
+    while i + 17 <= len(data):
+        hwnd, parent, cid, flags, x, y, w, h, tl = struct.unpack_from("<HHHBhhhhB", data, i)
+        i += 16
+        title = data[i:i + tl]
+        i += tl
+        if i >= len(data):
+            raise ProtocolError("WIN_UI: a window's record is cut off")
+        cl = data[i]
+        cls = data[i + 1:i + 1 + cl]
+        i += 1 + cl
+        if len(title) != tl or len(cls) != cl:
+            raise ProtocolError("WIN_UI: a window's record is cut off")
+        out.append({"hwnd": hwnd, "parent": parent, "id": cid, "title": title.decode(WIN_TEXT, "replace"),
+                    "cls": cls.decode(WIN_TEXT, "replace"), "visible": bool(flags & 1), "enabled": bool(flags & 2),
+                    "active": bool(flags & 4), "x": x, "y": y, "w": w, "h": h})
+    if i != len(data):
+        raise ProtocolError("WIN_UI: a window's record is cut off")
+    return out
+
+
+# WIN_TRIG: a trigger in the device. Stages are met in order; when the last is met, or the time is up, the
+# device sends a WIN_EVENT by itself.
+TRIG_KINDS = {"window": 1, "window_gone": 2, "control": 3}
+TRIG_NONE, TRIG_ARMED, TRIG_FIRED, TRIG_TIMEOUT = 0, 1, 2, 3
+TRIG_STAGES, TRIG_TEXT, TRIG_CLS = 8, 64, 32
+
+
+def pack_win_trig_arm(stages, timeout_ms: int) -> bytes:
+    if not 1 <= len(stages) <= TRIG_STAGES:
+        raise ValueError(f"a trigger has 1 to {TRIG_STAGES} stages")
+    out = bytearray(struct.pack("<BIB", 0, max(0, min(int(timeout_ms), 0xFFFFFFFF)), len(stages)))
+    for st in stages:
+        kind = TRIG_KINDS.get(st.get("kind"))
+        if kind is None:
+            raise ValueError(f"a stage's kind is one of {', '.join(TRIG_KINDS)}: {st.get('kind')!r}")
+        text = (st.get("text") or "").encode(WIN_TEXT, "replace")
+        cls = (st.get("cls") or "").encode(WIN_TEXT, "replace")
+        if len(text) > TRIG_TEXT or len(cls) > TRIG_CLS:
+            raise ValueError(f"a stage's text is {TRIG_TEXT} bytes at most, its class {TRIG_CLS}")
+        out += bytes([kind, len(text)]) + text + bytes([len(cls)]) + cls
+    return bytes(out)
+
+
+def pack_win_trig_state() -> bytes:
+    return b"\x01"
+
+
+def pack_win_trig_off() -> bytes:
+    return b"\x02"
+
+
+def unpack_win_trig(p: bytes) -> None:
+    _win_status(p, "WIN_TRIG")
+
+
+def unpack_win_trig_state(p: bytes) -> dict:
+    _win_status(p, "WIN_TRIG")
+    if len(p) < 15:
+        raise ProtocolError("WIN_TRIG: short answer")
+    state, stage, stages, hwnd, ctl, ms, hook, ev, tl = struct.unpack_from("<BBBHHIBBB", p, 1)
+    return {"state": state, "stage": stage, "stages": stages, "hwnd": hwnd, "control": ctl, "ms": ms,
+            "hook": bool(hook & 1), "hook_refused": bool(hook & 2), "event_waiting": bool(ev & 1),
+            "event_fetched": bool(ev & 2), "title": p[15:15 + tl].decode(WIN_TEXT, "replace")}
+
+
+def unpack_win_event(p: bytes) -> dict:
+    """A WIN_EVENT's payload. Only a trigger's so far: [1][1 fired, 2 out of time][stages met][stages]
+    [window:2][control:2][ms since armed:4][len][the window's title]."""
+    if len(p) < 13 or p[0] != 1:
+        return {"kind": "unknown", "raw": bytes(p)}
+    result, stage, stages, hwnd, ctl, ms, tl = struct.unpack_from("<BBBHHIB", p, 1)
+    return {"kind": "trigger", "result": {1: "fired", 2: "timeout"}.get(result, "unknown"), "stage": stage,
+            "stages": stages, "hwnd": hwnd, "control": ctl, "ms": ms,
+            "title": p[13:13 + tl].decode(WIN_TEXT, "replace")}
 
 
 # DOS file-attribute bits

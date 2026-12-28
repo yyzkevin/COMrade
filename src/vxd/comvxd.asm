@@ -17,6 +17,8 @@
 ;               as it is or run-length packed
 ;    WIN_MOUSE  the mouse, through Windows' mouse_event      (w16.inc)
 ;    WIN_GRAB   the screen, through GDI                       (w16.inc)
+;    WIN_UI     Windows' windows and what is in them          (wui.inc)
+;    WIN_TRIG   a trigger: tell when a window, a control is there, unasked
 ;
 ;  WIN_VGA, WIN_DAC and WIN_VMEM read the display itself: that is for a DOS
 ;  box that fills the screen, where there is no Windows picture to ask for.
@@ -35,6 +37,9 @@ OP_WIN_DAC      equ 23h
 OP_WIN_VMEM     equ 24h
 OP_WIN_MOUSE    equ 25h
 OP_WIN_GRAB     equ 26h
+OP_WIN_UI       equ 29h
+OP_WIN_TRIG     equ 2Ah
+OP_WIN_EVENT    equ 2Fh
 ST_OK           equ 0
 ST_BAD_ARGS     equ 4
 ST_BUSY         equ 5
@@ -282,6 +287,7 @@ sys_exit proc near
         pushad
         mov     byte ptr w16_ready, 0
         mov     byte ptr grab_state, 0
+        call    wui_exit
         mov     edi, blk_lin
         or      edi, edi
         jz      se_2
@@ -340,6 +346,12 @@ api_proc proc near
         je      ap_mouse
         cmp     al, OP_WIN_GRAB
         je      ap_grab
+        cmp     al, OP_WIN_UI
+        je      ap_ui
+        cmp     al, OP_WIN_TRIG
+        je      ap_trig
+        cmp     al, OP_WIN_EVENT
+        je      ap_event
         ; --- files and memory (vfile.inc): a handler there answers, or
         ;     returns -1 to leave the request to the resident part
         call    vf_find
@@ -373,6 +385,16 @@ ap_vmem:
 ap_mouse:
         call    do_mouse
         jmp     ap_done
+ap_ui:  call    do_ui
+        jmp     ap_done
+ap_trig:
+        call    do_trig
+        jmp     ap_done
+ap_event:
+        call    do_event
+        cmp     eax, -1
+        je      ap_none
+        jmp     ap_done
 ap_grab:
         call    do_grab
 ap_done:                                        ; EAX = the answer's length
@@ -396,6 +418,7 @@ api_proc endp
 ;             [file and memory requests answered by the device:4]
 ;   flags: 1 the display's memory is mapped, 4 display memory can be had
 ;          packed, 8 the mouse and the screen go through Windows' own calls
+;          10h Windows' windows can be listed and a trigger set on them
 do_info proc near
         mov     byte ptr [edi], ST_OK
         mov     byte ptr [edi+1], VXD_VERSION
@@ -415,7 +438,7 @@ do_info proc near
         cmp     vga_lin, 0
         je      in_1
         or      al, 1
-in_1:   or      al, 8
+in_1:   or      al, 18h                         ; 10h: windows, triggers, events (wui.inc)
         cmp     rle_buf, 0
         je      in_3
         or      al, 4
@@ -784,6 +807,7 @@ rle_pack endp
 _LTEXT  ends
 
 include w16.inc
+include wui.inc
 include vfile.inc
 
         end

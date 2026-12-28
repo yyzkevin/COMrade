@@ -47,7 +47,8 @@ Each frame on the wire:
 - The agent drops a partial frame when the next byte comes after more than 5 s
   of silence, so a request cut off by a lost link doesn't swallow the next one.
 - `reqId` correlates a reply to its request. `reqId == 0` marks an **unsolicited
-  DOS→host event** (only `HELLO` today).
+  DOS→host event**: `HELLO`, and `WIN_EVENT` (0xAF), which COMRADE's device in Windows sends when a
+  trigger set in it fires (see *Windows*).
 - **Reply opcode = request opcode `| 0x80`.**
 - A reply may also set bit **`0x40` (COMP_FLAG)** to mark a compressed payload
   (see *Compression*). The host clears `0x40` before dispatching.
@@ -82,6 +83,12 @@ frame and one brief DOS-safe window.
 | 0x23 | WIN_DAC     | host→DOS | WIN_DAC_OK |
 | 0x24 | WIN_VMEM    | host→DOS | WIN_VMEM_OK |
 | 0x25 | WIN_MOUSE   | host→DOS | WIN_MOUSE_OK |
+| 0x26 | WIN_GRAB    | host→DOS | WIN_GRAB_OK |
+| 0x27 | WIN_PEEK    | host→DOS | WIN_PEEK_OK |
+| 0x28 | WIN_POKE    | host→DOS | WIN_POKE_OK |
+| 0x29 | WIN_UI      | host→DOS | WIN_UI_OK |
+| 0x2A | WIN_TRIG    | host→DOS | WIN_TRIG_OK |
+| 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
 | 0x82 | SCREEN_DATA | DOS→host | |
@@ -98,7 +105,8 @@ frame and one brief DOS-safe window.
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 | 0x90 | FILE_HASH_OK| DOS→host | |
-| 0xA0-0xA5 | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
+| 0xA0-0xAA | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
+| 0xAF | WIN_EVENT | DOS→host | unsolicited (reqId 0): the device has something to say |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
 
@@ -193,7 +201,7 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 `date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
 `time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
 
-## Windows (0x20-0x28)
+## Windows (0x20-0x2A, and the event 0xAF)
 
 While Windows runs in 386 enhanced mode, the agent is the pipe: it passes requests down to COMRADE's device there
 (doc/WINDOWS.md). The file, directory and memory requests above keep their form on the wire and are answered by
@@ -208,9 +216,10 @@ answer has a different form. What differs is what stands behind a few of them: K
 are the agent's own command shell (cmd.exe) where on DOS they are the prompt and the console; KEYS_RAW types on the
 desktop, as WIN_KEYS does; MEM_READ / MEM_WRITE are physical memory; WIN_PEEK / WIN_POKE go by the kernel's linear
 addresses; WIN_GRAB's picture is ready at once; WIN_VGA, WIN_DAC and WIN_VMEM answer with status `BAD_ARGS`;
-WIN_INFO's `device` is 81h and its flags can have 10h (the kernel driver answers; without it memory and ports answer
+WIN_INFO's `device` is 81h and its flags can have 80h (the kernel driver answers; without it memory and ports answer
 with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO; no answer's payload is over 8192 bytes, the
-bound the bridge's de-framer holds a frame to.
+bound the bridge's de-framer holds a frame to. WIN_UI and WIN_TRIG are not answered there yet (`ERROR BAD_ARGS`, and
+WIN_INFO's flag 10h is clear).
 
 - **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is
@@ -239,6 +248,40 @@ bound the bridge's de-framer holds a frame to.
 - **WIN_PEEK** `address:4 | length:2` → `status:1 | bytes`. Memory by linear address, as Windows' system VM has it: any
   address, not only the first megabyte. Memory that isn't there is refused with a status.
 - **WIN_POKE** `address:4 | bytes` → `status:1`.
+- **WIN_UI** Windows' windows, as USER lists them (the device calls USER at a moment a program may, as for a
+  picture, so: make, ask until it is ready, read). The first byte says what:
+  - `0 | what:1 | window:2` make the list → `status:1` at once (`BUSY`: it is in the middle of one, ask again).
+    what 0: the top-level windows, the one in front first (dialogs are among them). what 1: every window inside
+    `window` (a dialog's controls, and what is inside those), each before what it holds. A control with no
+    caption whose class is Edit, ComboBox, RichEdit or ListBox is asked itself (SendMessage: WM_GETTEXT, or a
+    list's chosen line) and that is its title; this waits for the program that owns it. what 2: the same list
+    with nothing asked of the program (captions only).
+  - `1` → `status:1 | state:1 | reason:1 | count:2 | bytes:4 | active:2 | cut_short:1`. state as WIN_GRAB's;
+    reason, if it failed: 1 Windows gave no such moment, 2 this USER lacks a call, 3 and 4 no memory. `active` is the
+    window the user works in. `cut_short`: the list was full (24000 bytes) before every window was in it.
+  - `2 | offset:4 | length:2` → `status:1 | taken:2 | bytes`, a piece of the list. The list is `count` records:
+    `window:2 | parent:2 | id:2 | flags:1 | x:2 | y:2 | width:2 | height:2 | len:1 | title | len:1 | class`.
+    flags: 1 it shows, 2 it is enabled, 4 it is the active window. x and y are screen pixels, signed. `parent` is
+    its parent, or for a top-level window its owner (0: none); `id` is a control's id (0 for a top-level window).
+    A title is cut at 100 bytes, a class at 40; both are Windows' own bytes (its ANSI code page).
+- **WIN_TRIG** a trigger, as a logic analyser has one: stages, met in order, and a time limit. One at a time.
+  - `0 | timeout_ms:4 | stages:1 | stages x (kind:1 | len:1 | text | len:1 | class)` arm → `status:1` (`BUSY`: the
+    one before is being looked at this instant, ask again). 1 to 8 stages, text up to 64 bytes, class up to 32.
+    kind 1: a top-level window that shows, with `text` in its title and `class` in its class (an empty one fits
+    all). kind 2: no such window (any more). kind 3: a control that shows, with `text` in its text and `class` in
+    its class, inside the window the last kind 1 stage found. Letters A-Z match in either case.
+  - `1` → `status:1 | state:1 | met:1 | stages:1 | window:2 | control:2 | ms:4 | hook:1 | event:1 | len:1 | title`.
+    state: 0 none, 1 armed, 2 fired, 3 out of time. `met`: stages met so far. `window`, `title`: what the last kind
+    1 stage found; `control`: what the last kind 3 stage found. `ms`: since it was armed (until it fired). hook: 1
+    Windows calls the device when windows come and go, 2 Windows refused that (the device then only looks four
+    times a second). event: 1 the event waits to be sent, 2 it was sent.
+  - `2` disarm → `status:1`.
+  - `9` → counters, for finding faults (wui.inc, `dt_dbg`).
+- **WIN_EVENT** (0xAF, reqId 0, from the device by itself): `1 | result:1 | met:1 | stages:1 | window:2 |
+  control:2 | ms:4 | len:1 | title`. The first byte says what kind of event; 1, a trigger's, is the only one. result:
+  1 it fired, 2 its time ran out. The other fields are WIN_TRIG state's. It goes out on the link the last request
+  came in on. Should the agent be busy when the device has it, the device offers it again every 250 ms, for 20
+  seconds; the trigger's state tells the same afterwards.
 
 ## Console capture cursor model
 

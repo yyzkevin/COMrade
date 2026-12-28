@@ -12,6 +12,7 @@
 #include <conio.h>
 #include <string.h>
 #include "tsr.h"
+#include "serial.h"
 #include "dossafe.h"
 #include "resident.h"
 #include "net.h"
@@ -34,6 +35,7 @@ void win_install( const char __far *file, unsigned uartBase, unsigned psp )
   w->sisFile = file;
   w->uartBase = uartBase;
   w->psp     = psp;
+  w->evt     = win_event_stub;
   w->sisRef  = ( (uint32_t)FP_SEG( w ) << 4 ) + FP_OFF( w );
   _dos_setvect( 0x2F, (TSRVEC)int2f_stub );
 }
@@ -233,6 +235,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
 
   if ( ser && !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
   if ( net && !vec_is( 0x08, c->isr08 ) ) { *vec = 0x08; return 1; }
+  if ( TSR_NIC_VEC( c ) && !vec_is( TSR_NIC_VEC( c ), c->isrNic ) ) { *vec = TSR_NIC_VEC( c ); return 1; }
   if ( TSR_HAS_WIN( c ) && !vec_is( 0x2F, c->isr2f ) ) { *vec = 0x2F; return 1; }
   if ( !vec_is( 0x28, c->isr28 ) ) { *vec = 0x28; return 1; }
   if ( !vec_is( 0x29, c->isr29 ) ) { *vec = 0x29; return 1; }
@@ -242,6 +245,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
        give its packet types back (so no more frames are handed to it). */
     _disable( );
     _dos_setvect( 0x08, c->old08 );
+    if ( TSR_NIC_VEC( c ) ) _dos_setvect( TSR_NIC_VEC( c ), c->oldNic );
     _enable( );
     net_release_handles( c->pktInt, c->hIp, c->hArp );
   }

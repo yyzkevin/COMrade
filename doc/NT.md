@@ -68,7 +68,8 @@ switching). Not to be merged before a real machine.
 | IO_IN / IO_OUT | IN / OUT | the driver: the HAL's port calls |
 | REBOOT | warm boot | a forced system restart |
 | WIN_VGA / WIN_DAC / WIN_VMEM | the VxD: the display's own registers and memory | refused (`BAD_ARGS`): NT keeps the display to its driver; the picture is WIN_GRAB's |
-| WIN_INFO | the VxD | `device` 81h, flags 4 (packs), 8 (Windows' calls), 10h (the driver answers) |
+| WIN_INFO | the VxD | `device` 81h, flags 4 (packs), 8 (Windows' calls), 80h (the driver answers) |
+| WIN_UI, WIN_TRIG | the VxD: Windows' list of its windows, triggers on them | not yet: `ERROR BAD_ARGS`, WIN_INFO's flag 10h clear |
 
 So `run_command` on an NT machine types the command at the agent's shell and reads what it prints, exactly as it
 does at a DOS prompt: `cl /c hello.c`, `nmake`, `build -cZ`, `dir`. The shell runs as the service does (the system
@@ -134,6 +135,8 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 ## Not done yet
 
 - **A real machine**: see "Where this stands".
+- **WIN_UI and WIN_TRIG** (the list of windows, triggers on them), which the VxD has since this was started. On
+  NT they are Win32's own calls (EnumWindows and the like) from the service: no ring 0 needed.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
 - **More in the driver.** What it has now is what the protocol already asked of ring 0. Next, in the order that

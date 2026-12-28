@@ -6,7 +6,7 @@ COMrade lets a modern AI coding agent drive an actual DOS PC the way a person wo
 
 It is two small pieces:
 
-- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~46 KB resident on a serial line, ~60 KB over TCP/IP, ~68 KB both, ~14 KB more with compression, `/LZ`) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
+- **`COMRADE.EXE`** — a resident TSR for DOS (16-bit real mode, Open Watcom; ~46 KB resident on a serial line, ~60 KB over TCP/IP, ~69 KB both, ~14 KB more with compression, `/LZ`) that services its link *at interrupt level* while any foreground program runs (`COMMAND.COM`, an editor, a compiler).
 - **`comrade`** — a Python [MCP](https://modelcontextprotocol.io) server that exposes the DOS box to Codex, Claude Code, or another MCP-capable client as a clean set of tools.
 
 Verified on **real MS-DOS 6.22** (and FreeDOS) under QEMU: end-to-end suite **22/22** over serial and over TCP/IP (both directions), Python unit suite **118/118**. A prebuilt `dist/COMRADE.EXE` ships in the repo, so you don't need the Watcom toolchain just to use it. GitHub Actions rebuilds it with Open Watcom whenever the DOS source (`src/`, `build.sh`) changes on main and commits it back, so it always matches the source; pull requests get a test build.

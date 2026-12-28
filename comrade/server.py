@@ -56,6 +56,7 @@ from .screens import look as look_mod
 from .screens import strokes as strokes_mod
 from .screens.winagent import WinAgent
 from . import windows as windows_mod
+from . import script as script_mod
 
 log = logging.getLogger("comrade.server")
 
@@ -525,7 +526,7 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
 
 # Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
 _SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
-                           "mouse_move", "mouse_click"})
+                           "mouse_move", "mouse_click", "windows_list", "window_controls", "window_wait", "script_run"})
 
 
 async def _windows(m: Machine) -> None:
@@ -1264,6 +1265,166 @@ async def mouse_click(x: int | None = None, y: int | None = None, button: str = 
         await ch.need("mouse", "put the mouse on a pixel")
     await ch.call("click", x, y, button, double)
     return {"ok": True, "x": x, "y": y, "button": button, "double": double}
+
+
+# ---- Windows by name: its windows and their controls, waiting for one, and whole scripts (comrade/script.py) ----
+def _win_helper(machine: str | None = None, *need: str):
+    """The Windows helper (windows.Windows) of a machine whose COMRADE has its device in Windows, with the calls a
+    tool needs; a clear refusal otherwise."""
+    if machine is None and _state.get("cm") is not None:
+        w = _state.get("win_helper")
+        if w is None or w.cm is not _state["cm"]:
+            w = _state["win_helper"] = windows_mod.Windows(_state["cm"])
+    else:
+        m = _machine(machine)
+        m.gate()
+        if m.win is None:
+            raise RuntimeError("Windows isn't running with COMRADE's device on this machine (dos_status says how it "
+                               "stands): these tools work in Windows 3.1 in 386 enhanced mode and in Windows 95, with "
+                               "COMRADE loaded from AUTOEXEC.BAT before Windows. Use screen and mouse_click instead.")
+        w = m.win.driver.w
+    for name in need:
+        if getattr(w, name, None) is None:
+            raise RuntimeError(f"this bridge's Windows helper has no {name}(): it is older than window scripts")
+    return w
+
+
+async def _win_ask(coro):
+    try:
+        return await coro
+    except protocol.DosError as exc:
+        raise RuntimeError(f"COMRADE in Windows refused ({exc}): the COMRADE.EXE on the machine may be older than "
+                           "window lists and scripts (copy the new one on and restart), or Windows has ended") from exc
+    except windows_mod.WindowsError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def _slim(d: dict, keys: tuple) -> dict:
+    return {k: d[k] for k in keys if d.get(k) not in (None, "")}
+
+
+@mcp.tool(name="windows_list",
+          description="The windows on a Windows machine's screen, asked of Windows itself through COMRADE's device: each "
+                      "one's title, class, handle (hwnd), place and size, and which is active. Use it instead of a picture "
+                      "to find out what is open or whether a dialog has come: it is a few hundred bytes and exact, where "
+                      "a picture takes seconds and has to be read. Windows 3.1 (386 enhanced mode) and Windows 95 only.")
+@_box_op()
+async def windows_list(all: Annotated[bool, Field(description="Hidden and untitled windows too")] = False,
+                       machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "windows")
+    wins = await _win_ask(w.windows())
+    if not all:
+        wins = [x for x in wins if x.get("visible", True) and x.get("title")]
+    return {"windows": [_slim(x, ("hwnd", "title", "cls", "active", "visible", "x", "y", "w", "h")) for x in wins]}
+
+
+@mcp.tool(name="window_controls",
+          description="What is in a window: its buttons, check boxes, text fields, lists and labels, each with its text, "
+                      "class, number (id), whether it is greyed out, and its place on the screen (x, y, w, h in pixels of "
+                      "the picture: click the middle with mouse_click, or let script_run click it by name). Name the "
+                      "window by its title (part of it is enough) or its hwnd from windows_list; none means the active "
+                      "window. Use it instead of a picture to read a dialog and to find where to click. A text field's "
+                      "text is what is typed in it. An & in a text marks the Alt key (&Apply is Alt+A).")
+@_box_op()
+async def window_controls(window: Annotated[str, Field(description="The window's title, or part of it")] = "",
+                          hwnd: Annotated[int | None, Field(description="Or its handle from windows_list")] = None,
+                          machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "windows", "controls")
+    if hwnd is None:
+        eng = script_mod.Engine(w)
+        try:
+            win = await (eng._window(window) if window else eng._active())
+        except script_mod._Stuck as exc:
+            raise RuntimeError(exc.why) from exc
+        if win is None:
+            titles = [x["title"] for x in await _win_ask(w.windows()) if x.get("visible", True) and x.get("title")]
+            raise RuntimeError(f"there is no window titled {window!r} (on the screen: {', '.join(map(repr, titles)) or 'none'})")
+        hwnd, title = win["hwnd"], win.get("title")
+    else:
+        title = None
+    ctls = await _win_ask(w.controls(hwnd))
+    out = {"hwnd": hwnd, "controls": [_slim(c, ("hwnd", "id", "title", "cls", "x", "y", "w", "h"))
+                                      | ({} if c.get("enabled", True) else {"enabled": False})
+                                      | ({} if c.get("visible", True) else {"visible": False}) for c in ctls]}
+    if title is not None:
+        out["window"] = title
+    return out
+
+
+@mcp.tool(name="window_wait",
+          description="Wait inside the machine for something to happen in Windows, without looking again and again: a "
+                      "window with a title to appear (kind window), to go away (window_gone), or a control with some "
+                      "text to appear (control). COMRADE's device watches and answers once, when it happens or when the "
+                      "time is up, with nothing on the link in between. Several stages are waited for in order (a window "
+                      "titled Copying, then that window gone). Use it after starting something slow (an installer, a "
+                      "copy, a dialog that takes its time) instead of pictures in a loop.")
+@_box_op()
+async def window_wait(
+        stages: Annotated[list[dict], Field(description="What to wait for, in order: [{\"kind\": \"window\", \"text\": "
+                                                        "\"Display Properties\"}]. kind is window, window_gone or "
+                                                        "control; text is the title or the control's words (part is "
+                                                        "enough); cls narrows it to a window class")],
+        seconds: Annotated[float, Field(description="The longest to wait, at most 600")] = 30.0,
+        machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "windows")
+    try:
+        script_mod.validate([{"do": "wait", "stages": stages}])
+    except script_mod.ScriptError as exc:
+        raise ValueError(str(exc).replace("step 1: ", "")) from exc
+    seconds = max(0.1, min(float(seconds), 600.0))
+    stages = [{k: v for k, v in sg.items() if v is not None} for sg in stages]
+    if getattr(w, "wait_for", None) is not None:
+        return await _win_ask(w.wait_for(stages, seconds))
+    eng = script_mod.Engine(w)
+    try:
+        return await eng._poll(stages, seconds)
+    except script_mod._Stuck as exc:
+        raise RuntimeError(exc.why) from exc
+
+
+@mcp.tool(name="script_run",
+          description="Run a whole sequence in Windows in one call, and hear back once: at the end, or at the step it got "
+                      "stuck on. Use it whenever you know the next few steps (open a dialog, click a button by its name, "
+                      "wait for the next window, fill a field): each step you would otherwise take with a picture and a "
+                      "thought in between runs here in a fraction of a second. `steps` is a JSON list; each step has "
+                      "\"do\": keys {keys: \"{Alt+F}o\"}; click {window, control} (a control by its text; & marks are "
+                      "ignored) or {x, y}, with button and double; set {window, control | after: \"label before the "
+                      "field\" | id, text} (click the field, clear it, type); wait {for: window | window_gone | control, "
+                      "text, timeout, else: [steps] | fail: \"message\"}; check {window, control, then: [...], else: "
+                      "[...]}; read {window, as} (its controls into the report); sleep {seconds}; label {name}; goto "
+                      "{label, max}; stop {message, ok}. Titles and texts match on a part, without case. The report says "
+                      "finished or stuck, the step (like 4 or 4.else.1), why, the last window it matched and the titles "
+                      "on the screen then. `file` runs a script kept as a JSON file on the bridge's host (a skill's) "
+                      "instead of `steps`. picture=true adds the screen when it is stuck. Windows 3.1 (386 enhanced "
+                      "mode) and Windows 95 with COMRADE loaded; doc/SCRIPTS.md has the format and examples.")
+@_box_op()
+async def script_run(
+        steps: Annotated[list[dict] | None, Field(description="The steps, as a JSON list")] = None,
+        file: Annotated[str | None, Field(description="Or a JSON file of steps on the bridge's host")] = None,
+        max_seconds: Annotated[float, Field(description="The longest the whole script may run (default 120, at most 1800)")] = script_mod.MAX_SECONDS,
+        max_steps: Annotated[int, Field(description="The most steps it may run, loops counted (default 200)")] = script_mod.MAX_STEPS,
+        picture: Annotated[bool, Field(description="Add a picture of the screen when it gets stuck")] = False,
+        machine: MachineArg = None):
+    if (steps is None) == (file is None):
+        raise ValueError("give steps or file, one of them")
+    if file is not None:
+        path = _host_path(file, must_exist=True)
+        if os.path.getsize(path) > 256 * 1024:
+            raise ValueError("that file is too big to be a script")
+        with open(path, "r", encoding="utf-8") as fh:
+            steps = fh.read()
+    try:
+        steps = script_mod.load(steps)
+        script_mod.validate(steps)
+    except script_mod.ScriptError as exc:
+        raise ValueError(str(exc)) from exc
+    w = _win_helper(machine, "windows", "controls", "type", "click")
+    report = await script_mod.Engine(w).run(steps, max_steps=max_steps, max_seconds=max_seconds, picture=picture)
+    png = report.pop("png", None)
+    if png:
+        import json as _json
+        return [TextContent(type="text", text=_json.dumps(report)), _picture(png)]
+    return report
 
 
 # Direct disk<->disk transfers read/write the BRIDGE HOST's filesystem, so the
