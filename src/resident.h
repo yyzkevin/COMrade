@@ -14,6 +14,9 @@ void resident_set_cbuf( uint8_t __far *p );   /* LZSS scratch; 0 = no compressio
 #define LINK_SERIAL  0
 #define LINK_NET     1
 extern uint8_t g_serial_on, g_net_on;
+/* The network left to Windows (/win): the network link's bytes come from and go to COMRADE's
+   device there, which keeps the connection through Windows' TCP/IP (resident_event). */
+extern uint8_t g_net_win;
 
 unsigned link_room( uint8_t link );                         /* free parse-buffer space */
 void     link_feed( uint8_t link, const uint8_t __far *p, unsigned n );  /* append + dispatch */

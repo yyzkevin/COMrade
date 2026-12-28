@@ -1,0 +1,1039 @@
+;  wnet.inc - the network left to Windows (COMRADE /listen or /connect ... /win).
+;
+;  The resident part did not touch the network card: no packet driver, no
+;  stack of its own.  It only keeps what was asked for (isr.asm, win_blk: listen
+;  on a port, or connect to a peer, with a pairing code or not).  The device
+;  makes that connection here, through Windows' own TCP/IP, and carries the
+;  same frames on it.
+;
+;    * how: Windows Sockets, the 16-bit WINSOCK.DLL every Windows 95 with
+;      TCP/IP has, called as w16.inc calls USER and GDI (nested execution in
+;      the system VM, in a program's own time).  The sockets are never
+;      waited on: every call returns at once, and the device asks again at
+;      its next look.
+;    * when: Windows 95's "application time", asked for from a time-out, and
+;      again at once while bytes are moving.
+;    * the frames: nothing is answered here.  What came in is handed to the
+;      resident part (it fetches it: OP_WIN_LINK with no payload, from
+;      resident_event), which answers it as it answers a request from any
+;      link - passing it to this device first, as always - and hands back
+;      what is to go out (OP_WIN_LINK with the frame).
+;
+;  Windows 3.1 has no TCP/IP of its own to do this with: the state says so
+;  and nothing else happens there.
+
+SHELL_QueryAppyTime     equ 0017000Dh   ; -> EAX != 0: there is such a time
+KERNEL_err      equ     8000h           ; SetErrorMode: no box when a file is not found
+
+; the resident part's block (isr.asm)
+BLK_NET         equ     50              ; byte: 0 no, 1 listen, 2 connect
+BLK_NSTATE      equ     51              ; byte: ours to set (WNS_)
+BLK_NPORT       equ     52              ; word
+BLK_NPEER       equ     54              ; dword, as on the wire; 0: by name
+BLK_NERR        equ     58              ; word: ours
+BLK_NIP         equ     60              ; dword: ours
+BLK_NID         equ     64              ; 12 bytes
+BLK_NHOST       equ     76              ; 48 bytes
+BLK_NGEN        equ     124             ; byte: ours, one more with each connection
+
+WNS_NONE        equ     0
+WNS_WAIT        equ     1
+WNS_NEED95      equ     2
+WNS_NOSOCK      equ     3
+WNS_LISTEN      equ     4
+WNS_DIAL        equ     5
+WNS_UP          equ     6
+WNS_NONAME      equ     7
+
+; the buffer Windows Sockets is given (ours, with a selector, as cap_buf's)
+WL_BYTES        equ     8000h
+WL_NAME         equ     0               ; "WINSOCK.DLL"
+WL_ONE          equ     20h             ; a 1, or a length
+WL_TV           equ     28h             ; no time at all
+WL_ADDR         equ     30h             ; an address: family, port, four bytes, eight more
+WL_WSET         equ     40h             ; a set of sockets: count, then the sockets
+WL_DATA         equ     100h            ; what WSAStartup tells (400 bytes)
+WL_HOST         equ     300h            ; the peer's name
+WL_ESET         equ     340h
+WL_RX           equ     400h            ; what came in
+WL_RXMAX        equ     1000h
+WL_TX           equ     1400h           ; what is to go out
+WL_TXMAX        equ     6800h
+
+; our state
+WL_OFF          equ     0
+WL_LOAD         equ     1               ; WINSOCK.DLL is to be loaded and started
+WL_NAME_ST      equ     2               ; the peer's name is to be looked up
+WL_SOCK         equ     3               ; a socket is to be made: listen, or connect
+WL_LISTEN       equ     4
+WL_DIAL         equ     5
+WL_UP           equ     6
+WL_REST         equ     7               ; until wl_until, then again
+
+WS_N            equ     15
+WS_Startup      equ     0
+WS_socket       equ     1
+WS_ioctl        equ     2
+WS_bind         equ     3
+WS_listen       equ     4
+WS_accept       equ     5
+WS_connect      equ     6
+WS_select       equ     7
+WS_recv         equ     8
+WS_send         equ     9
+WS_close        equ     10
+WS_error        equ     11
+WS_setopt       equ     12
+WS_byname       equ     13
+WS_sockname     equ     14
+
+ws      macro   fn
+        mov     eax, fn
+        call    ws_call
+        endm
+
+;----------------------------------------------------------------------
+_LDATA  segment
+
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 18, 16, 19, 3, 111, 21, 52, 6
+ws_dll          db      'WINSOCK.DLL', 0
+ws_line1        db      'SYSLOP '
+ws_line2        db      ' LINK comrade', 13, 10
+                align   4
+ws_fn           dd      WS_N dup (0)            ; each entry: offset, selector
+wl_lin          dd      0                       ; the buffer
+wl_sel          dd      0                       ; and its selector
+wl_hinst        dd      0
+wl_s            dd      0FFFFh                  ; the socket that listens
+wl_c            dd      0FFFFh                  ; the connection
+wl_rxn          dd      0
+wl_txn          dd      0
+wl_timer        dd      0
+wl_until        dd      0
+wl_upat         dd      0                       ; when the connection came up
+wl_hot          dd      0                       ; when bytes last moved
+wl_peer         dd      0
+wl_looks        dd      0                       ; (for finding faults) looks, bytes in and out, frames dropped
+wl_in           dd      0
+wl_out          dd      0
+wl_lost         dd      0
+wl_port         dw      0
+wl_mode         db      0
+wl_st           db      WL_OFF
+wl_asked        db      0                       ; application time is asked for
+wl_busy         db      0
+wl_started      db      0                       ; WSAStartup is done
+wl_moved        db      0
+wl_last         db      0                       ; (for finding faults) the last call made
+wl_gen          db      0
+                align   4
+
+_LDATA  ends
+
+;----------------------------------------------------------------------
+_LTEXT  segment
+
+; Tell the resident part how the link stands: AL = WNS_.  Its block is in
+; every VM's memory; the system VM's view of it is used.
+wl_note proc near
+        push    esi
+        push    ebx
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      wn_ret
+        mov     ebx, sys_vm
+        add     esi, [ebx+CB_High_Linear]
+        mov     [esi+BLK_NSTATE], al
+wn_ret: pop     ebx
+        pop     esi
+        ret
+wl_note endp
+
+; AX = Windows' error number, for the resident part's status.
+wl_err  proc near
+        push    esi
+        push    ebx
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      we_ret
+        mov     ebx, sys_vm
+        add     esi, [ebx+CB_High_Linear]
+        mov     [esi+BLK_NERR], ax
+we_ret: pop     ebx
+        pop     esi
+        ret
+wl_err  endp
+
+; Device_Init, after the resident part's block is found: was the network
+; left to us?  EBX = the system VM.
+wl_init proc near
+        pushad
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      wi_ret
+        add     esi, [ebx+CB_High_Linear]
+        mov     al, [esi+BLK_NET]
+        or      al, al
+        jz      wi_ret
+        mov     byte ptr wl_mode, al
+        mov     ax, [esi+BLK_NPORT]
+        mov     wl_port, ax
+        mov     eax, [esi+BLK_NPEER]
+        mov     wl_peer, eax
+        mov     al, WNS_NEED95
+        cmp     vmm_ver, 0400h
+        jb      wi_say                          ; Windows 3.1: not with what it has
+        mov     byte ptr wl_st, WL_LOAD
+        mov     eax, 3000
+        call    wl_arm
+        mov     al, WNS_WAIT
+wi_say: call    wl_note
+wi_ret: popad
+        ret
+wl_init endp
+
+; System_Exit.  The sockets go with Windows.
+wl_exit proc near
+        push    esi
+        mov     byte ptr wl_st, WL_OFF
+        mov     byte ptr wl_mode, 0
+        mov     esi, wl_timer
+        or      esi, esi
+        jz      wx_1
+        VxDcall VMM_Cancel_Time_Out
+        mov     wl_timer, 0
+wx_1:   pop     esi
+        ret
+wl_exit endp
+
+; Have wl_tick called in EAX ms, if no such call is set.
+wl_arm  proc near
+        cmp     wl_timer, 0
+        jne     wa_ret
+        push    esi
+        push    edx
+        xor     edx, edx
+        mov     esi, offset wl_tick
+        VxDcall VMM_Set_Global_Time_Out
+        mov     wl_timer, esi
+        pop     edx
+        pop     esi
+wa_ret: ret
+wl_arm  endp
+
+; Ask for a program's own time, if it is not asked for already.
+wl_ask  proc near
+        cmp     byte ptr wl_asked, 0
+        jne     wk_ret
+        push    0
+        push    0
+        push    0
+        push    offset wl_appy
+        VxDcall SHELL_CallAtAppyTime
+        add     esp, 16
+        or      eax, eax
+        jz      wk_ret                          ; Windows is not that far yet
+        mov     byte ptr wl_asked, 1
+wk_ret: ret
+wl_ask  endp
+
+; The time-out.
+wl_tick proc near
+        mov     wl_timer, 0
+        cmp     byte ptr wl_st, WL_OFF
+        je      wt_ret
+        call    wl_ask
+        mov     eax, 20
+        cmp     byte ptr wl_st, WL_UP
+        je      wt_1
+        mov     eax, 100
+        cmp     byte ptr wl_st, WL_LISTEN
+        je      wt_1
+        cmp     byte ptr wl_st, WL_DIAL
+        je      wt_1
+        mov     eax, 500
+wt_1:   call    wl_arm
+wt_ret: ret
+wl_tick endp
+
+; ESI = a procedure to run inside nested execution (Windows' 16-bit side),
+; EBX = the VM, EBP = its registers.
+wl_nest proc near
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        call    esi
+        VxDcall VMM_End_Nest_Exec
+        mov     esi, esp
+        VxDcall VMM_Restore_Client_State
+        add     esp, CR_SIZE
+        ret
+wl_nest endp
+
+; Windows 95: application time.  A C procedure: (ref, flags).
+wl_appy proc near
+        push    ebx
+        push    esi
+        push    edi
+        push    ebp
+        mov     byte ptr wl_asked, 0
+        cmp     byte ptr wl_st, WL_OFF
+        je      wy_ret
+        cmp     byte ptr wl_busy, 0
+        jne     wy_ret
+        cmp     cap_busy, 0                     ; a picture or a list is being made: next time
+        jne     wy_ret
+        mov     byte ptr wl_busy, 1
+        mov     byte ptr wl_moved, 0
+        inc     wl_looks
+        VxDcall VMM_Get_Cur_VM_Handle
+        mov     ebp, [ebx+CB_Client_Pointer]
+
+        mov     cap_busy, 1
+        mov     esi, offset wl_step             ; the sockets: what came in
+        call    wl_nest
+        mov     cap_busy, 0
+
+        mov     ecx, 4                          ; the resident part fetches it, and answers
+wy_1:   mov     eax, wl_rxn
+        or      eax, eax
+        jz      wy_2
+        push    eax
+        push    ecx
+        call    wl_tsr
+        pop     ecx
+        pop     eax
+        cmp     eax, wl_rxn                     ; none taken (it is busy): next time
+        je      wy_2
+        loop    wy_1
+wy_2:
+        cmp     wl_txn, 0                       ; what is to go out
+        je      wy_3
+        mov     cap_busy, 1
+        mov     esi, offset wl_send
+        call    wl_nest
+        mov     cap_busy, 0
+wy_3:
+        mov     byte ptr wl_busy, 0
+        call    jobs_any                        ; a picture asked for meanwhile
+        jz      wy_4
+        mov     esi, offset ev_post
+        call    sys_event
+wy_4:   cmp     byte ptr wl_moved, 0
+        je      wy_5
+        VxDcall VMM_Get_System_Time
+        mov     wl_hot, eax
+wy_5:   cmp     byte ptr wl_st, WL_UP           ; bytes moved a moment ago: look again at once
+        jne     wy_ret
+        VxDcall VMM_Get_System_Time
+        sub     eax, wl_hot
+        cmp     eax, 60
+        ja      wy_ret
+        call    wl_ask
+wy_ret: pop     ebp
+        pop     edi
+        pop     esi
+        pop     ebx
+        ret
+wl_appy endp
+
+; Call the resident part (its entry for events, isr.asm win_event_stub): a
+; far call in V86 mode.  It asks back for what came in (do_link).  EBX = VM.
+wl_tsr  proc near
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      ws_ret
+        add     esi, [ebx+CB_High_Linear]
+        mov     eax, [esi+BLK_EVT]
+        or      eax, eax
+        jz      ws_ret
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_V86_Exec
+        mov     esi, blk_lin
+        add     esi, [ebx+CB_High_Linear]
+        movzx   ecx, word ptr [esi+BLK_EVT+2]
+        movzx   edx, word ptr [esi+BLK_EVT]
+        VxDcall VMM_Simulate_Far_Call
+        VxDcall VMM_Resume_Exec
+        VxDcall VMM_End_Nest_Exec
+        mov     esi, esp
+        VxDcall VMM_Restore_Client_State
+        add     esp, CR_SIZE
+ws_ret: ret
+wl_tsr  endp
+
+; OP_WIN_LINK, from the resident part only.
+;   no payload:  -> what came in on our connection, as much as there is room for
+;   a payload:   a frame to send on it
+; EDX -> payload, ECX = its length, EDI -> answer, EBP = room.  Returns EAX =
+; the answer's length, -1 = the network was not left to us.
+do_link proc near
+        cmp     byte ptr wl_mode, 0
+        je      dl_no
+        cmp     wl_lin, 0
+        je      dl_no
+        cld
+        or      ecx, ecx
+        jz      dl_pull
+        cmp     byte ptr wl_st, WL_UP           ; nobody there to send it to
+        jne     dl_lost
+        mov     eax, wl_txn
+        add     eax, ecx
+        cmp     eax, WL_TXMAX
+        ja      dl_lost
+        push    esi
+        push    edi
+        mov     esi, edx
+        mov     edi, wl_lin
+        add     edi, WL_TX
+        add     edi, wl_txn
+        rep     movsb
+        pop     edi
+        pop     esi
+        mov     wl_txn, eax
+        xor     eax, eax
+        ret
+dl_lost:
+        inc     wl_lost
+        xor     eax, eax
+        ret
+dl_pull:
+        mov     ecx, wl_rxn
+        cmp     ecx, ebp
+        jbe     dl_1
+        mov     ecx, ebp
+dl_1:   mov     eax, ecx
+        or      ecx, ecx
+        jz      dl_ret
+        push    esi
+        push    edi
+        mov     esi, wl_lin
+        add     esi, WL_RX
+        rep     movsb
+        mov     ecx, wl_rxn                     ; and the rest moves down
+        sub     ecx, eax
+        mov     wl_rxn, ecx
+        mov     edi, wl_lin
+        add     edi, WL_RX
+        rep     movsb
+        pop     edi
+        pop     esi
+dl_ret: ret
+dl_no:  mov     eax, -1
+        ret
+do_link endp
+
+; Call entry EAX of ws_fn; its arguments are on the client's stack (wpushi,
+; left to right).  Inside nested execution.  Returns EAX = its DX:AX.
+ws_call proc near
+        push    ecx
+        push    edx
+        mov     byte ptr wl_last, al
+        movzx   ecx, word ptr ws_fn[eax*4+2]
+        movzx   edx, word ptr ws_fn[eax*4]
+        VxDcall VMM_Simulate_Far_Call
+        VxDcall VMM_Resume_Exec
+        movzx   eax, word ptr [ebp+CR_EDX]
+        shl     eax, 16
+        mov     ax, [ebp+CR_EAX]
+        pop     edx
+        pop     ecx
+        ret
+ws_call endp
+
+; Our buffer, with a selector a 16-bit program can use.  Carry: none.
+wl_mem  proc near
+        cmp     wl_sel, 0
+        jne     wm_have
+        cmp     wl_lin, 0
+        jne     wm_sel
+        push    0
+        push    WL_BYTES
+        VxDcall VMM_HeapAllocate
+        add     esp, 8
+        or      eax, eax
+        jz      wm_no
+        mov     wl_lin, eax
+wm_sel: mov     eax, wl_lin
+        mov     edx, eax
+        shl     edx, 16
+        or      edx, WL_BYTES-1                 ; low: base 0-15, limit
+        mov     ecx, eax
+        shr     ecx, 16
+        and     ecx, 0FFh                       ; base 16-23
+        and     eax, 0FF000000h                 ; base 24-31
+        or      eax, ecx
+        or      eax, 0000F200h                  ; present, ring 3, data, writable, 16-bit
+        push    0
+        push    1
+        push    edx
+        push    eax
+        push    sys_vm
+        VxDcall VMM_Allocate_LDT_Selector
+        add     esp, 20
+        movzx   eax, ax
+        or      eax, eax
+        jz      wm_no
+        mov     wl_sel, eax
+wm_have:
+        clc
+        ret
+wm_no:  stc
+        ret
+wl_mem  endp
+
+; Try again in EAX ms.
+wl_rest proc near
+        push    eax
+        VxDcall VMM_Get_System_Time
+        pop     ecx
+        add     eax, ecx
+        mov     wl_until, eax
+        mov     byte ptr wl_st, WL_REST
+        ret
+wl_rest endp
+
+; ESI = a socket: its calls are to come back at once.
+wl_nowait proc near
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 1
+        wpushi  esi                             ; ioctlsocket(s, FIONBIO, &1)
+        wpushi  8004h
+        wpushi  667Eh
+        wpushw  wl_sel
+        wpushi  WL_ONE
+        ws      WS_ioctl
+        ret
+wl_nowait endp
+
+; The address at WL_ADDR: EAX = the four bytes, the port is ours.
+wl_addr proc near
+        mov     edi, wl_lin
+        mov     word ptr [edi+WL_ADDR], 2
+        mov     [edi+WL_ADDR+4], eax
+        mov     ax, wl_port
+        xchg    al, ah
+        mov     [edi+WL_ADDR+2], ax
+        xor     eax, eax
+        mov     [edi+WL_ADDR+8], eax
+        mov     [edi+WL_ADDR+12], eax
+        ret
+wl_addr endp
+
+; The connection is there (wl_c).
+wl_isup proc near
+        mov     esi, wl_c
+        call    wl_nowait
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 1
+        wpushi  wl_c                            ; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &1, 2): an
+        wpushi  6                               ; answer leaves at once
+        wpushi  1
+        wpushw  wl_sel
+        wpushi  WL_ONE
+        wpushi  2
+        ws      WS_setopt
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 16
+        wpushi  wl_c                            ; getsockname(c, &address, &16): this PC's address
+        wpushw  wl_sel
+        wpushi  WL_ADDR
+        wpushw  wl_sel
+        wpushi  WL_ONE
+        ws      WS_sockname
+        mov     edi, wl_lin
+        mov     eax, [edi+WL_ADDR+4]
+        mov     esi, blk_lin
+        mov     ecx, sys_vm
+        add     esi, [ecx+CB_High_Linear]
+        mov     [esi+BLK_NIP], eax
+        inc     byte ptr wl_gen
+        mov     al, byte ptr wl_gen
+        mov     [esi+BLK_NGEN], al
+        xor     eax, eax
+        mov     wl_rxn, eax
+        mov     wl_txn, eax
+        VxDcall VMM_Get_System_Time
+        mov     wl_upat, eax
+        mov     wl_hot, eax
+        mov     byte ptr wl_st, WL_UP
+        mov     al, WNS_UP
+        call    wl_note
+        cmp     byte ptr wl_mode, 2             ; connected out, with a pairing code: the gateway's line first
+        jne     wu_ret
+        mov     esi, blk_lin
+        mov     ecx, sys_vm
+        add     esi, [ecx+CB_High_Linear]
+        cmp     byte ptr [esi+BLK_NID], 0
+        je      wu_ret
+        push    esi
+        mov     edi, wl_lin
+        add     edi, WL_TX
+        mov     esi, offset ws_line1
+        mov     ecx, 7
+        cld
+        rep     movsb
+        pop     esi
+        add     esi, BLK_NID
+        mov     ecx, 11
+wu_1:   lodsb
+        or      al, al
+        jz      wu_2
+        stosb
+        loop    wu_1
+wu_2:   mov     esi, offset ws_line2
+        mov     ecx, 15
+        rep     movsb
+        sub     edi, wl_lin
+        sub     edi, WL_TX
+        mov     wl_txn, edi
+wu_ret: ret
+wl_isup endp
+
+; The connection is gone (or never came): close it.  Listening goes on;
+; connecting out starts again after a rest.
+wl_drop proc near
+        mov     eax, wl_c
+        cmp     eax, 0FFFFh
+        je      wd_1
+        wpushi  eax
+        ws      WS_close
+wd_1:   mov     wl_c, 0FFFFh
+        xor     eax, eax
+        mov     wl_rxn, eax
+        mov     wl_txn, eax
+        cmp     byte ptr wl_mode, 1
+        jne     wd_2
+        mov     byte ptr wl_st, WL_LISTEN
+        mov     al, WNS_LISTEN
+        call    wl_note
+        ret
+wd_2:   mov     al, WNS_DIAL
+        call    wl_note
+        VxDcall VMM_Get_System_Time             ; hung up on soon after it answered (a pairing code
+        sub     eax, wl_upat                    ; refused): no hurry
+        cmp     eax, 10000
+        mov     eax, 5000
+        ja      wd_3
+        mov     eax, 30000
+wd_3:   call    wl_rest
+        ret
+wl_drop endp
+
+; One look at the sockets.  Inside nested execution: EBX = the VM, EBP = its
+; registers.
+wl_step proc near
+        movzx   eax, byte ptr wl_st
+        cmp     al, WL_LOAD
+        je      st_load
+        cmp     al, WL_NAME_ST
+        je      st_name
+        cmp     al, WL_SOCK
+        je      st_sock
+        cmp     al, WL_LISTEN
+        je      st_listen
+        cmp     al, WL_DIAL
+        je      st_dial
+        cmp     al, WL_UP
+        je      st_up
+        cmp     al, WL_REST
+        jne     st_ret
+        VxDcall VMM_Get_System_Time
+        sub     eax, wl_until
+        js      st_ret
+        mov     al, WL_SOCK
+        cmp     byte ptr wl_started, 0
+        jne     st_r1
+        mov     al, WL_LOAD
+st_r1:  mov     byte ptr wl_st, al
+st_ret: ret
+
+; --- WINSOCK.DLL: loaded, its entries found, started
+st_load:
+        call    w16_ok
+        jc      st_later
+        cmp     word ptr fn_tab[F_LoadLibrary*8+6], 0
+        je      st_nosock
+        cmp     word ptr fn_tab[F_GetProcAddress*8+6], 0
+        je      st_nosock
+        call    wl_mem
+        jc      st_later
+        cld
+        mov     esi, offset ws_dll
+        mov     edi, wl_lin
+        mov     ecx, 12
+        rep     movsb
+        cmp     wl_hinst, 0
+        jne     st_l3
+        xor     esi, esi
+        cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
+        je      st_l1
+        wpushi  KERNEL_err                      ; no "cannot find" box if it is not there
+        w16     F_SetErrorMode
+        movzx   esi, ax
+st_l1:  push    esi
+        wpushw  wl_sel                          ; LoadLibrary("WINSOCK.DLL")
+        wpushi  0
+        w16     F_LoadLibrary
+        pop     esi
+        push    eax
+        cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
+        je      st_l2
+        wpushi  esi
+        w16     F_SetErrorMode
+st_l2:  pop     eax
+        movzx   eax, ax
+        cmp     eax, 32
+        jae     st_l2a
+        call    wl_err
+        jmp     st_nosock
+st_l2a: mov     wl_hinst, eax
+st_l3:  xor     esi, esi                        ; its entries, by number
+st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
+        wpushi  0
+        movzx   eax, word ptr ws_ord[esi*2]
+        VxDcall VMM_Simulate_Push
+        w16     F_GetProcAddress
+        or      eax, eax
+        jz      st_nosock
+        mov     ws_fn[esi*4], eax
+        inc     esi
+        cmp     esi, WS_N
+        jb      st_l4
+        wpushi  0101h                           ; WSAStartup(1.1, &data)
+        wpushw  wl_sel
+        wpushi  WL_DATA
+        ws      WS_Startup
+        or      ax, ax
+        jz      st_l5
+        call    wl_err
+        jmp     st_nosock
+st_l5:  mov     byte ptr wl_started, 1
+        mov     al, WNS_DIAL
+        cmp     byte ptr wl_mode, 2
+        je      st_l6
+        mov     al, WNS_LISTEN
+st_l6:  call    wl_note
+        mov     byte ptr wl_st, WL_SOCK
+        ret
+st_later:
+        mov     eax, 2000
+        call    wl_rest
+        ret
+st_nosock:                                      ; no TCP/IP in this Windows (yet): look again now and then
+        mov     al, WNS_NOSOCK
+        call    wl_note
+        mov     eax, 30000
+        call    wl_rest
+        ret
+
+; --- the peer's name
+st_name:
+        mov     esi, blk_lin
+        mov     ecx, sys_vm
+        add     esi, [ecx+CB_High_Linear]
+        add     esi, BLK_NHOST
+        mov     edi, wl_lin
+        add     edi, WL_HOST
+        mov     ecx, 48
+        cld
+        rep     movsb
+        wpushw  wl_sel                          ; gethostbyname(name) -> its record
+        wpushi  WL_HOST
+        ws      WS_byname
+        or      eax, eax
+        jz      st_n9
+        call    far2lin                         ; the record: ..., +12 the list of addresses
+        jc      st_n9
+        mov     eax, [eax+12]
+        call    far2lin                         ; the list: the first one's place
+        jc      st_n9
+        mov     eax, [eax]
+        or      eax, eax
+        jz      st_n9
+        call    far2lin                         ; the first address
+        jc      st_n9
+        mov     eax, [eax]
+        or      eax, eax
+        jz      st_n9
+        mov     wl_peer, eax
+        mov     al, WNS_DIAL
+        call    wl_note
+        mov     byte ptr wl_st, WL_SOCK
+        jmp     st_sock
+st_n9:  ws      WS_error
+        call    wl_err
+        mov     al, WNS_NONAME
+        call    wl_note
+        mov     eax, 30000
+        call    wl_rest
+        ret
+
+; --- a socket: to listen on, or to connect with
+st_sock:
+        cmp     byte ptr wl_mode, 2
+        jne     st_s0
+        cmp     wl_peer, 0                      ; by name: looked up first (and again each time)
+        jne     st_s0
+        mov     byte ptr wl_st, WL_NAME_ST
+        ret
+st_s0:  wpushi  2                               ; socket(AF_INET, SOCK_STREAM, 0)
+        wpushi  1
+        wpushi  0
+        ws      WS_socket
+        movzx   esi, ax
+        cmp     esi, 0FFFFh
+        jne     st_s1
+        ws      WS_error
+        call    wl_err
+        mov     eax, 5000
+        call    wl_rest
+        ret
+st_s1:  push    esi
+        call    wl_nowait
+        pop     esi
+        cmp     byte ptr wl_mode, 2
+        je      st_out
+        mov     wl_s, esi
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 1
+        wpushi  wl_s                            ; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &1, 2)
+        wpushi  0FFFFh
+        wpushi  4
+        wpushw  wl_sel
+        wpushi  WL_ONE
+        wpushi  2
+        ws      WS_setopt
+        xor     eax, eax
+        call    wl_addr
+        wpushi  wl_s                            ; bind(s, &address, 16)
+        wpushw  wl_sel
+        wpushi  WL_ADDR
+        wpushi  16
+        ws      WS_bind
+        or      ax, ax
+        jnz     st_s9
+        wpushi  wl_s                            ; listen(s, 1)
+        wpushi  1
+        ws      WS_listen
+        or      ax, ax
+        jnz     st_s9
+        mov     byte ptr wl_st, WL_LISTEN
+        mov     al, WNS_LISTEN
+        call    wl_note
+        ret
+st_s9:  ws      WS_error
+        call    wl_err
+        wpushi  wl_s
+        ws      WS_close
+        mov     wl_s, 0FFFFh
+        mov     eax, 5000
+        call    wl_rest
+        ret
+st_out: mov     wl_c, esi
+        mov     eax, wl_peer
+        call    wl_addr
+        wpushi  wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
+        wpushw  wl_sel
+        wpushi  WL_ADDR
+        wpushi  16
+        ws      WS_connect
+        or      ax, ax
+        jz      st_o2
+        ws      WS_error
+        cmp     ax, 10035
+        je      st_o1
+        call    wl_err
+        mov     wl_upat, 0
+        call    wl_drop
+        ret
+st_o1:  VxDcall VMM_Get_System_Time
+        add     eax, 20000
+        mov     wl_until, eax
+        mov     byte ptr wl_st, WL_DIAL
+        mov     al, WNS_DIAL
+        call    wl_note
+        ret
+st_o2:  call    wl_isup
+        ret
+
+; --- listening: has somebody come?
+st_listen:
+        call    wl_accept
+        ret
+
+; --- connecting: is it there, or refused?
+st_dial:
+        mov     edi, wl_lin
+        mov     eax, wl_c
+        mov     word ptr [edi+WL_WSET], 1
+        mov     [edi+WL_WSET+2], ax
+        mov     word ptr [edi+WL_ESET], 1
+        mov     [edi+WL_ESET+2], ax
+        xor     eax, eax
+        mov     [edi+WL_TV], eax
+        mov     [edi+WL_TV+4], eax
+        wpushi  0                               ; select(0, 0, &can be written, &failed, &no time)
+        wpushi  0
+        wpushi  0
+        wpushw  wl_sel
+        wpushi  WL_WSET
+        wpushw  wl_sel
+        wpushi  WL_ESET
+        wpushw  wl_sel
+        wpushi  WL_TV
+        ws      WS_select
+        mov     edi, wl_lin
+        cmp     word ptr [edi+WL_ESET], 0
+        jne     st_d9
+        cmp     word ptr [edi+WL_WSET], 0
+        jne     st_d1
+        VxDcall VMM_Get_System_Time
+        sub     eax, wl_until
+        js      st_d0
+        jmp     st_d9
+st_d0:  ret
+st_d1:  call    wl_isup
+        ret
+st_d9:  mov     wl_upat, 0
+        VxDcall VMM_Get_System_Time
+        sub     eax, 20000                      ; (so that the rest is the short one)
+        mov     wl_upat, eax
+        call    wl_drop
+        ret
+
+; --- connected: what came in
+st_up:  cmp     byte ptr wl_mode, 1             ; a bridge that comes again takes the old one's place
+        jne     st_u0
+        test    byte ptr wl_looks, 7
+        jnz     st_u0
+        call    wl_accept
+st_u0:  mov     ecx, WL_RXMAX
+        sub     ecx, wl_rxn
+        jbe     st_u9
+        mov     esi, wl_rxn
+        add     esi, WL_RX
+        wpushi  wl_c                            ; recv(c, room, its size, 0)
+        wpushw  wl_sel
+        wpushi  esi
+        wpushi  ecx
+        wpushi  0
+        ws      WS_recv
+        movzx   eax, ax
+        or      eax, eax
+        jz      st_u8                           ; the other side closed
+        cmp     eax, 0FFFFh
+        je      st_u5
+        add     wl_rxn, eax
+        add     wl_in, eax
+        mov     byte ptr wl_moved, 1
+        ret
+st_u5:  ws      WS_error
+        cmp     ax, 10035                       ; nothing there now
+        je      st_u9
+        call    wl_err
+st_u8:  call    wl_drop
+st_u9:  ret
+wl_step endp
+
+; Take a connection, if one waits at the socket that listens.
+wl_accept proc near
+        wpushi  wl_s                            ; accept(s, 0, 0)
+        wpushi  0
+        wpushi  0
+        wpushi  0
+        wpushi  0
+        ws      WS_accept
+        movzx   esi, ax
+        cmp     esi, 0FFFFh
+        je      wc_ret
+        push    esi
+        mov     eax, wl_c
+        cmp     eax, 0FFFFh
+        je      wc_1
+        wpushi  eax
+        ws      WS_close
+wc_1:   pop     esi
+        mov     wl_c, esi
+        call    wl_isup
+wc_ret: ret
+wl_accept endp
+
+; What is to go out.  Inside nested execution.
+wl_send proc near
+        cmp     byte ptr wl_st, WL_UP
+        jne     sn_none
+        mov     ecx, wl_txn
+        or      ecx, ecx
+        jz      sn_ret
+        cmp     ecx, 4000h
+        jbe     sn_1
+        mov     ecx, 4000h
+sn_1:   wpushi  wl_c                            ; send(c, bytes, count, 0)
+        wpushw  wl_sel
+        wpushi  WL_TX
+        wpushi  ecx
+        wpushi  0
+        ws      WS_send
+        movzx   eax, ax
+        cmp     eax, 0FFFFh
+        je      sn_err
+        or      eax, eax
+        jz      sn_ret
+        add     wl_out, eax
+        mov     byte ptr wl_moved, 1
+        mov     ecx, wl_txn
+        sub     ecx, eax
+        mov     wl_txn, ecx
+        jz      sn_ret
+        mov     esi, wl_lin                     ; the rest moves down
+        add     esi, WL_TX
+        mov     edi, esi
+        add     esi, eax
+        cld
+        rep     movsb
+        ret
+sn_err: ws      WS_error
+        cmp     ax, 10035
+        je      sn_ret
+        call    wl_err
+        call    wl_drop
+        ret
+sn_none:
+        mov     wl_txn, 0
+sn_ret: ret
+wl_send endp
+
+; EAX = a 16-bit program's far pointer (selector:offset) -> EAX = where that
+; is; carry if nowhere.
+far2lin proc near
+        push    ecx
+        push    edx
+        push    esi
+        movzx   esi, ax
+        shr     eax, 16
+        jz      fl_no
+        push    0
+        push    eax
+        push    sys_vm
+        VxDcall VMM_SelectorMapFlat
+        add     esp, 12
+        cmp     eax, -1
+        je      fl_no
+        add     eax, esi
+        pop     esi
+        pop     edx
+        pop     ecx
+        clc
+        ret
+fl_no:  pop     esi
+        pop     edx
+        pop     ecx
+        stc
+        ret
+far2lin endp
+
+_LTEXT  ends

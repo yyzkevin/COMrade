@@ -140,6 +140,18 @@ win_uart        dw      0               ; +40 the serial link's UART (0: none), 
 win_note        dd      0               ; +42 the device's notes on how that went (comvxd.asm)
 win_evt         dd      0               ; +46 where the device calls us when it has something to say
                                         ;     unasked (win_event_stub below); 0: nowhere
+; The network left to Windows (/win): the device keeps the connection itself,
+; through Windows' own TCP/IP, and says here how it stands.
+win_net         db      0               ; +50 0 not asked for, 1 listen on the port, 2 connect to the peer
+win_nstate      db      0               ; +51 the device's word on it (WNS_ in tsr.h); 0: Windows is not running
+win_nport       dw      0               ; +52 the port
+win_npeer       dd      0               ; +54 the peer's address (as its bytes go on the wire), 0: by name
+win_nerr        dw      0               ; +58 the device: Windows' last error number on it
+win_nip         dd      0               ; +60 the device: this PC's address in Windows, once known
+win_nid         db      12 dup (0)      ; +64 the pairing code
+win_nhost       db      48 dup (0)      ; +76 the peer's name
+win_ngen        db      0               ; +124 the device: one more with each connection it has had
+                db      0
 
         public  int2f_stub_
 int2f_stub_     proc    far
@@ -175,6 +187,7 @@ int2f_stub_     endp
 
 win_gone        proc    near
         mov     cs:win_mode, 0
+        mov     cs:win_nstate, 0
         mov     cs:win_vmm, 0
         mov     word ptr cs:win_entry, 0
         mov     word ptr cs:win_entry+2, 0

@@ -97,6 +97,11 @@
 #define OP_WIN_MOUSE_OK 0xA5
 #define OP_WIN_GRAB_OK  0xA6
 #define OP_WIN_PEEK_OK  0xA7
+/* Not a request: between the resident part and its device only (never taken off a link).
+   With the network left to Windows (/win) the device keeps that connection itself, through
+   Windows' TCP/IP: the resident part fetches what came in on it (no payload: the bytes come
+   back) and hands over what is to go out (the payload). */
+#define OP_WIN_LINK     0x2E
 #define OP_WIN_POKE_OK  0xA8
 #define OP_WIN_UI_OK    0xA9
 #define OP_WIN_TRIG_OK  0xAA
