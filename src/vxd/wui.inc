@@ -478,14 +478,14 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         add     edi, 32
         mov     esi, offset nw_tab
         mov     ecx, NW_N
-dd_1:   mov     eax, [esi]
+dg9_1:  mov     eax, [esi]
         mov     [edi], eax
         mov     eax, [esi+NW_T]
         mov     [edi+4], eax
         add     esi, NW_SIZE
         add     edi, 8
         dec     ecx
-        jnz     dd_1
+        jnz     dg9_1
         pop     edi
         mov     eax, 32+NW_N*8
         ret
