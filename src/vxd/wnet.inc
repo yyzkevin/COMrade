@@ -126,6 +126,7 @@ wl_started      db      0                       ; WSAStartup is done
 wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
+wl_mark         db      0                       ; (for finding faults) how far the last look got
                 align   4
 
 _LDATA  ends
@@ -653,14 +654,17 @@ st_ret: ret
 
 ; --- WINSOCK.DLL: loaded, its entries found, started
 st_load:
+        mov     byte ptr wl_mark, 20
         call    w16_ok
         jc      st_later
+        mov     byte ptr wl_mark, 21
         cmp     word ptr fn_tab[F_LoadLibrary*8+6], 0
         je      st_nosock
         cmp     word ptr fn_tab[F_GetProcAddress*8+6], 0
         je      st_nosock
         call    wl_mem
         jc      st_later
+        mov     byte ptr wl_mark, 22
         cld
         mov     esi, offset ws_dll
         mov     edi, wl_lin
@@ -671,14 +675,17 @@ st_load:
         xor     esi, esi
         cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
         je      st_l1
+        mov     byte ptr wl_mark, 23
         wpushi  KERNEL_err                      ; no "cannot find" box if it is not there
         w16     F_SetErrorMode
         movzx   esi, ax
-st_l1:  push    esi
+st_l1:  mov     byte ptr wl_mark, 24
+        push    esi
         wpushw  wl_sel                          ; LoadLibrary("WINSOCK.DLL")
         wpushi  0
         w16     F_LoadLibrary
         pop     esi
+        mov     byte ptr wl_mark, 25
         push    eax
         cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
         je      st_l2
@@ -691,6 +698,7 @@ st_l2:  pop     eax
         call    wl_err
         jmp     st_nosock
 st_l2a: mov     wl_hinst, eax
+        mov     byte ptr wl_mark, 26
 st_l3:  xor     esi, esi                        ; its entries, by number
 st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
         wpushi  0
@@ -703,6 +711,7 @@ st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
         inc     esi
         cmp     esi, WS_N
         jb      st_l4
+        mov     byte ptr wl_mark, 27
         wpushi  0101h                           ; WSAStartup(1.1, &data)
         wpushw  wl_sel
         wpushi  WL_DATA
@@ -712,6 +721,7 @@ st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
         call    wl_err
         jmp     st_nosock
 st_l5:  mov     byte ptr wl_started, 1
+        mov     byte ptr wl_mark, 28
         mov     al, WNS_DIAL
         cmp     byte ptr wl_mode, 2
         je      st_l6
@@ -1038,7 +1048,9 @@ wl_dbg  proc near
         mov     [edi+33], ax
         mov     eax, wl_s
         mov     [edi+35], ax
-        mov     eax, 37
+        mov     al, byte ptr wl_mark
+        mov     [edi+37], al
+        mov     eax, 38
         ret
 wl_dbg  endp
 
