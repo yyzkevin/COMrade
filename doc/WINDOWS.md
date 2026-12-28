@@ -32,6 +32,21 @@ is changed. When Windows ends, the resident part answers for itself again.
   A DOS box in a window takes typing through the device and from the keyboard while requests keep being answered
   (60 of 60), and is closed again. Not tried there: a DOS box that fills the screen, other colour depths.
 
+- Windows' windows and the trigger, on both (Windows 3.1 on QEMU, Windows 95 on 86Box): the top-level windows are
+  listed in 0.03 to 0.09 s and a dialog's controls (14 in Notepad's Open dialog on 3.1, 16 on 95, with their text
+  and places) in 0.03 to 0.07 s; a button clicked at the middle of the place listed for it acts (Cancel closes the
+  dialog). A trigger of two stages (the Open dialog, then its Cancel button) fired about 0.6 s after it was armed
+  and the keys typed, and the event was at the bridge 5 to 20 ms after the device fired it, with nothing asked
+  meanwhile; a trigger whose window never comes says so when its time is up (3.00 s asked, the event at 3.00 s on
+  3.1 and 3.13 s on 95). A dialog opened and closed again by keys sent in one go was seen 12 times of 12 on
+  Windows 95 and 17 of 18 on Windows 3.1 (the one miss is not explained). Leaving Windows with a trigger armed
+  (3.1: to DOS and `win` again; 95: MS-DOS mode and `exit`) leaves the resident part answering and the device
+  back afterwards with no trigger; a DOS box is found by a trigger on its title, takes keys with requests right
+  behind them, and Windows' windows are still listed while it has the keyboard.
+  Not tried: a program that is hung while its windows are asked about (the device's Windows calls would wait for
+  it, as a picture does), triggers left armed for hours, more than one bridge at a time. On Windows 95 the text
+  of an edit field or a combo box in another program's dialog came back empty; buttons and labels have theirs.
+
 Nothing has run on real hardware or with the link over TCP yet, and the display drivers tried are the ones above.
 
 ## For the bridge's user
@@ -55,6 +70,11 @@ shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through i
 - `file_*`, `dir_*` and the rest of the file tools are the same tools; the device answers them through Windows.
 - `mem_read`, `mem_write`, `mem_dump`: up to `0xFFFFF` as always. Above that the address is a linear address as
   Windows' system VM has it (Windows' own memory, its programs'), read and written by the device.
+- Windows' windows by name, not by picture: `Windows.windows()` lists the top-level windows (title, class, place,
+  which is in front), `Windows.controls(hwnd)` what is inside one (a dialog's buttons and fields with their text and
+  places, so a button can be clicked at its middle), and `Windows.wait_for(stages, timeout_s)` waits for a window,
+  then a control in it, without asking the machine anything meanwhile: the device watches and says so itself
+  (comrade/windows.py; `tests/win/probe.py` has `wins`, `ctls`, `wait`).
 - `run_command`, `console_read` and `keys_send(via="agent")` are DOS's: they don't reach Windows.
 
 `COMRADE /NOWIN` keeps Windows from loading the device. Windows still starts and the link still stays up in standard
@@ -127,4 +147,7 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   ends. Planned, not started.
 - **A DOS box that fills the screen in a mode of its card's own** (SVGA games) can't be read; text and the
   standard VGA modes can.
+- **Triggers on more than windows**: the text of a field changing, a menu opening, a picture's pixels. One trigger
+  at a time. A window is matched by its title and class only, and the hook's own quick match only when the title
+  is the one the window was made with.
 - **OS/2**: no.

@@ -831,6 +831,10 @@ ev_post proc near
 ep_0:   mov     grab_err, 1
         call    w16_ok
         jc      ep_fail
+        VxDcall VMM_Get_System_Time             ; asked, as of now (before asking: Windows 95 may
+        or      eax, 1                          ; give the moment at once, inside the asking)
+        mov     safe_t, eax
+        inc     safe_out
         cmp     vmm_ver, 0400h
         jae     ep_95
         mov     grab_err, 2
@@ -867,10 +871,7 @@ ep_2:   VxDcall VMM_End_Nest_Exec
         or      esi, esi
         jz      ep_fail
         mov     grab_err, 5                     ; posted; tick_cb goes on from here
-ep_ok:  VxDcall VMM_Get_System_Time
-        or      eax, 1
-        mov     safe_t, eax
-        inc     safe_out
+ep_ok:
 ep_ret: ret
 ep_95:  mov     grab_err, 6
         push    0
@@ -884,7 +885,11 @@ ep_95:  mov     grab_err, 6
         mov     grab_err, 7
         jmp     ep_ok
 ep_fail:                                        ; no such moment to be had
-        cmp     grab_state, GS_COMING
+        mov     safe_t, 0
+        cmp     safe_out, 0
+        je      ep_f0
+        dec     safe_out
+ep_f0:  cmp     grab_state, GS_COMING
         jne     ep_f1
         mov     grab_state, GS_FAILED
 ep_f1:  cmp     byte ptr ui_state, GS_COMING
