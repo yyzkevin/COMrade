@@ -116,6 +116,9 @@ PROMPT_RE = re.compile(PROMPT_PATTERN)
 CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap reads its echoes from here)
 
 
+EVENTS_KEPT = 64
+
+
 class ConnectionManager:
     def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX,
                  liveness_timeout: float = 4.0):
@@ -145,6 +148,9 @@ class ConnectionManager:
         self._raw_base = 0               # stream offset of _raw[0]
         self._raw_event = asyncio.Event()
         self._poked = False              # sent one ESC+CR to make a silent console show its prompt
+        # What the machine said unasked (reqId 0), other than HELLO: (op, payload), oldest first. Only the
+        # last EVENTS_KEPT are kept, so that nobody reading them costs nothing.
+        self.events: asyncio.Queue = asyncio.Queue()
 
     # ------------------------------------------------------------- lifecycle
 
@@ -400,6 +406,25 @@ class ConnectionManager:
             self.console_mode = False
             self.connected.set()
             log.info("HELLO: %s", self.hello)
+            return
+        while self.events.qsize() >= EVENTS_KEPT:
+            self.events.get_nowait()
+        self.events.put_nowait((op, payload))
+
+    async def next_event(self, timeout: float | None = None):
+        """The next thing the machine said unasked: (op, payload). TimeoutError if nothing comes in time."""
+        try:
+            return await asyncio.wait_for(self.events.get(), timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError("no event from the machine") from None
+
+    def drop_events(self) -> int:
+        """Forget the events not read yet (before waiting for a new one). Returns how many there were."""
+        n = 0
+        while not self.events.empty():
+            self.events.get_nowait()
+            n += 1
+        return n
 
     # ------------------------------------------------------------- request core
 

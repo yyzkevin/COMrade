@@ -14,6 +14,11 @@ probe.py - try COMRADE's Windows device by hand, over the agent's serial line.
     ... peek ADDR LEN            memory by linear address (hex), as Windows' system VM has it
     ... poke ADDR HEX
     ... regs                     the display's registers
+    ... wins                     Windows' top-level windows, front to back
+    ... ctls HWND                what is inside window HWND (hex or decimal)
+    ... wait SECONDS STAGE...    a trigger: stages are  window:TEXT[:CLASS]  gone:TEXT[:CLASS]  control:TEXT[:CLASS]
+    ... trig                     the trigger's state            ... disarm
+    ... events SECONDS           print what the machine says unasked for that long
     ... raw OP HEX               any request
 
 Several commands can follow each other, e.g.:  hello info look /tmp/a.png
@@ -113,6 +118,50 @@ async def main(argv):
             elif c == "screen":
                 from comrade import screen
                 print(screen.render(await cm.get_screen()).text)
+            elif c == "wins":
+                import time
+                t0 = time.monotonic()
+                ws = await w.windows()
+                print(f"wins: {len(ws)} in {time.monotonic() - t0:.2f} s")
+                for x in ws:
+                    print(f"  {x['hwnd']:04X} {'V' if x['visible'] else '-'}{'E' if x['enabled'] else '-'}"
+                          f"{'A' if x['active'] else '-'} {x['x']:5d},{x['y']:5d} {x['w']:4d}x{x['h']:<4d} "
+                          f"{x['cls']!r:22} {x['title']!r}")
+            elif c == "ctls":
+                import time
+                h = int(cmds.pop(0), 0)
+                t0 = time.monotonic()
+                cs = await w.controls(h)
+                print(f"ctls: {len(cs)} in {time.monotonic() - t0:.2f} s")
+                for x in cs:
+                    print(f"  {x['hwnd']:04X} in {x['parent']:04X} id {x['id']:5d} {'V' if x['visible'] else '-'}"
+                          f"{'E' if x['enabled'] else '-'} {x['x']:5d},{x['y']:5d} {x['w']:4d}x{x['h']:<4d} "
+                          f"{x['cls']!r:18} {x['title']!r}")
+            elif c == "wait":
+                import time
+                secs, stages = float(cmds.pop(0)), []
+                kinds = {"window": "window", "gone": "window_gone", "control": "control"}
+                while cmds and cmds[0].split(":")[0] in kinds:
+                    k, _, rest = cmds.pop(0).partition(":")
+                    text, _, cls = rest.partition(":")
+                    stages.append({"kind": kinds[k], "text": text, "cls": cls})
+                t0 = time.monotonic()
+                r = await w.wait_for(stages, secs)
+                print(f"wait: {r} after {time.monotonic() - t0:.3f} s here")
+            elif c == "trig":
+                print("trig:", await w.trigger_state())
+            elif c == "disarm":
+                await w.disarm()
+                print("disarm: done")
+            elif c == "events":
+                import time
+                end = time.monotonic() + float(cmds.pop(0))
+                while time.monotonic() < end:
+                    try:
+                        op, p = await cm.next_event(end - time.monotonic())
+                    except TimeoutError:
+                        break
+                    print(f"event: {op:#x}", protocol.unpack_win_event(p) if op == Op.WIN_EVENT else p.hex())
             elif c == "sleep":
                 await asyncio.sleep(float(cmds.pop(0)))
             elif c == "raw":

@@ -12,6 +12,10 @@ This module is the bridge's half:
   mouse()   the pointer to a pixel or by a distance, and its buttons, through Windows' mouse_event (the
             entry its own mouse driver uses, so it works with any mouse or none); click(), drag()
   peek(), poke()   memory by linear address, as Windows' system VM has it
+  windows(), controls()   the windows Windows has, and what is in one (a dialog's buttons and fields), with
+            their titles, classes and places: asked of USER, not read off the picture
+  wait_for()   a trigger set in the device: it watches for a window, then a control in it, and tells by
+            itself when they are there (or the time is up), so that nothing is asked meanwhile
 
 The registers-and-memory way reads a plain VGA only: text modes, the 16-colour planar modes and 320x200 in
 256 colours. That is all a DOS box needs; look() also falls back on it for Windows' own screen when the
@@ -209,6 +213,8 @@ class Windows:
         self.packed: bool | None = None         # can the device pack display memory? asked once
         self.size: tuple | None = None          # Windows' screen in pixels, from the last picture's state
         self.held: frozenset = frozenset()      # mouse buttons this has down
+        self._ui_lock = asyncio.Lock()          # the device keeps one list of windows at a time
+        self._wait_lock = asyncio.Lock()        # and one trigger
 
     async def info(self) -> dict:
         _, p = await self.cm.request(Op.WIN_INFO)
@@ -339,6 +345,183 @@ class Windows:
             _, p = await self.cm.request(Op.WIN_POKE, protocol.pack_win_poke(addr + off, data[off:off + chunk]))
             protocol.unpack_win_poke(p)
         return len(data)
+
+    # ---- Windows' windows ----
+    async def _list(self, what: int, hwnd: int = 0, timeout: float = 15.0) -> list:
+        async with self._ui_lock:
+            waited = 0.0
+            while True:                                          # (busy: it is in the middle of one)
+                _, p = await self.cm.request(Op.WIN_UI, protocol.pack_win_ui_make(what, hwnd))
+                if p and p[0] == protocol.Status.BUSY and waited < timeout:
+                    await asyncio.sleep(0.1)
+                    waited += 0.1
+                    continue
+                try:
+                    protocol.unpack_win_ui_make(p)
+                except protocol.DosError as exc:
+                    raise WindowsError(f"the device can't list Windows' windows ({exc})") from exc
+                break
+            step = 0.02
+            while True:
+                _, p = await self.cm.request(Op.WIN_UI, protocol.pack_win_ui_state())
+                st = protocol.unpack_win_ui_state(p)
+                if st["state"] == protocol.GRAB_READY:
+                    break
+                if st["state"] == protocol.GRAB_FAILED:
+                    raise WindowsError("Windows' windows can't be listed: " + {
+                        1: "there is no moment at which Windows lets itself be asked",
+                        2: "this Windows hasn't the calls for it", 3: "no memory for it",
+                        4: "no memory for it"}.get(st["err"], f"reason {st['err']}"))
+                if waited >= timeout:
+                    raise WindowsError(f"Windows hasn't listed its windows after {timeout:.0f} seconds: the program "
+                                       "in front isn't taking its messages (busy, or hung)")
+                await asyncio.sleep(step)
+                waited += step
+                step = min(0.3, step * 1.5)
+            data = bytearray()
+            while len(data) < st["bytes"]:
+                _, p = await self.cm.request(Op.WIN_UI, protocol.pack_win_ui_read(
+                    len(data), min(protocol.WIN_UI_PIECE, st["bytes"] - len(data))))
+                got = protocol.unpack_win_ui_read(p)
+                if not got:
+                    raise WindowsError("the list of windows stopped short")
+                data += got
+            return protocol.parse_win_ui(bytes(data))
+
+    async def windows(self) -> list:
+        """Windows' top-level windows, the one in front first: dicts with hwnd, title, cls, visible, active,
+        x, y, w, h (screen pixels), and enabled, parent (its owner, 0 if none). Dialogs are among them."""
+        return await self._list(protocol.UI_TOP)
+
+    async def controls(self, hwnd: int) -> list:
+        """Every window inside window `hwnd` (a dialog's buttons, fields, lists; and what is inside those),
+        each before what it holds: dicts with hwnd, id, title (its text), cls, visible, enabled, x, y, w, h
+        (screen pixels), parent. A control that shows only on another page of the dialog is not visible."""
+        return await self._list(protocol.UI_INSIDE, hwnd)
+
+    async def trigger_state(self) -> dict:
+        _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_state())
+        return protocol.unpack_win_trig_state(p)
+
+    async def disarm(self) -> None:
+        _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_off())
+        protocol.unpack_win_trig(p)
+
+    async def wait_for(self, stages, timeout_s: float) -> dict:
+        """Wait until the stages are met, in order, or `timeout_s` has passed. A stage is a dict:
+          {"kind": "window", "text": ..., "cls": ...}       a top-level window that shows, with `text` in its
+                                                             title (and `cls` in its class, if given)
+          {"kind": "window_gone", "text": ..., "cls": ...}  no such window any more
+          {"kind": "control", "text": ..., "cls": ...}      a control that shows, with `text` in its text, in
+                                                             the window the last "window" stage found
+        Letters match in either case. Returns {"result": "fired" or "timeout", "stage": stages met, "hwnd":
+        the window found (0: none), "title": its title, "control": the control found (0: none), "ms": how
+        long it took, "how": "event", "state" or "polled"}.
+
+        The device does the watching (a trigger): nothing is asked of the machine until it says, by itself,
+        that the trigger fired. If no word comes, its state is asked for now and then; a device that has no
+        triggers, or lost this one (Windows restarted), is made up for by listing the windows from here."""
+        stages = [dict(s) for s in stages]
+        protocol.pack_win_trig_arm(stages, 0)                       # (says what is wrong with them)
+        async with self._wait_lock:
+            if hasattr(self.cm, "drop_events"):
+                self.cm.drop_events()
+            armed, waited = False, 0.0
+            while True:
+                try:
+                    _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_arm(stages, int(timeout_s * 1000)))
+                except protocol.DosError:
+                    break                                       # an agent without triggers
+                if p and p[0] == protocol.Status.BUSY and waited < 3.0:
+                    await asyncio.sleep(0.1)
+                    waited += 0.1
+                    continue
+                armed = bool(p) and p[0] == protocol.Status.OK
+                break
+            if not armed:
+                return await self._wait_polled(stages, timeout_s)
+            t0 = asyncio.get_event_loop().time()
+            try:
+                return await self._wait_armed(stages, timeout_s, t0)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(self.disarm())
+                except Exception:                              # noqa: BLE001 -- the wait is over either way
+                    pass
+                raise
+
+    @staticmethod
+    def _told(d: dict, how: str) -> dict:
+        return {"result": d["result"], "stage": d["stage"], "hwnd": d["hwnd"], "title": d["title"],
+                "control": d.get("control", 0), "ms": d.get("ms", 0), "how": how}
+
+    async def _wait_armed(self, stages, timeout_s: float, t0: float) -> dict:
+        loop = asyncio.get_event_loop()
+        check = 2.0                                             # until the state is asked for, should no word come
+        while True:
+            ev = None
+            if hasattr(self.cm, "next_event"):
+                try:
+                    op, payload = await self.cm.next_event(check)
+                    if op == Op.WIN_EVENT:
+                        ev = protocol.unpack_win_event(payload)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(min(check, 0.2))
+            if ev is not None:
+                if ev.get("kind") == "trigger":
+                    return self._told(ev, "event")
+                continue
+            try:
+                st = await self.trigger_state()
+            except (protocol.DosError, protocol.ProtocolError):
+                st = {"state": protocol.TRIG_NONE}
+            if st["state"] in (protocol.TRIG_FIRED, protocol.TRIG_TIMEOUT):
+                st["result"] = "fired" if st["state"] == protocol.TRIG_FIRED else "timeout"
+                return self._told(st, "state")
+            left = timeout_s - (loop.time() - t0)
+            if st["state"] != protocol.TRIG_ARMED:              # it is gone (Windows left and came back?)
+                return await self._wait_polled(stages, max(0.0, left))
+            if left < -5.0:                                     # armed long past its time: don't trust it
+                return await self._wait_polled(stages, 0.0)
+            check = 5.0
+
+    async def _wait_polled(self, stages, timeout_s: float) -> dict:
+        """wait_for() without the device's trigger: the windows are listed again and again."""
+        loop = asyncio.get_event_loop()
+        t0 = loop.time()
+        met, found, ctl = 0, None, 0
+
+        def has(w, st):
+            return (w["visible"] and (st.get("text") or "").lower() in w["title"].lower()
+                    and (st.get("cls") or "").lower() in w["cls"].lower())
+
+        while True:
+            while met < len(stages):
+                st = stages[met]
+                if st["kind"] == "control":
+                    if found is None:
+                        break
+                    hit = next((c for c in await self.controls(found["hwnd"]) if has(c, st)), None)
+                    if hit is None:
+                        break
+                    ctl = hit["hwnd"]
+                else:
+                    hit = next((w for w in await self.windows() if has(w, st)), None)
+                    if (hit is None) == (st["kind"] == "window"):
+                        break
+                    if st["kind"] == "window":
+                        found, ctl = hit, 0
+                met += 1
+            ms = int((loop.time() - t0) * 1000)
+            told = {"stage": met, "hwnd": found["hwnd"] if found else 0, "title": found["title"] if found else "",
+                    "control": ctl, "ms": ms}
+            if met == len(stages):
+                return self._told(dict(told, result="fired"), "polled")
+            if loop.time() - t0 >= timeout_s:
+                return self._told(dict(told, result="timeout"), "polled")
+            await asyncio.sleep(0.3)
 
     # ---- the screen through GDI ----
     async def grab_state(self) -> dict:
