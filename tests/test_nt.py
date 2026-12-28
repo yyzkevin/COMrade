@@ -210,6 +210,38 @@ async def test_the_desktop_picture(agent_binary, tmp_path, bits):
         proc.wait()
 
 
+async def test_a_picture_that_does_not_pack(agent_binary, tmp_path):
+    """A photograph of a desktop in 24 bits packs to nothing: every part of it must still come in a frame the bridge's
+    de-framer takes (protocol.MAX_FRAME_PAYLOAD). Found on Windows XP, where such a picture never arrived."""
+    cm, proc = await _start(agent_binary, tmp_path, 124)
+    try:
+        v, want = 12345, bytearray()
+        for _ in range(640 * 480 * 3):
+            v = (v * 1103515245 + 12345) & 0xFFFFFFFF
+            want.append((v >> 16) & 0xFF)
+        w = windows.Windows(cm)
+        st = await w.snapshot()
+        got = bytearray()
+        while len(got) < len(want):
+            _op, p = await cm.request(Op.WIN_GRAB, protocol.pack_win_grab_rows(len(got), 0xFFFF))
+            got += protocol.unpack_win_grab_rows(p)
+        assert st["bits"] == 24 and bytes(got) == bytes(want)
+    finally:
+        await cm.stop()
+        proc.kill()
+        proc.wait()
+
+
+async def test_no_answer_is_longer_than_the_bridge_takes(nt):
+    cm, root = nt
+    (root / "noise.bin").write_bytes(os.urandom(20000))
+    sizes = []
+    for off in range(0, 20000, 4096):
+        _op, p = await cm.request(Op.FILE_READ, protocol.pack_file_read("C:\\noise.bin", off, 0xFFFF))
+        sizes.append(len(p))
+    assert max(sizes) <= protocol.MAX_FRAME_PAYLOAD and sum(s - 11 for s in sizes) == 20000
+
+
 async def test_keys_and_mouse_go_to_the_desktop(nt):
     cm, root = nt
     w = windows.Windows(cm)

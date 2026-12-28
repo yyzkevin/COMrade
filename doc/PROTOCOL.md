@@ -209,8 +209,8 @@ are the agent's own command shell (cmd.exe) where on DOS they are the prompt and
 desktop, as WIN_KEYS does; MEM_READ / MEM_WRITE are physical memory; WIN_PEEK / WIN_POKE go by the kernel's linear
 addresses; WIN_GRAB's picture is ready at once; WIN_VGA, WIN_DAC and WIN_VMEM answer with status `BAD_ARGS`;
 WIN_INFO's `device` is 81h and its flags can have 10h (the kernel driver answers; without it memory and ports answer
-with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO and may send an answer of up to 40000 bytes (a part
-of WIN_GRAB's picture).
+with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO; no answer's payload is over 8192 bytes, the
+bound the bridge's de-framer holds a frame to.
 
 - **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is

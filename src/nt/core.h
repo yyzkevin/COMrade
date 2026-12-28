@@ -24,9 +24,14 @@
 #define CHUNK_MAX    4096u      /* file and memory chunk, said in HELLO */
 #define PATH_MAX_NT  520u       /* a path as it comes off the wire, bytes */
 #define INBUF_SZ     16384u     /* one request frame and a little more */
-#define OUTBUF_SZ    40000u     /* one answer frame; the bridge takes up to 65535 */
+/* The largest payload of an answer: proto.h's PROTO_MAX_PAYLOAD, which is also
+   where the bridge's de-framer stops believing a length (MAX_FRAME_PAYLOAD in
+   comrade/protocol.py: on a noisy line a longer one is taken for noise).  The
+   first cut sent up to 40000 bytes; a picture that didn't pack (Windows XP's
+   photograph of a desktop, in 24 bits) then never arrived. */
+#define OUTBUF_SZ    PROTO_MAX_PAYLOAD
 #define RING_SZ      65536u     /* the shell's output kept for CONSOLE_GET */
-#define GRAB_TAKE    32768u     /* picture bytes packed into one WIN_GRAB answer, at most */
+#define GRAB_TAKE    8192u      /* picture bytes packed into one WIN_GRAB answer, at most: the VxD's figure */
 
 /* HELLO's "windows" byte: 0 none, 1 standard mode, 2 386 enhanced (the VxD),
    3 Windows NT (this program).  The word after it is the system's version,

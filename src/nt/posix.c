@@ -9,7 +9,7 @@
    shell is /bin/sh, memory and ports are arrays, the desktop is a made-up
    picture, and keys and the mouse are written to a log.
 
-     comradnt-test PORT ROOT [8|24]
+     comradnt-test PORT ROOT [8|24|124]      (124: 24 bits of noise)
 */
 
 #define _GNU_SOURCE
@@ -289,6 +289,13 @@ static os_grab_t g_grab;
 uint8_t os_grab_take( void )
 {
   unsigned x, y, row = g_bits == 8 ? PIC_W : PIC_W * 3;
+  if ( g_bits == 124 ) {                         /* 24 bits of noise: a picture that doesn't pack */
+    uint32_t v = 12345;
+    for ( x = 0; x < PIC_W * PIC_H * 3; x++ ) { v = v * 1103515245u + 12345u; g_pix[x] = (uint8_t)( v >> 16 ); }
+    g_grab.state = 2; g_grab.width = PIC_W; g_grab.height = PIC_H; g_grab.bits = 24;
+    g_grab.row_bytes = PIC_W * 3; g_grab.colours = 0; g_grab.pixels = g_pix; g_grab.palette = g_pal;
+    return ST_OK;
+  }
   for ( x = 0; x < 256; x++ ) {
     g_pal[ x * 4 ] = (uint8_t)( x ^ 0x55 ); g_pal[ x * 4 + 1 ] = (uint8_t)( 255 - x );
     g_pal[ x * 4 + 2 ] = (uint8_t)x; g_pal[ x * 4 + 3 ] = 0;

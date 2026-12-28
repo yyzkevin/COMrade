@@ -529,7 +529,7 @@ static void emit_win_grab( unsigned reqId, const uint8_t *p, unsigned plen )
       if ( off >= total || !len ) { send_status( OP_WIN_GRAB_OK, reqId, ST_BAD_ARGS ); return; }
       if ( len > total - off ) len = (unsigned)( total - off );
       if ( len > GRAB_TAKE ) len = GRAB_TAKE;
-      took = rle_pack( g.pixels + off, len, PAY + 3, OUTBUF_SZ - 16, &packed );
+      took = rle_pack( g.pixels + off, len, PAY + 3, OUTBUF_SZ - 3, &packed );
       PAY[0] = ST_OK; wr16( PAY + 1, took );
       send_payload( OP_WIN_GRAB_OK, reqId, 3 + packed );
       return;
