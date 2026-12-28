@@ -28,7 +28,6 @@ Several commands can follow each other, e.g.:  hello info look /tmp/a.png
 
 import asyncio
 import os
-import time
 import sys
 
 sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", ".."))
@@ -112,11 +111,12 @@ async def main(argv):
                 kinds = cmds.pop(0).split(",")
                 pat, start, length = cmds.pop(0), int(cmds.pop(0), 16), int(cmds.pop(0), 16)
                 mx = int(cmds.pop(0)) if cmds and cmds[0].isdigit() else 64
-                t0 = time.monotonic()
+                clk = __import__("time").monotonic
+                t0 = clk()
                 r = await w.mem_find(pat, kinds[0], start, length, "i" in kinds, "w" in kinds, max_matches=mx,
                                      timeout_s=float(os.environ.get("FIND_TIMEOUT", "120")))
                 st = r["state"]
-                print(f"find: {len(r['matches'])} places, {r['stopped']}, {time.monotonic() - t0:.2f} s; device "
+                print(f"find: {len(r['matches'])} places, {r['stopped']}, {clk() - t0:.2f} s; device "
                       f"{st.get('ms')} ms in {st.get('slices')} slices, {st.get('pages')} pages passed, "
                       f"{st.get('pages_there')} there ({st.get('pages_there', 0) / 256:.1f} MB), next "
                       f"{st.get('next', 0):08X}, gave up {st.get('gave_up')}")
