@@ -188,6 +188,8 @@ int2f_stub_     endp
 win_gone        proc    near
         mov     cs:win_mode, 0
         mov     cs:win_nstate, 0
+        mov     word ptr cs:win_nip, 0
+        mov     word ptr cs:win_nip+2, 0
         mov     cs:win_vmm, 0
         mov     word ptr cs:win_entry, 0
         mov     word ptr cs:win_entry+2, 0
