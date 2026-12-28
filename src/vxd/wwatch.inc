@@ -457,7 +457,8 @@ ww_tick proc near
         VxDcall VMM_Get_System_Time
         mov     ww_now, eax
         mov     ecx, ww_dead                    ; the host silent for too long: all put away
-        jecxz   wt2_0
+        or      ecx, ecx
+        jz      wt2_0
         sub     eax, ww_seen
         cmp     eax, ecx
         jb      wt2_0
@@ -790,7 +791,8 @@ wa_keys:                                        ; [3][count, 6 at most][scan cod
         movzx   ecx, byte ptr [edi+1]
         cmp     ecx, 6
         ja      wa_2
-        jecxz   wa_2
+        or      ecx, ecx
+        jz      wa_2
         pushad
         lea     esi, [edi+2]
         VxDcall VKD_Force_Keys
