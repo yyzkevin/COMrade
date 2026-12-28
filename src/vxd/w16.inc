@@ -291,7 +291,7 @@ wk_root         dd      0
 hook_h          dd      0                       ; the shell hook's handle
 hook_cbaddr     dd      0                       ; hook_cb as a program sees it
 hook_calls      dd      0
-hook_args       dd      0                       ; -> the arguments of the hook call being served
+hook_argp       dd      0                       ; -> the arguments of the hook call being served
 hook_met        dd      0                       ; stages met in the hook itself
 tm_handle       dd      0                       ; the time-out that is set, 0 = none
 tm2_handle      dd      0                       ; and the short one after the hook's word

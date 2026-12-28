@@ -818,13 +818,13 @@ hook_cb proc near
 hc_0:   xor     ecx, ecx
         cmp     hook_h, 0
         je      hc_ret
-        mov     hook_args, esi
+        mov     hook_argp, esi
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
         call    hook_see
-        mov     esi, hook_args
+        mov     esi, hook_argp
         wpushw  hook_h+2                        ; CallNextHookEx(hook, code, wParam, lParam)
         wpushw  hook_h
         wpushw  [esi+10]
@@ -854,7 +854,7 @@ hook_cb endp
 hook_see proc near
         cmp     trig_state, TS_ARMED
         jne     hs_ret
-        mov     esi, hook_args
+        mov     esi, hook_argp
         cmp     word ptr [esi+10], 5            ; "about to be the active window"
         jne     hs_ret
         cmp     cap_busy, 0                     ; a look is under way: it will see for itself
