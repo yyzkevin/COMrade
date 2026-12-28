@@ -608,11 +608,10 @@ async def find_on_machine(cm, spec: Spec, start: int = 0, length: int = 0, max_m
                 pass
     hits = hits[:max_matches]
     for h in hits[:max(0, whose)]:
-        if h["address"] >= V86_TOP:
-            try:
-                h["owner"] = unpack_who(await ask(struct.pack("<BI", 5, h["address"])))
-            except Exception:
-                break
+        try:
+            h["owner"] = unpack_who(await ask(struct.pack("<BI", 5, h["address"])))
+        except Exception:
+            break
     return {"matches": hits, "stopped": why, "state": st, "seconds": round(time.monotonic() - t0, 2)}
 
 

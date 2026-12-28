@@ -806,7 +806,7 @@ fh_4:   mov     fj_cur, edx
 fj_hit  endp
 
 ; Whose is the address in EAX?  The smallest segment of the system VM's
-; descriptor table that holds it (fo_sel 0: none, or the first megabyte), and
+; descriptor table that holds it (fo_sel 0: none), and
 ; the module (fo_mod -> its name, counted; 0 if none) whose segment that is.
 fj_who  proc near
         pushad
@@ -817,8 +817,6 @@ fj_who  proc near
         mov     fo_type, ecx
         mov     fo_mod, ecx
         mov     fo_limit, -1
-        cmp     eax, V86_TOP
-        jb      fw_end
         mov     edi, 7
 fw_1:   push    0
         push    sys_vm
