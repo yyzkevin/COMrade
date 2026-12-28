@@ -19,6 +19,7 @@
 
         extrn   cap_ring_write_ : far   ; void cap_ring_write(unsigned char al)
         extrn   idle_isr_c_     : far   ; void idle_isr_c(void)
+        extrn   evt_isr_c_      : far   ; void evt_isr_c(void)
 
 ISR_TEXT segment byte public 'CODE'
         assume  cs:ISR_TEXT
@@ -30,6 +31,11 @@ idle_ss_save    dw      0
 idle_sp_save    dw      0
 idle_ss_priv    dw      0
 idle_sp_priv    dw      0
+evt_ds          dw      0               ; DGROUP
+evt_sp          dw      0               ; the top of the core's private stack there
+evt_busy        dw      0               ; the core lock's offset there (g_core_busy)
+evt_ss_save     dw      0
+evt_sp_save     dw      0
 
 ;-----------------------------------------------------------------------
 ; Signature + far pointer to the control block (tsr.cpp), 12 bytes before
@@ -133,7 +139,7 @@ win_uart        dw      0               ; +40 the serial link's UART (0: none), 
                                         ;     Windows has to leave that port to us
 win_note        dd      0               ; +42 the device's notes on how that went (comvxd.asm)
 win_evt         dd      0               ; +46 where the device calls us when it has something to say
-                                        ;     unasked (win_event, serial.cpp); 0: nowhere
+                                        ;     unasked (win_event_stub below); 0: nowhere
 
         public  int2f_stub_
 int2f_stub_     proc    far
@@ -206,6 +212,54 @@ vc_none:
 vxd_call_       endp
 
 ;-----------------------------------------------------------------------
+; The device's call when it has an event to send (comvxd.asm, ev_tsr): a far
+; call, in V86 mode.  As the interrupt handlers do: take the core lock if it
+; is free, and do the work on the core's private stack (evt_isr_c fetches the
+; event from the device, sends it, and releases the lock).  If the lock is
+; taken, return at once: the device calls again a little later.
+        public  win_event_stub_
+win_event_stub_ proc    far
+        push    ds
+        push    bx
+        push    ax
+        cli
+        mov     bx, cs:evt_busy
+        mov     ax, cs:evt_ds
+        or      ax, ax
+        jz      wes_no
+        mov     ds, ax
+        cmp     byte ptr [bx], 0
+        jne     wes_no
+        mov     byte ptr [bx], 1
+        mov     cs:evt_ss_save, ss
+        mov     cs:evt_sp_save, sp
+        mov     ss, ax
+        mov     sp, cs:evt_sp
+        sti
+        push    es
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    bp
+        call    evt_isr_c_              ; returns with interrupts off, the lock released
+        pop     bp
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     es
+        cli
+        mov     ss, cs:evt_ss_save
+        mov     sp, cs:evt_sp_save
+wes_no: sti
+        pop     ax
+        pop     bx
+        pop     ds
+        retf
+win_event_stub_ endp
+
+;-----------------------------------------------------------------------
 ; Setters (watcall: 1st arg in AX, 2nd in DX).
         public  cap_set_old29_         ; (uint16 seg, uint16 off)
 cap_set_old29_  proc    far
@@ -222,6 +276,14 @@ tsr_set_ctl_    proc    far
         mov     cs:ctl28_seg, ax
         ret
 tsr_set_ctl_    endp
+
+        public  evt_set_               ; (uint16 ds, uint16 sp, uint16 the lock's offset)
+evt_set_        proc    far
+        mov     cs:evt_ds, ax
+        mov     cs:evt_sp, dx
+        mov     cs:evt_busy, bx
+        ret
+evt_set_        endp
 
         public  idle_set_stack_        ; (uint16 ss, uint16 sp)
 idle_set_stack_ proc    far

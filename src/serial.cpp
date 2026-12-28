@@ -64,6 +64,7 @@ static unsigned char idle_stack[ 3072 ];         /* private stack for the INT 28
    which crashes the box on heavy command output). */
 extern "C" void __far int28_stub( void );
 extern "C" void idle_set_stack( unsigned ss, unsigned sp );
+extern "C" void evt_set( unsigned ds, unsigned sp, unsigned busy );
 
 
 /* A would-be "chain to the previous INT 28h handler" thunk -- retained but
@@ -159,26 +160,15 @@ static void __interrupt __far uart_isr( void )
   }
 }
 
-/* The Windows device's call: an event to send.  Not an interrupt: the device
-   runs this in the system VM when that VM may be interrupted.  Same rule as
-   the interrupt handlers: only with the core lock, on the private stack. */
-static void __far event_service( void )
+/* The Windows device's call, when it has something to say unasked: isr.asm's
+   win_event_stub (a far call in V86 mode, in the system VM, when that VM may
+   be interrupted) takes the core lock if it is free, and comes here on the
+   private stack.  The event is fetched from the device and sent.  If the lock
+   is taken the stub just returns: the device calls again. */
+extern "C" void evt_isr_c( void )
 {
-  win_blk.rsv = 3;
   resident_event( );
-  win_blk.rsv = 4;
-  core_service( );                               /* releases the lock */
-}
-
-void __far __loadds win_event( void )
-{
-  win_blk.rsv = 1;
-  _disable( );
-  if ( g_core_busy ) { _enable( ); return; }
-  win_blk.rsv = 2;
-  g_core_busy = 1;
-  g_fn = event_service;
-  pump_priv( );
+  core_service( );                               /* + whatever arrived meanwhile; releases the lock */
 }
 
 /* ---------------------------------------------------------- timer (network)
@@ -248,6 +238,9 @@ void serial_hook_idle( void )
 {
   idle_set_stack( FP_SEG( (void __far *)idle_stack ),            /* DGROUP (DS floats) */
                   FP_OFF( (void __far *)( idle_stack + sizeof( idle_stack ) - 2 ) ) );
+  evt_set( FP_SEG( (void __far *)priv_stack ),                   /* for win_event_stub: the core's stack and lock */
+           FP_OFF( (void __far *)( priv_stack + sizeof( priv_stack ) - 2 ) ),
+           FP_OFF( (void __far *)&g_core_busy ) );
   oldInt28 = _dos_getvect( 0x28 );
   _dos_setvect( 0x28, (INTVEC)int28_stub );
 }
