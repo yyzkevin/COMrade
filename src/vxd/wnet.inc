@@ -124,6 +124,7 @@ wl_c            dd      0FFFFh                  ; the connection
 wl_rxn          dd      0
 wl_txn          dd      0
 wl_timer        dd      0
+wl_fast         dd      0                       ; the millisecond's time-out (wl_more)
 wl_until        dd      0
 wl_upat         dd      0                       ; when the connection came up
 wl_hot          dd      0                       ; when bytes last moved
@@ -143,6 +144,8 @@ wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
 wl_evq          db      0                       ; the event that calls the resident part is set
+wl_inask        db      0                       ; wl_more is asking
+wl_sync         db      0                       ; and was answered inside the asking
 wl_mark         db      0                       ; (for finding faults) how far the last look got
                 align   4
 wl_ap           dd      offset wl_args+WL_ARGS  ; where the next argument goes: downwards, as a stack
@@ -223,7 +226,12 @@ wl_exit proc near
         jz      wx_1
         VxDcall VMM_Cancel_Time_Out
         mov     wl_timer, 0
-wx_1:   pop     esi
+wx_1:   mov     esi, wl_fast
+        or      esi, esi
+        jz      wx_2
+        VxDcall VMM_Cancel_Time_Out
+        mov     wl_fast, 0
+wx_2:   pop     esi
         ret
 wl_exit endp
 
@@ -246,6 +254,7 @@ wl_arm  endp
 wl_ask  proc near
         cmp     byte ptr wl_asked, 0
         jne     wk_ret
+        mov     byte ptr wl_asked, 1            ; (before asking: the answer can come inside the asking)
         push    0
         push    0
         push    0
@@ -253,10 +262,44 @@ wl_ask  proc near
         VxDcall SHELL_CallAtAppyTime
         add     esp, 16
         or      eax, eax
-        jz      wk_ret                          ; Windows is not that far yet
-        mov     byte ptr wl_asked, 1
+        jnz     wk_ret
+        mov     byte ptr wl_asked, 0            ; Windows is not that far yet
 wk_ret: ret
 wl_ask  endp
+
+; The same from inside that time itself (wl_appy, while bytes are moving).
+; Windows may then call wl_appy at once, inside the asking - while it starts
+; it does - and that must not go on to ask again from there (it did, to no
+; end, and Windows stopped): wl_appy only notes it, and a time-out of a
+; millisecond does the asking.
+wl_more proc near
+        mov     byte ptr wl_inask, 1
+        call    wl_ask
+        mov     byte ptr wl_inask, 0
+        cmp     byte ptr wl_sync, 0
+        je      wo_ret
+        mov     byte ptr wl_sync, 0
+        cmp     wl_fast, 0
+        jne     wo_ret
+        push    esi
+        push    edx
+        mov     eax, 1
+        xor     edx, edx
+        mov     esi, offset wl_soon
+        VxDcall VMM_Set_Global_Time_Out
+        mov     wl_fast, esi
+        pop     edx
+        pop     esi
+wo_ret: ret
+wl_more endp
+
+wl_soon proc near
+        mov     wl_fast, 0
+        cmp     byte ptr wl_st, WL_OFF
+        je      wq_ret
+        call    wl_ask
+wq_ret: ret
+wl_soon endp
 
 ; The time-out.
 wl_tick proc near
@@ -284,7 +327,11 @@ wl_appy proc near
         push    edi
         push    ebp
         mov     byte ptr wl_asked, 0
-        cmp     byte ptr wl_st, WL_OFF
+        cmp     byte ptr wl_inask, 0            ; called from inside our own asking (wl_more): not from
+        je      wy_in                           ; here
+        mov     byte ptr wl_sync, 1
+        jmp     wy_ret
+wy_in:  cmp     byte ptr wl_st, WL_OFF
         je      wy_ret
         cmp     byte ptr wl_busy, 0
         jne     wy_ret
@@ -331,7 +378,7 @@ wy_5:   cmp     byte ptr wl_st, WL_UP           ; bytes moved a moment ago: look
         sub     eax, wl_hot
         cmp     eax, 60
         ja      wy_ret
-        call    wl_ask
+        call    wl_more
 wy_ret: pop     ebp
         pop     edi
         pop     esi
