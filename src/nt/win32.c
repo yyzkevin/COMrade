@@ -581,6 +581,53 @@ unsigned os_dir_list( const char *pat, unsigned start, uint8_t *out, unsigned ca
 
 static HANDLE g_sh_in = NULL;                   /* we write, the shell reads */
 static HANDLE g_sh_proc = NULL;
+static DWORD  g_sh_pid = 0;
+
+/* End every process that descends from `root`, and `root` itself if asked.
+   The shell has no console to send Ctrl+C through, and ending the shell alone
+   leaves what it started running (and writing into its pipe).  NT 4 has no
+   job objects, so the family is read from the system's process list:
+   NtQuerySystemInformation's process records, the same on NT 4, 2000 and XP
+   (each has its own id at 44h and its parent's at 48h). */
+typedef LONG ( WINAPI *NTQSI )( ULONG, PVOID, ULONG, PULONG );
+
+static void kill_family( DWORD root, int root_too )
+{
+  static DWORD fam[ 256 ];
+  HMODULE  nt = GetModuleHandleA( "NTDLL.DLL" );
+  NTQSI    query = nt ? (NTQSI)GetProcAddress( nt, "NtQuerySystemInformation" ) : NULL;
+  ULONG    size = 0x20000, got = 0;
+  uint8_t *buf = NULL, *e;
+  unsigned n = 1, i, grew;
+  LONG     st = -1;
+
+  if ( !query || !root ) return;
+  while ( size <= 0x400000 ) {
+    buf = (uint8_t *)malloc( size );
+    if ( !buf ) return;
+    st = query( 5, buf, size, &got );            /* SystemProcessInformation */
+    if ( st >= 0 ) break;
+    free( buf ); buf = NULL;
+    size *= 2;                                   /* the list didn't fit */
+  }
+  if ( !buf ) return;
+  fam[0] = root;
+  do {                                           /* children, then theirs, until no more join */
+    grew = 0;
+    for ( e = buf; ; e += *(ULONG *)e ) {
+      DWORD pid = *(DWORD *)( e + 0x44 ), parent = *(DWORD *)( e + 0x48 );
+      int   in = 0, child = 0;
+      for ( i = 0; i < n; i++ ) { if ( fam[i] == pid ) in = 1; if ( fam[i] == parent ) child = 1; }
+      if ( child && !in && pid && n < 256 ) { fam[ n++ ] = pid; grew = 1; }
+      if ( !*(ULONG *)e ) break;
+    }
+  } while ( grew );
+  free( buf );
+  for ( i = root_too ? 0 : 1; i < n; i++ ) {
+    HANDLE h = OpenProcess( PROCESS_TERMINATE, FALSE, fam[i] );
+    if ( h ) { TerminateProcess( h, 1 ); CloseHandle( h ); }
+  }
+}
 static char   g_line[ 2048 ];
 static unsigned g_line_len = 0;
 
@@ -600,7 +647,10 @@ static DWORD WINAPI shell_thread( LPVOID arg )
 
 static void shell_stop( void )
 {
-  if ( g_sh_proc ) { TerminateProcess( g_sh_proc, 1 ); CloseHandle( g_sh_proc ); g_sh_proc = NULL; }
+  if ( g_sh_proc ) {
+    kill_family( g_sh_pid, 0 );                  /* what it started, then the shell itself */
+    TerminateProcess( g_sh_proc, 1 ); CloseHandle( g_sh_proc ); g_sh_proc = NULL; g_sh_pid = 0;
+  }
   if ( g_sh_in )   { CloseHandle( g_sh_in ); g_sh_in = NULL; }
 }
 
@@ -640,6 +690,7 @@ static int shell_start( void )
   CloseHandle( pi.hThread );
   CloseHandle( in_rd ); CloseHandle( out_wr );   /* the shell has them now */
   g_sh_proc = pi.hProcess;
+  g_sh_pid = pi.dwProcessId;
   g_sh_in = in_wr;
   g_line_len = 0;
   CloseHandle( CreateThread( NULL, 0, shell_thread, (LPVOID)out_rd, 0, &tid ) );
@@ -663,7 +714,8 @@ unsigned os_shell_keys( const uint8_t *pairs, unsigned count )
     } else if ( c == 0x1B ) {
       g_line_len = 0;                            /* Esc: the line is dropped, as at DOS's prompt */
     } else if ( c == 0x03 ) {
-      shell_start( );                            /* Ctrl+C: the shell and what it waits on, ended; a new one */
+      kill_family( g_sh_pid, 0 );                /* Ctrl+C: what the shell is running ends; the shell goes on */
+      g_line_len = 0;
     } else if ( c && g_line_len + 3 <= sizeof( g_line ) ) {
       g_line[ g_line_len++ ] = (char)c;          /* (a key with no ASCII, an arrow or F-key, means nothing here) */
     }

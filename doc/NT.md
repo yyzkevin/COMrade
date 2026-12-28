@@ -58,7 +58,8 @@ the shell. Not to be merged before a real machine.
 
 So `run_command` on an NT machine types the command at the agent's shell and reads what it prints, exactly as it
 does at a DOS prompt: `cl /c hello.c`, `nmake`, `build -cZ`, `dir`. The shell runs as the service does (the system
-account), in the root of the system drive. Ctrl+C (`{Ctrl+C}`) ends the shell and starts a new one.
+account), in the root of the system drive. Ctrl+C (`{Ctrl+C}`) ends whatever the shell is running, and what that
+started; the shell itself goes on, where it was.
 
 Typing and the mouse go to whichever desktop has the keyboard, so the logon screen and a locked workstation can be
 driven. Ctrl+Alt+Del can't be typed on NT (the system takes it below where typed keys go in); when the scan codes
@@ -82,6 +83,9 @@ Windows from then on, before anyone logs on), and the service loads the driver. 
 both. `COMRADNT /run ...` runs it in the foreground instead, for trying it.
 
 Plain TCP, no TLS, as on DOS: the pairing code is the only key.
+
+Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away until the port is let through:
+`netsh firewall add portopening TCP 2001 COMRADE`. `/connect` and the serial link need nothing.
 
 ## How it is made
 
@@ -116,7 +120,6 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
   machine.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
-- **Ctrl+C to the program in the shell** without ending the shell.
 - **More in the driver.** What it has now is what the protocol already asked of ring 0. Next, in the order that
   seems most useful: typing and the mouse below Win32 (through the keyboard and mouse class drivers, so they work
   with no desktop at all and Ctrl+Alt+Del is a real one); the driver keeping the link itself from boot (as the DOS
