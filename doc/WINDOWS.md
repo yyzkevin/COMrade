@@ -155,8 +155,7 @@ through Windows' start and its exit (it is the same connection, not a redial).
   for too it now says so and goes resident on that alone. To give the card back to COMRADE: Control Panel, Network,
   select the adapter, Remove, OK, restart, and put the packet driver's line back. Run: it then stays that way over
   the next restarts. Not run: a Plug and Play or PCI card, which Windows 95 finds by itself at every start.
-- **Windows itself has no network then.** For a Windows that needs the network, the device has to talk through
-  Windows' own TCP/IP: not built.
+- **Windows itself has no network then.** For a Windows that needs the network, see the next section.
 - **Speed.** The core now runs behind the card's own interrupt as well as from the timer (the packet driver names its
   vector, or the first frame shows which line it is), so a request is answered when it arrives, not at the next tick:
   200 requests take 0.2 s (11 s before), a 640x480 picture 0.21 s on Windows 95 in 86Box (1.34 s on its serial line).
@@ -165,12 +164,56 @@ through Windows' start and its exit (it is the same connection, not a redial).
 - Run on Windows 3.1 (QEMU, NE2000 at 300h, IRQ 10, Crynwr's driver) and Windows 95 OSR2 (86Box, the same card), in a
   windowed and a full-screen DOS box too, listening and dialling out with a pairing line. Not on real hardware.
 
+## The network left to Windows (`/win`)
+
+The other way round: `COMRADE /listen 2001 /win`, or `COMRADE /connect HOST:PORT [/id CODE] /win` (with `/com1` too, or
+not). The resident part does not touch the network card: no packet driver, none of its own TCP/IP. It keeps what was
+asked for, and its device makes that connection **inside Windows 95, through Windows' own TCP/IP**, once Windows runs:
+it listens on the port at Windows' address, or connects out (sending the same `SYSLOP <code> LINK comrade` line first
+when there is a pairing code) and tries again when the connection is lost. The same frames go over it; when Windows
+ends, so does the link. Which of the two ways a PC uses is what its command line says, never chosen by COMRADE itself.
+
+- **Nothing reaches the PC before Windows is up with its TCP/IP** unless a serial line is asked for as well. With
+  `/win` alone COMRADE loads with no link at all (that is what it is for: a PC with nothing to reach it by in DOS).
+  With `/com1` the serial line works all along, each answer on the link its request came in on, a trigger's event on
+  the link the trigger was set on.
+- **How the device reaches TCP.** Windows Sockets, the 16-bit WINSOCK.DLL, called at Windows 95's "application time"
+  through the system's service for calling a 16-bit library from a device (`_SHELL_CallDll` with an entry's address).
+  The sockets never wait: the device looks at them from a time-out (every 20 ms while connected), and again at once
+  while bytes are moving. Nothing is answered in the device itself: what came in is fetched by the resident part
+  (called from an event, in V86 mode, as for a trigger's event), which answers it as a request from any link (passing
+  it to the device first, as always), and hands back what is to go out. So every request works over it, DOS's too.
+- **What had to be left alone** (each of these stopped or ended Windows when called from there, so none is used):
+  nested execution for these calls (WINSOCK.DLL goes on into 32-bit code); `select`, `gethostbyname` and
+  `WSAAsyncGetHostByName` (calls that wait, during which Windows Sockets lets other programs run); a datagram's
+  `sendto` (it hung); `getsockopt` for `SO_ERROR` on a refused socket (Windows ended). A connection attempt therefore
+  counts as failed after ten seconds without a peer, and a host name is looked up by the device itself: one question
+  to the name server over TCP, the server being the one Windows was told (the registry's `MSTCP\NameServer`) or got
+  from DHCP (option 6 in `DHCP\DhcpInfo0x\OptionInfo`). The HOSTS file is not read.
+- **Windows 3.1** has no TCP/IP of its own: with `/win` the device says so (`COMRADE /S`: "it takes Windows 95") and
+  the serial line goes on as ever. Windows for Workgroups with Microsoft's TCP/IP-32 has a WINSOCK.DLL too, but not
+  the system service used here: not supported.
+- **A Windows 95 with no TCP/IP installed** (no WINSOCK.DLL, or no socket to be had): nothing happens but a look every
+  30 s; `COMRADE /S` says "Windows has no TCP/IP to use".
+- **`COMRADE /S`** (also from a DOS box in Windows) says that the network is left to Windows, what was asked for, and
+  how the device's link stands: waiting for a bridge, connected, trying, or why not. HELLO says so too (bridge:
+  `network.in_windows`), with Windows' address once there is a connection.
+- **Run** on Windows 95 OSR2 in 86Box (NE2000 installed in Windows, Microsoft TCP/IP, DHCP): listening (200 requests
+  0.17 s, a 640x480 picture 0.18 s, a 20 KB file written and read back 0.15 s; the serial line beside it 1.5 s and
+  1.4 s), connecting out through a stand-in gateway with a pairing code, by address and by name, the gateway going
+  away and coming back (connected again within 10 s), Windows left for MS-DOS mode and entered again (the link back
+  7 s after), windows, controls, triggers with their events on the right link, a script, keys in a DOS box with
+  requests behind them, both links at once, `/win` with no serial line, 250 connect-and-close cycles. Not run: real
+  hardware, a real gateway, a network with delay or loss, hours of use.
+- **Known**: when a pairing code is refused the gateway's `ERROR:` line is not kept for `/S` (the packet-driver link
+  keeps it); the device tries again after 30 s when it is hung up on within 10 s, else after 5 s.
+
 ## Not done yet
 
 - **Running it**: see "Where this stands" above. Windows 95 and real hardware come before this is merged.
-- **Handing the link over**, in both directions: the device taking the serial port or the network card for itself
-  while Windows runs (talking through Windows' own stack), and giving it back to the resident part when Windows
-  ends. Planned, not started.
+- **Handing a link over while it is in use**, on a command: the device taking the serial port for itself, or a
+  network link changing hands between the resident part's packet driver and Windows' TCP/IP without a restart.
+  Nothing switches by itself, by design: the command line says who has the network (`/win` or not).
 - **A DOS box that fills the screen in a mode of its card's own** (SVGA games) can't be read; text and the
   standard VGA modes can.
 - **Triggers on more than windows**: the text of a field changing, a menu opening, a picture's pixels. One trigger

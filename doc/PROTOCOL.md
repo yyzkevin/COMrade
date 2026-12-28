@@ -87,6 +87,7 @@ frame and one brief DOS-safe window.
 | 0x28 | WIN_POKE    | host→DOS | WIN_POKE_OK |
 | 0x29 | WIN_UI      | host→DOS | WIN_UI_OK |
 | 0x2A | WIN_TRIG    | host→DOS | WIN_TRIG_OK |
+| 0x2E | (WIN_LINK) | agent↔device, never on the wire (answered with an error if it comes in on a link) | |
 | 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
 | 0x81 | PONG        | DOS→host | (reserved) |
@@ -132,7 +133,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
   bridges stop reading at `machine`; an older agent ends there). flags: 1 the
   network code is in this build, 2 the network link is on, 4 the serial link is
-  on, 8 TCP connected, 16 a pairing code (`/ID`) set. `ip` is ours, `peer` the
+  on, 8 TCP connected, 16 a pairing code (`/ID`) set, 32 the network link is
+  not the agent's own but Windows' (`/win`: its device there keeps the
+  connection through Windows' TCP/IP; `ip` is Windows' address then, known
+  once there is a connection; the bridge's `network.in_windows`). `ip` is ours, `peer` the
   address `/connect` dials (0 while listening, or before a host name is looked
   up), `port` ours (`/listen`) or the peer's. The bridge shows them as
   `hello["network"]` and `hello["serial"]`.
