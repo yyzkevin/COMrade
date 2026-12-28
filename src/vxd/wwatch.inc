@@ -95,6 +95,7 @@ wr_count        dd      0
 wr_hash         dd      0
 wr_cost         dd      0               ; ms the last look at the screen took (for WIN_WATCH [1])
 wr_looks        dd      0
+ww_rest         dd      0               ; no look at the screen before then: Windows gets two parts in three
 wr_pal          db      1024 dup (0)
 wr_bits         db      0
 wr_open_f       db      0               ; 1: the contexts are there, 2: could not be had
@@ -401,6 +402,7 @@ da2_g1: mov     [esi+W_GAP], ax
         mov     [esi+W_T0], eax
         mov     [esi+W_LOOK], eax
         mov     [esi+W_NEXT], eax
+        mov     ww_rest, eax
         mov     ww_seen, eax
         mov     byte ptr [esi+W_DUE], 1
         mov     byte ptr [esi+W_STATE], WS_ARMED
@@ -514,6 +516,12 @@ wt2_3:  mov     eax, ww_now                     ; not before the gap is over
         jae     wt2_port
         cmp     byte ptr [esi+W_KIND], 20
         jae     wt2_mem
+        mov     eax, ww_now                     ; the screen, the windows: in a program's time,
+        sub     eax, ww_rest                    ; and not before Windows had its share
+        jns     wt2_go
+        sub     [esi+W_LOOK], edx               ; (as soon as it had)
+        jmp     wt2_on
+wt2_go:
         mov     byte ptr [esi+W_DUE], 1         ; the screen, the windows: in a program's time
         mov     ww_due, 1
         jmp     wt2_on
@@ -881,6 +889,13 @@ ww_nx:  pop     ecx
         sub     eax, ww_now
         mov     wr_cost, eax
         inc     wr_looks
+        lea     eax, [eax*2+2]                  ; twice as long as the look took, for everything else
+        cmp     eax, 200
+        jbe     ww_rs
+        mov     eax, 200
+ww_rs:  add     eax, ww_now
+        add     eax, wr_cost
+        mov     ww_rest, eax
 ww_ret: ret
 watch_work endp
 
