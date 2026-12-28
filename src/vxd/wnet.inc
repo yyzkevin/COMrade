@@ -1610,6 +1610,7 @@ st_s0:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0
         jne     st_s1
         ws      WS_error                        ; no socket to be had: Windows Sockets is there, TCP/IP is not
         call    wl_err
+        mov     byte ptr wl_started, 0          ; (started anew at the next try: it may have been closed)
         jmp     st_nosock
 st_s1:  push    esi
         call    wl_nowait
@@ -1761,6 +1762,22 @@ wl_accept proc near
         jne     wla_0
         ws      WS_error                        ; "would wait" is the usual answer
         mov     wl_aerr, eax
+        cmp     ax, 10093                       ; Windows Sockets is not started any more, or its network is
+        je      wla_gone                        ; down, or the socket is no socket: the program that is the
+        cmp     ax, 10050                       ; TCP/IP was closed (Trumpet's TCPMAN).  Start over, now
+        je      wla_gone                        ; and then
+        cmp     ax, 10038
+        je      wla_gone
+        ret
+wla_gone:
+        call    wl_err
+        mov     byte ptr wl_started, 0
+        mov     wl_s, 0FFFFh
+        mov     wl_c, 0FFFFh
+        mov     al, WNS_NOSOCK
+        call    wl_note
+        mov     eax, 30000
+        call    wl_pause
         ret
 wla_0:
         push    esi
