@@ -16,6 +16,15 @@ from comrade import keymap, screen
 from comrade.connection import ConnectionManager, Listener
 
 
+def within(seconds):
+    """Loop for at most this long.  (A count of reads says nothing about time: over a fast link, with the core
+    run from the card's interrupt, 200 reads take a fifth of a second and DOS has hardly begun to print.)"""
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        yield None
+
+
 async def run(args):
     results = []
 
@@ -146,7 +155,7 @@ async def run(args):
         seq = head0
         overflow = 0
         idle = 0
-        for _ in range(200):
+        for _ in within(60):
             chunk = await cm.read_console(seq, 1024)
             overflow |= chunk["overflow"]
             if chunk["data"]:
@@ -174,7 +183,7 @@ async def run(args):
         seq = head1
         ov2 = 0
         idle = 0
-        for _ in range(200):
+        for _ in within(60):
             chunk = await cm.read_console(seq, 1024)
             ov2 |= chunk["overflow"]
             if chunk["data"]:
@@ -200,7 +209,7 @@ async def run(args):
         seq = head2
         ov3 = 0
         idle = 0
-        for _ in range(250):
+        for _ in within(90):
             chunk = await cm.read_console(seq, 1024)
             ov3 |= chunk["overflow"]
             if chunk["data"]:
