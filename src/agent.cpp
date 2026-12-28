@@ -792,8 +792,16 @@ int main( void )
     }
     nm.rxsize = NET_RXRING;
     e = net_open( &nc, &nm );
-    if ( e ) { say( "COMRADE: %s.\n", net_error( e ) ); return 1; }
-    say( "COMRADE: packet driver at INT %02Xh.\n", net_pkt_int( ) );
+    if ( e ) {
+      say( "COMRADE: %s.\n", net_error( e ) );
+      if ( !serial ) return 1;
+      /* With a serial line asked for too, that one alone is better than no
+         COMRADE at all: Windows 95's network setup, for one, takes a packet
+         driver's line out of AUTOEXEC.BAT without asking. */
+      say( "COMRADE: going on with the serial line alone.\n" );
+      net  = 0;
+      keep = dgroup( ) + ( _STACKLOW + 15u ) / 16u;
+    } else say( "COMRADE: packet driver at INT %02Xh.\n", net_pkt_int( ) );
   }
 
   if ( serial ) {
