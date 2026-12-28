@@ -1007,6 +1007,41 @@ sn_none:
 sn_ret: ret
 wl_send endp
 
+; WIN_GRAB [8] -> [status][mode][state][last call][started][looks:4][in:4][out:4]
+;                 [lost:4][waiting in:4][waiting out:4][module:4][connection:2][listener:2]
+; (for finding faults)
+wl_dbg  proc near
+        mov     byte ptr [edi], ST_OK
+        mov     al, byte ptr wl_mode
+        mov     [edi+1], al
+        mov     al, byte ptr wl_st
+        mov     [edi+2], al
+        mov     al, byte ptr wl_last
+        mov     [edi+3], al
+        mov     al, byte ptr wl_started
+        mov     [edi+4], al
+        mov     eax, wl_looks
+        mov     [edi+5], eax
+        mov     eax, wl_in
+        mov     [edi+9], eax
+        mov     eax, wl_out
+        mov     [edi+13], eax
+        mov     eax, wl_lost
+        mov     [edi+17], eax
+        mov     eax, wl_rxn
+        mov     [edi+21], eax
+        mov     eax, wl_txn
+        mov     [edi+25], eax
+        mov     eax, wl_hinst
+        mov     [edi+29], eax
+        mov     eax, wl_c
+        mov     [edi+33], ax
+        mov     eax, wl_s
+        mov     [edi+35], ax
+        mov     eax, 37
+        ret
+wl_dbg  endp
+
 ; EAX = a 16-bit program's far pointer (selector:offset) -> EAX = where that
 ; is; carry if nowhere.
 far2lin proc near

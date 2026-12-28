@@ -707,6 +707,8 @@ do_grab proc near
         je      dg_rows
         cmp     al, 9
         je      dg_dbg
+        cmp     al, 8
+        je      wl_dbg                          ; (wnet.inc) how the network link in Windows stands
         jmp     bad_args
 
 dg_take:                                        ; [0] -> [status]
