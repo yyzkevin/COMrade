@@ -177,7 +177,7 @@ ends, so does the link. Which of the two ways a PC uses is what its command line
   `/win` alone COMRADE loads with no link at all (that is what it is for: a PC with nothing to reach it by in DOS).
   With `/com1` the serial line works all along, each answer on the link its request came in on, a trigger's event on
   the link the trigger was set on.
-- **How the device reaches TCP.** Windows Sockets, the 16-bit WINSOCK.DLL, called at Windows 95's "application time"
+- **How the device reaches TCP.** Windows Sockets, the 16-bit WINSOCK.DLL, called (on Windows 95) at "application time"
   through the system's service for calling a 16-bit library from a device (`_SHELL_CallDll` with an entry's address).
   The sockets never wait: the device looks at them from a time-out (every 20 ms while connected), and again at once
   while bytes are moving. Nothing is answered in the device itself: what came in is fetched by the resident part
@@ -190,9 +190,25 @@ ends, so does the link. Which of the two ways a PC uses is what its command line
   counts as failed after ten seconds without a peer, and a host name is looked up by the device itself: one question
   to the name server over TCP, the server being the one Windows was told (the registry's `MSTCP\NameServer`) or got
   from DHCP (option 6 in `DHCP\DhcpInfo0x\OptionInfo`). The HOSTS file is not read.
-- **Windows 3.1** has no TCP/IP of its own: with `/win` the device says so (`COMRADE /S`: "it takes Windows 95") and
-  the serial line goes on as ever. Windows for Workgroups with Microsoft's TCP/IP-32 has a WINSOCK.DLL too, but not
-  the system service used here: not supported.
+- **Windows 3.1** (enhanced mode) has no TCP/IP of its own, but any that was added and brings a `WINSOCK.DLL` serves:
+  tried with plain Windows 3.1 and Trumpet Winsock 2.1F on a packet driver (with WINPKT). Windows 3.1 has neither
+  "application time" nor the service that calls a library for a device, so the device borrows a program's own time, as
+  it does for pictures and lists: a `WM_TIMER` message with a procedure's address is posted to a program, whose
+  `DispatchMessage` calls it, and from inside that call `WINSOCK.DLL`'s entries are called by nested execution. Windows
+  Sockets wants its calls from one and the same program, so it is always Program Manager (found by its window's class;
+  the running program only if there is none); if that program ends, another is taken and the link starts over.
+  - The link moves only while that program takes its messages: while it waits on another program (Trumpet's "Closing
+    Trumpet Winsock may cause instability... Do you really want to do this?" when Windows is being left with the link
+    up: someone has to answer Yes) the link stands still, and the serial line goes on.
+  - Trumpet's TCP/IP is a program (TCPMAN). Its `WINSOCK.DLL` starts it by itself when the device loads the library, so
+    it need not be in `load=`. Closed while the link is up, the link notices (error 10093), starts over every 30 s, and
+    TCPMAN comes back with it.
+  - A peer's name is looked up at the name server in Trumpet's `TRUMPWSK.INI` beside its `WINSOCK.DLL` (`dns=`), or
+    `SYSTEM.INI`'s `[DNS] DNSServers=` (where Microsoft's TCP/IP-32 for Windows for Workgroups is believed to keep it:
+    not tried, there was no Workgroups to try it on).
+  - No `WINSOCK.DLL` to be found: no box from Windows, a look every 30 s, the serial line as ever.
+  - Lists and pictures on Windows 3.1 now borrow Program Manager's time too, not "whichever program is running":
+    TCPMAN, which runs most of the time, faulted when a list was made in its time.
 - **A Windows 95 with no TCP/IP installed** (no WINSOCK.DLL, or no socket to be had): nothing happens but a look every
   30 s; `COMRADE /S` says "Windows has no TCP/IP to use".
 - **`COMRADE /S`** (also from a DOS box in Windows) says that the network is left to Windows, what was asked for, and

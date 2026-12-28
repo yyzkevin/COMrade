@@ -22,8 +22,9 @@
 ;      link - passing it to this device first, as always - and hands back
 ;      what is to go out (OP_WIN_LINK with the frame).
 ;
-;  Windows 3.1 has no TCP/IP of its own to do this with: the state says so
-;  and nothing else happens there.
+;  Windows 3.1 has no TCP/IP of its own, but one that was added and brings a
+;  WINSOCK.DLL (Trumpet Winsock, Microsoft's TCP/IP-32) serves: see "Windows
+;  3.1" below for how its entries are reached there.
 
 VMM_RegOpenKey          equ 00010148h   ; C: (key, name, &key) -> EAX = 0 if fine      (Windows 95)
 VMM_RegCloseKey         equ 00010149h   ; C: (key)

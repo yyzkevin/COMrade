@@ -164,7 +164,9 @@ Found on the PC110: the gateway there (192.168.1.1, MAC 02:12:34:56:78:9A, the P
 ARP with the target IP byte-swapped (`64 01 a8 c0` for 192.168.1.100). COMRADE now takes the reply it asked for
 regardless; mTCP never checked that field. Worth fixing in the Pico firmware.
 
-## The network inside Windows 95, without a packet driver (`/win`)
+## The network inside Windows, without a packet driver (`/win`)
+
+(Windows 95, and Windows 3.1 with a `WINSOCK.DLL` such as Trumpet Winsock's: doc/WINDOWS.md has how each is reached.)
 
 `COMRADE /connect syslop.ai:2323 /ID K7P2QX /win` (or `/listen PORT /win`): nothing is done in DOS; COMRADE's device
 makes the connection through Windows' own TCP/IP when Windows 95 runs, sends the same pairing line on every
