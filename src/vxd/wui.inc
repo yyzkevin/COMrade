@@ -451,7 +451,17 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         mov     [edi+15], eax
         mov     eax, hook_met
         mov     [edi+19], eax
-        mov     eax, 23
+        mov     al, dbg_where
+        mov     [edi+23], al
+        mov     al, w16_last
+        mov     [edi+24], al
+        mov     al, w16_in
+        mov     [edi+25], al
+        mov     al, cap_busy
+        mov     [edi+26], al
+        mov     eax, wi_hwnd
+        mov     [edi+27], ax
+        mov     eax, 29
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -818,13 +828,13 @@ hook_cb proc near
 hc_0:   xor     ecx, ecx
         cmp     hook_h, 0
         je      hc_ret
-        mov     hook_argp, esi
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        call    hook_see
-        mov     esi, hook_argp
+        push    esi                             ; (not kept in memory: another program's call of
+        call    hook_see                        ;  the hook can come while Windows is asked)
+        pop     esi
         wpushw  hook_h+2                        ; CallNextHookEx(hook, code, wParam, lParam)
         wpushw  hook_h
         wpushw  [esi+10]
@@ -851,10 +861,9 @@ hook_cb endp
 ; shows): if the stage waited for is a window's, and this is one, the stage
 ; is met here and now.  A dialog that is closed again the moment it opens
 ; is gone before any look.  Inside nested execution.
-hook_see proc near
+hook_see proc near                              ; ESI -> the hook call's arguments
         cmp     trig_state, TS_ARMED
         jne     hs_ret
-        mov     esi, hook_argp
         cmp     word ptr [esi+10], 5            ; "about to be the active window"
         jne     hs_ret
         cmp     cap_busy, 0                     ; a look is under way: it will see for itself
@@ -869,6 +878,7 @@ hook_see proc near
         call    ui_have
         jc      hs_ret
         mov     cap_busy, 1
+        mov     dbg_where, 5
         movzx   ecx, word ptr [esi+8]           ; wParam: the window
         mov     wi_hwnd, ecx
         mov     esi, eax                        ; ESI -> the stage
@@ -889,7 +899,8 @@ hook_see proc near
         inc     trig_stage
         inc     hook_met
         mov     trig_check, 1                   ; the stages after it, and the firing: at the next look
-hs_end: mov     cap_busy, 0
+hs_end: mov     dbg_where, 0
+        mov     cap_busy, 0
         mov     esi, offset ev_post
         call    sys_event
 hs_ret: ret

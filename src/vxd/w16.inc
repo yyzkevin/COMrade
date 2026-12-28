@@ -291,7 +291,10 @@ wk_root         dd      0
 hook_h          dd      0                       ; the shell hook's handle
 hook_cbaddr     dd      0                       ; hook_cb as a program sees it
 hook_calls      dd      0
-hook_argp       dd      0                       ; -> the arguments of the hook call being served
+w16_last        db      0
+w16_in          db      0
+dbg_where       db      0                       ; 1 a picture, 2 a list, 3 the trigger's look, 5 in the hook
+                db      0
 hook_met        dd      0                       ; stages met in the hook itself
 tm_handle       dd      0                       ; the time-out that is set, 0 = none
 tm2_handle      dd      0                       ; and the short one after the hook's word
@@ -541,10 +544,13 @@ ne_entry endp
 w16_call proc near
         push    ecx
         push    edx
+        mov     byte ptr w16_last, al           ; (for finding faults: the call made last,
+        inc     byte ptr w16_in                 ;  and how many have not come back)
         movzx   ecx, word ptr fn_tab[eax*8+6]
         movzx   edx, word ptr fn_tab[eax*8+4]
         VxDcall VMM_Simulate_Far_Call
         VxDcall VMM_Resume_Exec
+        dec     byte ptr w16_in
         movzx   eax, word ptr [ebp+CR_EDX]
         shl     eax, 16
         mov     ax, [ebp+CR_EAX]
@@ -907,11 +913,15 @@ safe_work proc near
         mov     cap_busy, 1
         cmp     grab_state, GS_COMING
         jne     sw_1
+        mov     dbg_where, 1
         call    capture
 sw_1:   cmp     byte ptr ui_state, GS_COMING
         jne     sw_2
+        mov     dbg_where, 2
         call    ui_list
-sw_2:   call    trig_work
+sw_2:   mov     dbg_where, 3
+        call    trig_work
+        mov     dbg_where, 0
         mov     cap_busy, 0
         call    jobs_any                        ; asked for meanwhile: once more
         jz      sw_ret
