@@ -269,7 +269,9 @@ TS_TIMEOUT      equ     3
 TICK_MS         equ     250             ; how often an armed trigger looks again by itself
 EV_OFFERS        equ     80              ; how often an event is offered to the resident part
 BLK_EVT         equ     46              ; dword: the resident part's entry for events
-WH_SHELL        equ     10
+WH_CBT          equ     5               ; the hook told of windows made, shown, put in front, closed
+HOOK_LOOK       equ     023Ah           ; its codes that make a trigger look: 1 a window made small or
+                                        ; large, 3 made, 4 closed, 5 put in front, 9 given the keyboard
 HOOK_ARGS       equ     8               ; a hook procedure's arguments, in bytes
 CR_ESP          equ     30h
 CR_SS           equ     34h

@@ -9,10 +9,10 @@
 ;    WIN_TRIG   a trigger, as a logic analyser has one: a few stages, met in
 ;               order (a window with this in its title is there; it is gone;
 ;               a control with this text is in the window found), and a time
-;               limit.  The device watches by itself: a shell hook (Windows
-;               calls it when a top-level window comes or goes) and a look
+;               limit.  The device watches by itself: a hook (Windows calls
+;               it when a window is made, put in front or closed) and a look
 ;               every TICK_MS anyway, for what a hook does not tell (a
-;               control's text) and for a hook Windows would not take.
+;               control's text changed) and for a hook Windows would not take.
 ;    the event  when the trigger fires or runs out of time the device says
 ;               so unasked: it calls the resident part (which has the link),
 ;               the resident part asks back for the event (OP_WIN_EVENT) and
@@ -447,9 +447,7 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         add     esi, [ebx+CB_High_Linear]
         mov     eax, [esi+BLK_EVT]
         mov     [edi+11], eax
-        mov     al, [esi+39]
-        mov     [edi+15], al
-        mov     eax, 16
+        mov     eax, 15
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -747,7 +745,7 @@ hook_on proc near
         VxDcall VMM_Allocate_PM_Call_Back
         jc      ho_bad
         mov     hook_cbaddr, eax
-ho_1:   wpushi  WH_SHELL                        ; SetWindowsHookEx(kind, procedure, owner, task: all)
+ho_1:   wpushi  WH_CBT                          ; SetWindowsHookEx(kind, procedure, owner, task: all)
         wpushw  hook_cbaddr+2
         wpushw  hook_cbaddr
         wpushw  mod_sel+MOD_USER*4
@@ -771,29 +769,42 @@ hook_off endp
 
 ; USER calls the hook: (code, wParam, lParam), far, the arguments on the
 ; caller's stack above the return address.  EBX = the VM, EBP = its
-; registers.  A window came or went: an armed trigger looks, as soon as
-; Windows may be asked.  The call is passed on to the next hook.
+; registers.  A window is made, shown, put in front or closed (the codes in
+; HOOK_LOOK): an armed trigger looks, as soon as Windows may be asked.  The
+; call is passed on to the next hook, and what that says is what we say
+; (a hook of this kind can forbid what it is told of; this one never does).
 hook_cb proc near
         inc     hook_calls
-        cmp     trig_state, TS_ARMED
-        jne     hc_0
-        mov     trig_check, 1
-        mov     esi, offset ev_post
-        call    sys_event
-hc_0:   xor     ecx, ecx                        ; ECX = what is returned
-        cmp     hook_h, 0
-        je      hc_ret
         push    0
         movzx   eax, word ptr [ebp+CR_SS]
         push    eax
         push    ebx
         VxDcall VMM_SelectorMapFlat
         add     esp, 12
-        xor     ecx, ecx
+        xor     ecx, ecx                        ; ECX = what is returned
         cmp     eax, -1
         je      hc_ret
         movzx   edx, word ptr [ebp+CR_ESP]
         lea     esi, [eax+edx]                  ; [return:4][lParam:4][wParam:2][code:2]
+        cmp     trig_state, TS_ARMED
+        jne     hc_0
+        cmp     trig_check, 0
+        jne     hc_0
+        movzx   ecx, word ptr [esi+10]
+        cmp     ecx, 31
+        ja      hc_0
+        mov     eax, 1
+        shl     eax, cl
+        test    eax, HOOK_LOOK
+        jz      hc_0
+        mov     trig_check, 1
+        push    esi
+        mov     esi, offset ev_post
+        call    sys_event
+        pop     esi
+hc_0:   xor     ecx, ecx
+        cmp     hook_h, 0
+        je      hc_ret
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
