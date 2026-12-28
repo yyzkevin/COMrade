@@ -27,7 +27,8 @@ is changed. When Windows ends, the resident part answers for itself again.
   included; the pointer lands on the pixel asked for; a click opens the Start menu, a double click My Computer, a
   right click the desktop's menu; typing works; directory listings show long names, a file with a long name was
   written and read back; memory by linear address; Windows shut down and the resident part answered again.
-  Not tried there: a DOS box, a DOS box that fills the screen, other colour depths.
+  A DOS box in a window takes typing through the device and from the keyboard while requests keep being answered
+  (60 of 60), and is closed again. Not tried there: a DOS box that fills the screen, other colour depths.
 
 Nothing has run on real hardware or with the link over TCP yet, and the display drivers tried are the ones above.
 
@@ -91,6 +92,10 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
 - **The link.** Nothing is handed over: the resident part keeps the UART or the packet driver. Windows' serial
   device (VCD) would give a COM port to one VM and show the others an imitation; the device has VCD declare the link's
   port global (`VCD_Set_Port_Global`), as VMD does for a serial mouse, and its interrupts and ports stay as they were.
+  Windows 95 agrees and still shows a DOS box an imitation (every register reads FFh) while the port's interrupt
+  goes to whichever VM is running, so the resident handler, run in the DOS box, waited on it for ever with
+  interrupts off: the keyboard and the link were gone. The device therefore leaves the port's eight registers
+  untrapped itself, in every VM and in each new one (`open_port`, `vm_ports`).
 - **HELLO** says how Windows stands: none, standard or enhanced, and the VMM's version once the device answers.
 
 ## Not done yet
