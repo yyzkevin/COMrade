@@ -802,8 +802,20 @@ uint8_t os_keys_raw( const uint8_t *codes, unsigned n, unsigned *taken )
       in.dwFlags = 0x0008 | ( ext ? KEYEVENTF_EXTENDEDKEY : 0 ) | ( up ? KEYEVENTF_KEYUP : 0 );   /* KEYEVENTF_SCANCODE */
       g_sendinput( 1, &in, sizeof( in ) );
     } else {
-      keybd_event( (BYTE)MapVirtualKeyA( sc, 1 ), sc,
-                   ( ext ? KEYEVENTF_EXTENDEDKEY : 0 ) | ( up ? KEYEVENTF_KEYUP : 0 ), 0 );
+      /* Before NT 4 SP3 there is no SendInput: keybd_event wants the virtual
+         key as well.  MapVirtualKey knows the plain keys; the E0 ones (the
+         arrows, the Windows keys, right Ctrl and Alt) share their scan codes
+         with the keypad's and are named here. */
+      static const BYTE e0[][2] = {
+        { 0x1C, VK_RETURN }, { 0x1D, VK_CONTROL }, { 0x35, VK_DIVIDE }, { 0x37, VK_SNAPSHOT }, { 0x38, VK_MENU },
+        { 0x47, VK_HOME }, { 0x48, VK_UP }, { 0x49, VK_PRIOR }, { 0x4B, VK_LEFT }, { 0x4D, VK_RIGHT },
+        { 0x4F, VK_END }, { 0x50, VK_DOWN }, { 0x51, VK_NEXT }, { 0x52, VK_INSERT }, { 0x53, VK_DELETE },
+        { 0x5B, 0x5B /* VK_LWIN */ }, { 0x5C, 0x5C /* VK_RWIN */ }, { 0x5D, 0x5D /* VK_APPS */ } };
+      BYTE vk = 0;
+      unsigned k;
+      if ( ext ) { for ( k = 0; k < sizeof( e0 ) / sizeof( e0[0] ); k++ ) if ( e0[k][0] == sc ) vk = e0[k][1]; }
+      if ( !vk ) vk = (BYTE)MapVirtualKeyA( sc, 1 );
+      keybd_event( vk, sc, ( ext ? KEYEVENTF_EXTENDEDKEY : 0 ) | ( up ? KEYEVENTF_KEYUP : 0 ), 0 );
     }
   }
   *taken = n;

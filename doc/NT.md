@@ -32,9 +32,11 @@ All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (25c68cc9) o
 | REBOOT | yes | yes | yes |
 | Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | - | yes, both ways | yes |
 
-On each the picture through GDI was compared with the emulator's own screenshot (Windows 2000: the same but for
-the pointer), the Windows key opened the Start menu, and on Windows 2000 Enter typed at the logon dialog logged on.
-NT 4 SP1 has no `SendInput`, so typing there went the older way (`keybd_event`).
+The picture through GDI showed what the emulator's own screenshot showed (on Windows 2000 compared pixel for
+pixel: the same but for the pointer; the security dialogs above are pictures taken on the logon desktop). Typing
+was checked by opening Notepad from the Run box (Win+R) and typing a line with a capital in it, then reading it
+off the picture; on Windows 2000 and NT 4 Enter typed at the logon dialog logged on. NT 4 SP1 has no `SendInput`,
+so typing there went the older way (`keybd_event`).
 
 Faults found by running it, all fixed on this branch:
 
