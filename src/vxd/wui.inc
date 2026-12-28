@@ -806,6 +806,12 @@ ho_1:   wpushi  WH_CBT                          ; SetWindowsHookEx(kind, procedu
         or      eax, eax
         jz      ho_bad
         mov     hook_h, eax
+        mov     edi, offset nw_tab              ; nothing kept from before is to be trusted
+        mov     ecx, NW_N
+ho_2:   mov     word ptr [edi], 0
+        add     edi, NW_SIZE
+        dec     ecx
+        jnz     ho_2
         ret
 ho_bad: mov     hook_bad, 1
         ret
@@ -936,7 +942,13 @@ hs_made:                                        ; wParam: the window; lParam -> 
         mov     edx, eax                        ; EDX -> a CREATESTRUCT: +18 style, +22 -> title, +26 -> class
         test    dword ptr [edx+18], 40000000h   ; a window inside another: not ours to keep
         jnz     hs_ret
-        movzx   edi, nw_next
+hm_old: movzx   eax, word ptr [esi+8]           ; what was kept under this handle is of a window long
+        call    nw_find                         ; gone (closed while there was no hook to tell)
+        or      edi, edi
+        jz      hm_new
+        mov     word ptr [edi], 0
+        jmp     hm_old
+hm_new: movzx   edi, nw_next
         inc     nw_next
         and     nw_next, NW_N-1
         imul    edi, edi, NW_SIZE
