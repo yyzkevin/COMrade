@@ -441,7 +441,10 @@ static void parse_frames( uint8_t link );
    was set on (handle() notes it). */
 void resident_event( void )
 {
-  if ( g_net_win ) {
+  /* (Only while DOS can be called: a file request that had to wait for DOS's
+     idle call would wait long in Windows' own VM, which hardly makes one.
+     What came in stays with the device till then; it calls again in a moment.) */
+  if ( g_net_win && file_safe_now( ) && !g_pend_op ) {
     static uint8_t gen = 0;
     linkbuf *lb = &g_lb[ LINK_NET ];
     if ( gen != win_blk.ngen ) { gen = win_blk.ngen; lb->len = 0; }   /* a new connection: not the old one's half frame */
