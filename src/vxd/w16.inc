@@ -82,7 +82,16 @@ F_GetSystemPaletteEntries equ 16
 F_CreatePalette         equ 17
 F_SelectPalette         equ 18
 F_RealizePalette        equ 19
-F_COUNT                 equ 20
+F_SetWindowsHookEx      equ 20
+F_UnhookWindowsHookEx   equ 21
+F_CallNextHookEx        equ 22
+F_GetWindowText         equ 23
+F_COUNT                 equ 24
+
+HOOK_EVENTS     equ 16              ; the last hook calls kept (a power of two)
+HOOK_ARGS       equ 8               ; a hook procedure's arguments, in bytes
+CR_ESP          equ 30h
+CR_SS           equ 34h
 
 WM_TIMER        equ 0113h
 TICK_ID         equ 0C0DEh          ; our message's wParam
@@ -160,6 +169,14 @@ fn_tab          label   byte                    ; module, 0, ordinal:2, offset:2
                 dw      282, 0, 0               ; SelectPalette
                 db      MOD_USER, 0
                 dw      283, 0, 0               ; RealizePalette
+                db      MOD_USER, 0
+                dw      291, 0, 0               ; SetWindowsHookEx
+                db      MOD_USER, 0
+                dw      292, 0, 0               ; UnhookWindowsHookEx
+                db      MOD_USER, 0
+                dw      293, 0, 0               ; CallNextHookEx
+                db      MOD_USER, 0
+                dw      36, 0, 0                ; GetWindowText
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)
@@ -197,6 +214,22 @@ cap_opal        dd      0
 cap_gdc         dd      0                       ; the context GetDIBits is given
 cap_usage       dd      0                       ; and how it is to give colours
 vf_answers      dd      0
+; --- the hook experiment (WIN_GRAB 10)
+mod_sel         dd      MOD_COUNT dup (0)       ; each module table's selector
+hook_h          dd      0                       ; the hook's handle
+hook_cbaddr     dd      0                       ; hook_cb as a program sees it
+hook_count      dd      0                       ; calls so far
+hook_hwnd       dd      0                       ; job 3: the window asked about
+hook_inst       dd      0                       ; the instance given to Windows
+hook_job        db      0                       ; 1 install, 2 remove, 3 a window's title
+hook_type       db      0
+hook_next       db      0                       ; 1: each call is passed on (CallNextHookEx)
+hook_imode      db      0                       ; 0 USER's module, 1 the running program's instance, 2 none
+hook_err        db      0
+hook_tlen       db      0
+                align   4
+hook_ev         db      HOOK_EVENTS*8 dup (0)   ; code:2, wParam:2, lParam:4
+hook_text       db      64 dup (0)
 
 _LDATA  ends
 
@@ -300,6 +333,7 @@ wf_mod: imul    esi, edx, 9
         jne     wf_modn
         mov     mod_base[edx*4], eax
         mov     mod_lim[edx*4], ecx
+        mov     mod_sel[edx*4], edi
 wf_modn:
         inc     edx
         cmp     edx, MOD_COUNT
@@ -545,7 +579,70 @@ do_grab proc near
         je      dg_rows
         cmp     al, 9
         je      dg_dbg
+        cmp     al, 10
+        je      dg_hook
         jmp     bad_args
+
+dg_hook:                                        ; [10][what]...: the hook experiment
+        cmp     ecx, 2
+        jb      bad_args
+        mov     al, [edx+1]
+        or      al, al
+        jz      dh_read
+        cmp     al, 3
+        ja      bad_args
+        cmp     ecx, 6
+        jb      bad_args
+        cmp     hook_job, 0
+        jne     dg_no
+        mov     ah, [edx+2]                     ; [10][1][type][pass on][instance][0]
+        mov     hook_type, ah                   ; [10][2][0][0][0][0]
+        mov     ah, [edx+3]                     ; [10][3][window:2][0][0]
+        mov     hook_next, ah
+        mov     ah, [edx+4]
+        mov     hook_imode, ah
+        movzx   ecx, word ptr [edx+2]
+        mov     hook_hwnd, ecx
+        cmp     al, 3
+        jne     dh_1
+        mov     hook_next, 0
+dh_1:   mov     hook_err, 0FEh                  ; asked, not done yet
+        mov     hook_job, al
+        push    edi
+        mov     esi, offset ev_post
+        call    sys_event
+        pop     edi
+        mov     byte ptr [edi], ST_OK
+        mov     eax, 1
+        ret
+dh_read:                                        ; [10][0] -> [status][err][job][type][text len]
+        mov     byte ptr [edi], ST_OK           ;   [handle:4][calls:4][instance:4][callback:4]
+        mov     al, hook_err                    ;   [16 x code:2 wParam:2 lParam:4][text:64]
+        mov     [edi+1], al
+        mov     al, hook_job
+        mov     [edi+2], al
+        mov     al, hook_type
+        mov     [edi+3], al
+        mov     al, hook_tlen
+        mov     [edi+4], al
+        mov     eax, hook_h
+        mov     [edi+5], eax
+        mov     eax, hook_count
+        mov     [edi+9], eax
+        mov     eax, hook_inst
+        mov     [edi+13], eax
+        mov     eax, hook_cbaddr
+        mov     [edi+17], eax
+        push    edi
+        add     edi, 21
+        mov     esi, offset hook_ev
+        mov     ecx, HOOK_EVENTS*2+16
+        cld
+        rep     movsd
+        mov     eax, edi
+        pop     edi
+        sub     eax, edi
+        ret
 
 dg_take:                                        ; [0] -> [status]
         VxDcall VMM_Get_System_Time
@@ -670,8 +767,10 @@ do_grab endp
 ; EBX = the system VM, EBP = its registers.
 ev_post proc near
         cmp     grab_state, GS_COMING
-        jne     ep_ret
-        cmp     cap_busy, 0
+        je      ep_0
+        cmp     hook_job, 0
+        je      ep_ret
+ep_0:   cmp     cap_busy, 0
         jne     ep_ret
         mov     grab_err, 1
         call    w16_ok
@@ -725,8 +824,14 @@ ep_95:  mov     grab_err, 6
         mov     grab_err, 7
         ret
 ep_fail:
+        cmp     hook_job, 0
+        je      ep_f1
+        mov     hook_job, 0
+        mov     hook_err, 0FFh                  ; no safe moment to be had
+ep_f1:  cmp     grab_state, GS_COMING
+        jne     ep_f2
         mov     grab_state, GS_FAILED
-        ret
+ep_f2:  ret
 ev_post endp
 
 ; Windows 3.1: the program that got our WM_TIMER message is between two
@@ -734,14 +839,14 @@ ev_post endp
 ; EBP = its registers.  Returns to it as a timer procedure does.
 tick_cb proc near
         cmp     grab_state, GS_COMING
-        jne     tc_ret
-        sub     esp, CR_SIZE
+        je      tc_go
+        cmp     hook_job, 0
+        je      tc_ret
+tc_go:  sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     cap_busy, 1
-        call    capture
-        mov     cap_busy, 0
+        call    safe_work
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
@@ -758,16 +863,16 @@ appy_cb proc near
         push    edi
         push    ebp
         cmp     grab_state, GS_COMING
-        jne     ac_ret
-        VxDcall VMM_Get_Cur_VM_Handle
+        je      ac_go
+        cmp     hook_job, 0
+        je      ac_ret
+ac_go:  VxDcall VMM_Get_Cur_VM_Handle
         mov     ebp, [ebx+CB_Client_Pointer]
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     cap_busy, 1
-        call    capture
-        mov     cap_busy, 0
+        call    safe_work
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
@@ -778,6 +883,170 @@ ac_ret: pop     ebp
         pop     ebx
         ret
 appy_cb endp
+
+; What waits for a program's own time: a picture, the hook experiment's jobs.
+; Inside nested execution.  EBX = the VM, EBP = its registers.
+safe_work proc near
+        cmp     grab_state, GS_COMING
+        jne     sw_1
+        push    ebx
+        push    ebp
+        mov     cap_busy, 1
+        call    capture
+        mov     cap_busy, 0
+        pop     ebp
+        pop     ebx
+sw_1:   cmp     hook_job, 0
+        je      sw_2
+        call    hook_do
+sw_2:   ret
+safe_work endp
+
+;----------------------------------------------------------------------
+; The hook experiment: can this device be a Windows hook, with no program or
+; library of its own in Windows?  The hook procedure given to USER is a
+; callback into this device (hook_cb), as the timer procedure is.
+
+; hook_job, in a program's own time, inside nested execution.
+hook_do proc near
+        mov     al, hook_job
+        cmp     al, 2
+        je      hd_remove
+        cmp     al, 3
+        je      hd_text
+        mov     hook_err, 20
+        cmp     hook_h, 0
+        jne     hd_end
+        mov     hook_err, 21
+        cmp     hook_cbaddr, 0
+        jne     hd_1
+        xor     edx, edx
+        mov     esi, offset hook_cb
+        VxDcall VMM_Allocate_PM_Call_Back
+        jc      hd_end
+        mov     hook_cbaddr, eax
+hd_1:   mov     esi, mod_sel+MOD_USER*4
+        cmp     hook_imode, 0
+        je      hd_3
+        xor     esi, esi
+        cmp     hook_imode, 1
+        jne     hd_3
+        mov     hook_err, 22
+        w16     F_GetCurrentTask
+        movzx   eax, ax
+        or      eax, eax
+        jz      hd_end
+        push    0
+        push    eax
+        push    ebx
+        VxDcall VMM_SelectorMapFlat
+        add     esp, 12
+        cmp     eax, -1
+        je      hd_end
+        movzx   esi, word ptr [eax+1Ch]         ; the task's instance
+hd_3:   mov     hook_inst, esi
+        mov     hook_err, 23
+        movzx   eax, hook_type                  ; SetWindowsHookEx(type, procedure, instance, task)
+        VxDcall VMM_Simulate_Push
+        wpushw  hook_cbaddr+2
+        wpushw  hook_cbaddr
+        wpushi  esi
+        wpushi  0
+        w16     F_SetWindowsHookEx
+        or      eax, eax
+        jz      hd_end
+        mov     hook_h, eax
+        mov     hook_err, 0
+        jmp     hd_end
+hd_remove:
+        mov     hook_err, 30
+        cmp     hook_h, 0
+        je      hd_end
+        wpushw  hook_h+2
+        wpushw  hook_h
+        w16     F_UnhookWindowsHookEx
+        mov     hook_h, 0
+        mov     hook_err, 31
+        or      ax, ax
+        jz      hd_end
+        mov     hook_err, 0
+        jmp     hd_end
+hd_text:                                        ; GetWindowText(window, buffer, room)
+        mov     hook_err, 40
+        mov     hook_tlen, 0
+        call    cap_buf
+        jc      hd_end
+        wpushw  hook_hwnd
+        wpushw  cap_mem
+        wpushi  0
+        wpushi  60
+        w16     F_GetWindowText
+        movzx   ecx, ax
+        cmp     ecx, 60
+        ja      hd_end
+        mov     hook_tlen, cl
+        mov     esi, cap_lin
+        mov     edi, offset hook_text
+        cld
+        rep     movsb
+        mov     hook_err, 0
+hd_end: mov     hook_job, 0
+        ret
+hook_do endp
+
+; USER calls the hook: (code, wParam, lParam), far, the arguments on the
+; caller's stack above the return address.  EBX = the VM, EBP = its registers.
+hook_cb proc near
+        push    0
+        movzx   eax, word ptr [ebp+CR_SS]
+        push    eax
+        push    ebx
+        VxDcall VMM_SelectorMapFlat
+        add     esp, 12
+        xor     ecx, ecx                        ; ECX = what is returned
+        cmp     eax, -1
+        je      hc_ret
+        movzx   edx, word ptr [ebp+CR_ESP]
+        add     eax, edx                        ; [return:4][lParam:4][wParam:2][code:2]
+        mov     esi, hook_count
+        inc     hook_count
+        and     esi, HOOK_EVENTS-1
+        mov     dx, [eax+10]
+        mov     word ptr hook_ev[esi*8], dx
+        mov     dx, [eax+8]
+        mov     word ptr hook_ev[esi*8+2], dx
+        mov     edx, [eax+4]
+        mov     dword ptr hook_ev[esi*8+4], edx
+        cmp     hook_next, 0
+        je      hc_ret
+        cmp     hook_h, 0
+        je      hc_ret
+        mov     esi, eax
+        sub     esp, CR_SIZE
+        mov     edi, esp
+        VxDcall VMM_Save_Client_State
+        VxDcall VMM_Begin_Nest_Exec
+        wpushw  hook_h+2                        ; CallNextHookEx(hook, code, wParam, lParam)
+        wpushw  hook_h
+        wpushw  [esi+10]
+        wpushw  [esi+8]
+        wpushw  [esi+6]
+        wpushw  [esi+4]
+        w16     F_CallNextHookEx
+        mov     ecx, eax
+        VxDcall VMM_End_Nest_Exec
+        push    ecx
+        lea     esi, [esp+4]
+        VxDcall VMM_Restore_Client_State
+        pop     ecx
+        add     esp, CR_SIZE
+hc_ret: mov     [ebp+CR_EAX], cx
+        shr     ecx, 16
+        mov     [ebp+CR_EDX], cx
+        mov     eax, HOOK_ARGS
+        VxDcall VMM_Simulate_Far_Ret_N
+        ret
+hook_cb endp
 
 ; The buffer GDI is given for a bitmap's header and a band of its rows: this
 ; device's own memory, with a selector in the system VM's table so that a

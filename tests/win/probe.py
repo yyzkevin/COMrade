@@ -115,6 +115,30 @@ async def main(argv):
                 print(screen.render(await cm.get_screen()).text)
             elif c == "sleep":
                 await asyncio.sleep(float(cmds.pop(0)))
+            elif c == "hook":                                   # the hook experiment (WIN_GRAB 10)
+                import struct
+                what = cmds.pop(0)
+                if what == "on":                                # hook on <type> [next] [inst]: 5 CBT, 10 shell
+                    typ = int(cmds.pop(0))
+                    nxt = int(cmds.pop(0)) if cmds and cmds[0].isdigit() else 1
+                    imode = int(cmds.pop(0)) if cmds and cmds[0].isdigit() else 0
+                    await cm.request(0x26, bytes([10, 1, typ, nxt, imode, 0]))
+                elif what == "off":
+                    await cm.request(0x26, bytes([10, 2, 0, 0, 0, 0]))
+                elif what == "title":
+                    await cm.request(0x26, bytes([10, 3]) + struct.pack("<H", int(cmds.pop(0), 16)) + b"\0\0")
+                if what != "show":
+                    await asyncio.sleep(1.5)
+                _, p = await cm.request(0x26, bytes([10, 0]))
+                err, job, typ, tlen, h, n, inst, cb = struct.unpack_from("<BBBBIIII", p, 1)
+                print(f"hook: err {err} job {job} type {typ} handle {h:08x} calls {n} instance {inst:04x} callback {cb:08x}")
+                if what == "title":
+                    print("  title:", p[149:149 + tlen])
+                if what in ("show", "off"):
+                    for i in range(min(n, 16)):
+                        k = (n - min(n, 16) + i) % 16
+                        code, wp, lp = struct.unpack_from("<hHI", p, 21 + k * 8)
+                        print(f"  code {code} wParam {wp:04x} lParam {lp:08x}")
             elif c == "raw":
                 op, data = int(cmds.pop(0), 0), bytes.fromhex(cmds.pop(0))
                 try:

@@ -224,6 +224,8 @@ sys_exit proc near
         pushad
         mov     byte ptr w16_ready, 0
         mov     byte ptr grab_state, 0
+        mov     dword ptr hook_h, 0
+        mov     byte ptr hook_job, 0
         mov     edi, blk_lin
         or      edi, edi
         jz      se_2
