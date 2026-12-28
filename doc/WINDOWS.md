@@ -148,9 +148,13 @@ through Windows' start and its exit (it is the same connection, not a redial).
 
 - **Windows must leave the card alone.** Windows 3.1 has no driver of its own for it. Windows 95 with no network
   components installed never looks at a plain ISA (not Plug and Play) NE2000: nothing to set, and it stays that way
-  from start to start. A Windows 95 that has the card installed (Control Panel, Network) drives it itself: remove the
-  adapter there for this, or let Windows have the card and stay on the serial line. Not run: a Plug and Play or PCI
-  card, which Windows 95 finds by itself at every start.
+  from start to start (run over four starts). A Windows 95 that has the card installed (Control Panel, Network)
+  drives it itself: COMRADE's network link is dead from Windows' start on, in MS-DOS mode afterwards too, until the
+  PC is restarted; the serial line goes on. Its setup also takes the packet driver's line out of AUTOEXEC.BAT
+  (`rem - By Windows 95 Network ...`), after which COMRADE used to refuse to load at all; with a serial line asked
+  for too it now says so and goes resident on that alone. To give the card back to COMRADE: Control Panel, Network,
+  select the adapter, Remove, OK, restart, and put the packet driver's line back. Run: it then stays that way over
+  the next restarts. Not run: a Plug and Play or PCI card, which Windows 95 finds by itself at every start.
 - **Windows itself has no network then.** For a Windows that needs the network, the device has to talk through
   Windows' own TCP/IP: not built.
 - **Speed.** The core now runs behind the card's own interrupt as well as from the timer (the packet driver names its
