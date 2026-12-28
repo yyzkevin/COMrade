@@ -474,6 +474,65 @@ wl_look endp
 ; program: Program Manager if it is there, else whichever was running; when
 ; it is gone, another is taken and the link starts over.
 
+; The program whose time is borrowed -> ESI = its task, 0 = none.  Inside
+; nested execution, EBP = the registers.  Not just "whichever is running":
+; that may be a program that cannot take it (Trumpet's TCPMAN, which is
+; running most of the time, faulted when a list was made in its time), and
+; Windows Sockets wants its calls from one and the same program.  So:
+; Program Manager, found by its window's class; kept while it lives; the
+; running program only when there is no Program Manager.
+w31_host proc near
+        mov     esi, wl_task
+        or      esi, esi
+        jz      h3_find
+        cmp     word ptr fn_tab[F_IsTask*8+6], 0
+        je      h3_find
+        wpushi  esi
+        w16     F_IsTask
+        or      ax, ax
+        jnz     h3_ret
+h3_find:
+        cmp     wl_sel, 0
+        je      h3_cur
+        cmp     word ptr fn_tab[F_FindWindow*8+6], 0
+        je      h3_cur
+        cmp     word ptr fn_tab[F_GetWindowTask*8+6], 0
+        je      h3_cur
+        mov     esi, wl_lin                     ; "Progman", where a program can read it
+        mov     eax, dword ptr s31_shell
+        mov     [esi+WL_NAME+10h], eax
+        mov     eax, dword ptr s31_shell+4
+        mov     [esi+WL_NAME+14h], eax
+        wpushw  wl_sel                          ; FindWindow("Progman", 0)
+        wpushi  WL_NAME+10h
+        wpushi  0
+        wpushi  0
+        w16     F_FindWindow
+        or      ax, ax
+        jz      h3_cur
+        movzx   eax, ax
+        VxDcall VMM_Simulate_Push
+        w16     F_GetWindowTask
+        or      ax, ax
+        jnz     h3_got
+h3_cur: w16     F_GetCurrentTask
+h3_got: movzx   esi, ax
+        cmp     esi, wl_task
+        je      h3_ret
+        mov     wl_task, esi                    ; another program: what the old one had is gone with it
+        cmp     byte ptr wl_st, WL_OFF
+        je      h3_ret
+        mov     byte ptr wl_started, 0
+        mov     wl_hinst, 0
+        mov     wl_s, 0FFFFh
+        mov     wl_c, 0FFFFh
+        mov     wl_u, 0FFFFh
+        mov     wl_rxn, 0
+        mov     wl_txn, 0
+        mov     byte ptr wl_st, WL_LOAD
+h3_ret: ret
+w31_host endp
+
 ; The event (EBX = the system VM, EBP = its registers): post the message.
 wl_post31 proc near
         cmp     byte ptr wl_st, WL_OFF
@@ -499,53 +558,11 @@ wl_post31 proc near
         mov     wl_cb31, eax
 p3_1:   call    wl_mem
         jc      p3_no
-        mov     edi, wl_lin                     ; "Progman", where a program can read it
-        mov     eax, dword ptr s31_shell
-        mov     [edi+WL_NAME+10h], eax
-        mov     eax, dword ptr s31_shell+4
-        mov     [edi+WL_NAME+14h], eax
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     esi, wl_task
-        or      esi, esi
-        jz      p3_find
-        wpushi  esi
-        w16     F_IsTask
-        or      ax, ax
-        jnz     p3_have
-p3_find:
-        cmp     word ptr fn_tab[F_FindWindow*8+6], 0
-        je      p3_cur
-        cmp     word ptr fn_tab[F_GetWindowTask*8+6], 0
-        je      p3_cur
-        wpushw  wl_sel                          ; FindWindow("Progman", 0)
-        wpushi  WL_NAME+10h
-        wpushi  0
-        wpushi  0
-        w16     F_FindWindow
-        or      ax, ax
-        jz      p3_cur
-        movzx   eax, ax
-        VxDcall VMM_Simulate_Push
-        w16     F_GetWindowTask
-        or      ax, ax
-        jnz     p3_got
-p3_cur: w16     F_GetCurrentTask
-p3_got: movzx   esi, ax
-        cmp     esi, wl_task
-        je      p3_have
-        mov     wl_task, esi                    ; another program: what the old one had is gone with it
-        mov     byte ptr wl_started, 0
-        mov     wl_hinst, 0
-        mov     wl_s, 0FFFFh
-        mov     wl_c, 0FFFFh
-        mov     wl_u, 0FFFFh
-        mov     wl_rxn, 0
-        mov     wl_txn, 0
-        mov     byte ptr wl_st, WL_LOAD
-p3_have:
+        call    w31_host
         or      esi, esi
         jz      p3_2
         wpushi  esi                             ; PostAppMessage(task, WM_TIMER, id, procedure)

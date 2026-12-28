@@ -883,13 +883,14 @@ ep_0:   mov     grab_err, 1
         VxDcall VMM_Allocate_PM_Call_Back
         jc      ep_fail
         mov     pm_cb, eax
-ep_1:   sub     esp, CR_SIZE
+ep_1:   call    wl_mem                          ; (room for a name a program can read; without it the
+                                                ;  running program is taken)
+        sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
         mov     grab_err, 3
-        w16     F_GetCurrentTask
-        movzx   esi, ax
+        call    w31_host                        ; (wnet.inc: Program Manager if it is there)
         or      esi, esi
         jz      ep_2
         mov     grab_err, 4
