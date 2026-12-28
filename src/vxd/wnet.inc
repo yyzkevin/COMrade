@@ -1219,7 +1219,9 @@ st_sock:
         jne     st_s0
         mov     byte ptr wl_st, WL_NAME_ST
         ret
-st_s0:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
+st_s0:  mov     eax, 950
+        call    wl_err
+        apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
         apush   1
         apush   0
         ws      WS_socket
@@ -1271,6 +1273,8 @@ st_s9:  ws      WS_error
         call    wl_pause
         ret
 st_out: mov     wl_c, esi
+        mov     eax, 951
+        call    wl_err
         mov     eax, wl_peer
         call    wl_setaddr
         apush   wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
@@ -1278,6 +1282,10 @@ st_out: mov     wl_c, esi
         apush   WL_ADDR
         apush   16
         ws      WS_connect
+        push    eax
+        mov     eax, 952
+        call    wl_err
+        pop     eax
         or      ax, ax
         jz      st_o2
         ws      WS_error
@@ -1311,7 +1319,15 @@ st_dial:
         apush   WL_WSET
         apushw  wl_sel
         apush   WL_ONE
+        push    eax
+        mov     eax, 953
+        call    wl_err
+        pop     eax
         ws      WS_peername
+        push    eax
+        mov     eax, 954
+        call    wl_err
+        pop     eax
         or      ax, ax
         jz      st_d1
         mov     edi, wl_lin
@@ -1325,6 +1341,8 @@ st_dial:
         apushw  wl_sel
         apush   WL_ONE
         ws      WS_getopt
+        mov     eax, 955
+        call    wl_err
         mov     edi, wl_lin
         mov     ax, [edi+WL_TV]
         or      ax, ax
@@ -1338,7 +1356,9 @@ st_dw:  VxDcall VMM_Get_System_Time
 st_d0:  ret
 st_d1:  call    wl_isup
         ret
-st_d9:  mov     wl_upat, 0
+st_d9:  mov     eax, 956
+        call    wl_err
+        mov     wl_upat, 0
         VxDcall VMM_Get_System_Time
         sub     eax, 20000                      ; (so that the rest is the short one)
         mov     wl_upat, eax
