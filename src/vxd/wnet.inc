@@ -897,11 +897,11 @@ wl_regget proc near
         push    offset wl_rgt
         push    0
         push    ebx
-        push    wl_hk
+        push    dword ptr wl_hk
         VxDcall VMM_RegQueryValueEx
         add     esp, 24
         push    eax
-        push    wl_hk
+        push    dword ptr wl_hk
         VxDcall VMM_RegCloseKey
         add     esp, 4
         pop     eax
@@ -1085,6 +1085,7 @@ st_n1:  apush   2                               ; socket(AF_INET, SOCK_DGRAM, 0)
         add     esi, [ecx+CB_High_Linear]
         add     esi, BLK_NHOST
         mov     ecx, 47
+        cld
 st_n2:  mov     edx, edi                        ; EDX -> this label's count
         inc     edi
         xor     ah, ah
