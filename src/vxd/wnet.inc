@@ -77,7 +77,7 @@ WL_DIAL         equ     5
 WL_UP           equ     6
 WL_REST         equ     7               ; until wl_until, then again
 
-WS_N            equ     15
+WS_N            equ     16
 WS_Startup      equ     0
 WS_socket       equ     1
 WS_ioctl        equ     2
@@ -85,7 +85,7 @@ WS_bind         equ     3
 WS_listen       equ     4
 WS_accept       equ     5
 WS_connect      equ     6
-WS_select       equ     7
+WS_peername     equ     7
 WS_recv         equ     8
 WS_send         equ     9
 WS_close        equ     10
@@ -93,6 +93,7 @@ WS_error        equ     11
 WS_setopt       equ     12
 WS_byname       equ     13
 WS_sockname     equ     14
+WS_getopt       equ     15
 
 ws      macro   fn
         mov     eax, fn
@@ -110,7 +111,7 @@ apushw  macro   var
 ;----------------------------------------------------------------------
 _LDATA  segment
 
-ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 18, 16, 19, 3, 111, 21, 52, 6
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 52, 6, 7
 ws_dll          db      'WINSOCK.DLL', 0
 ws_line1        db      'SYSLOP '
 ws_line2        db      ' LINK comrade', 13, 10
@@ -208,7 +209,7 @@ wl_init proc near
         cmp     vmm_ver, 0400h
         jb      wi_say                          ; Windows 3.1: not with what it has
         mov     byte ptr wl_st, WL_LOAD
-        mov     eax, 45000
+        mov     eax, 3000
         call    wl_arm
         mov     al, WNS_WAIT
 wi_say: call    wl_note
@@ -924,31 +925,34 @@ st_listen:
 
 ; --- connecting: is it there, or refused?
 st_dial:
-        mov     edi, wl_lin
-        mov     eax, wl_c
-        mov     word ptr [edi+WL_WSET], 1
-        mov     [edi+WL_WSET+2], ax
-        mov     word ptr [edi+WL_ESET], 1
-        mov     [edi+WL_ESET+2], ax
-        xor     eax, eax
-        mov     [edi+WL_TV], eax
-        mov     [edi+WL_TV+4], eax
-        apush   0                               ; select(0, 0, &can be written, &failed, &no time)
-        apush   0
-        apush   0
+        mov     edi, wl_lin                     ; (not select: it is one of the calls that may wait, and
+        mov     dword ptr [edi+WL_ONE], 16      ; Windows Sockets then lets other programs run meanwhile)
+        apush   wl_c                            ; getpeername(c, &address, &16): there is one once connected
         apushw  wl_sel
         apush   WL_WSET
         apushw  wl_sel
-        apush   WL_ESET
+        apush   WL_ONE
+        ws      WS_peername
+        or      ax, ax
+        jz      st_d1
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 2
+        mov     dword ptr [edi+WL_TV], 0
+        apush   wl_c                            ; getsockopt(c, SOL_SOCKET, SO_ERROR, &error, &2): refused?
+        apush   0FFFFh
+        apush   1007h
         apushw  wl_sel
         apush   WL_TV
-        ws      WS_select
+        apushw  wl_sel
+        apush   WL_ONE
+        ws      WS_getopt
         mov     edi, wl_lin
-        cmp     word ptr [edi+WL_ESET], 0
-        jne     st_d9
-        cmp     word ptr [edi+WL_WSET], 0
-        jne     st_d1
-        VxDcall VMM_Get_System_Time
+        mov     ax, [edi+WL_TV]
+        or      ax, ax
+        jz      st_dw
+        call    wl_err
+        jmp     st_d9
+st_dw:  VxDcall VMM_Get_System_Time
         sub     eax, wl_until
         js      st_d0
         jmp     st_d9
