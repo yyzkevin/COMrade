@@ -653,3 +653,16 @@ async def test_over_mcp_as_an_agent_sees_it(sock):
         assert len(scr.did) == did
         out = await c.call_tool("screen", {"text": "v", "still": 0.3, "seconds": 5})
         assert not out.isError and scr.did[-1] == {"op": "keys", "strokes": [["v"]]}
+
+
+def test_words_in_a_picture(monkeypatch):
+    """An underlined R is read as B; a word too short to tell is left out when another of the texts will do."""
+    look = look_mod.Look(png=b"")
+    look._words = ["Programs", "& Help", "Bun...", "Shut Down"]
+    monkeypatch.setattr(look_mod, "_tesseract", lambda: None)
+    assert look.has("Run") == "Run" and look.has("run") is None and look.has("shut down") == "shut down"
+    assert look.has("C:\\>|Shut Down") == "Shut Down"
+    with pytest.raises(ScreenError):
+        look.has("C:\\>")
+    with pytest.raises(ScreenError):
+        look.can_tell("OK|Shut Down", every=True)

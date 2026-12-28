@@ -640,3 +640,12 @@ def test_windows_that_does_not_answer_is_given_up_on():
         with pytest.raises(NoAnswer):
             await asyncio.to_thread(w._do, asyncio.sleep(30), 0.2)
     asyncio.run(go())
+
+
+def test_a_combination_goes_one_key_at_a_time():
+    """Windows 95 opened no Start menu for a {Ctrl+Esc} that came all at once: Ctrl was up again when it looked."""
+    keys = windows.scancodes(strokes.parse("ab{Ctrl+Esc}r{Ctrl+Right}A"))
+    assert [(c.hex(), n) for c, n in windows.requests(keys, 4)] == [
+        ("1e9e30b0", 2), ("1d", 0), ("01", 0), ("81", 0), ("9d", 1), ("1393", 1),
+        ("1d", 0), ("e04d", 0), ("e0cd", 0), ("9d", 1), ("2a1e9eaa", 1)]
+    assert b"".join(c for c, _ in windows.requests(keys, 4)) == b"".join(keys)
