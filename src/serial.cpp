@@ -142,7 +142,11 @@ static void __interrupt __far uart_isr( void )
     }
     if ( ( lsr & 0x20 ) && ( txTail != txHead ) ) {  /* THR empty + data queued */
       uint8_t n = txBurst;                       /* a FIFO takes 16 at once: a sixteenth of the interrupts, */
-      do {                                       /* which is what a transfer costs inside Windows */
+      if ( n > 1 && ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) {   /* which is what a transfer costs inside Windows */
+        outp( R_FCR, 0x01 );                     /* Windows can turn it off as it starts: on again, or only the */
+        if ( ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) n = 1;     /* last of every 16 bytes would go out */
+      }
+      do {
         outp( R_THR, txbuf[ txTail ] );
         txTail = ( txTail + 1 ) & TX_MASK;
       } while ( --n && txTail != txHead );
