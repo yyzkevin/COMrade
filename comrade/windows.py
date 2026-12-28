@@ -25,6 +25,7 @@ device can't give the GDI picture.
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 import re
 import struct
@@ -542,9 +543,10 @@ class Windows:
             except protocol.DosError as exc:
                 raise WindowsError(f"this COMRADE has no watches ({exc}): its COMRADE.EXE may be older, or Windows "
                                    "isn't running with its device") from exc
-            if p and p[0] == protocol.Status.BUSY and waited < 3.0:
-                await asyncio.sleep(0.1)
-                waited += 0.1
+            if p and p[0] == protocol.Status.BUSY and waited < 5.0:     # a look at the screen is under way
+                nap = 0.02 + 0.06 * random.random()                     # (not in step with the looks)
+                await asyncio.sleep(nap)
+                waited += nap
                 continue
             protocol.unpack_win_watch(p)
             return {"trigger": number, "steps": len(low)}

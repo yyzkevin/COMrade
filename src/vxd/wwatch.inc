@@ -424,7 +424,10 @@ da2_bad:
         pop     ebx
         pop     edi
         jmp     bad_args
-da2_busy:
+da2_busy:                                       ; a look is under way: none for a moment, so that
+        VxDcall VMM_Get_System_Time             ; the one who asks again gets in
+        add     eax, 150
+        mov     ww_rest, eax
         mov     byte ptr [edi], ST_BUSY
         mov     eax, 1
         ret

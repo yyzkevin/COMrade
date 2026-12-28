@@ -21,6 +21,12 @@ probe.py - try COMRADE's Windows device by hand, over the agent's serial line.
     ... arm SECONDS STAGE...     only set the trigger (then, say: wkeys ... events 10)
     ... trig                     the trigger's state            ... disarm
     ... events SECONDS           print what the machine says unasked for that long
+    ... warm N KIND COND STEPS [repeat=TIMES] [poll=MS] [gap=MS] [limit=S]
+                                 a watch that acts by itself (doc/TRIGGERS.md); COND and STEPS are JSON:
+                                 warm 1 pixels_change '{"x":10,"y":300,"w":32,"h":32}' '[{"do":"click","x":200,"y":200}]'
+    ... wlist                    the watches' state            ... woff N   put one away (0: all)
+    ... wsilence SECONDS         put them all away when the host is silent that long (0: never)
+    ... wevents SECONDS          print the watches' events for that long
     ... raw OP HEX               any request
 
 Several commands can follow each other, e.g.:  hello info look /tmp/a.png
