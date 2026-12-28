@@ -442,8 +442,15 @@ class ConnectionManager:
         validates the one it understands and drops the other (different SYNC +
         trailer), so a single round-trip auto-detects the format."""
         if self._tx_crc is None:
-            return (protocol.encode_serial(op, rid, payload, crc=False) +
-                    protocol.encode_serial(op, rid, payload, crc=True))
+            old = protocol.encode_serial(op, rid, payload, crc=False)
+            # A box that speaks the CRC format takes its sync byte for a frame's start wherever it sees it: one
+            # inside the other copy (in the request's number, or as its checksum) starts a "frame" that only
+            # completes when more bytes come, and the real frame behind it waits with it (on TCP, where no
+            # silence ends a half frame, until the next request).  So that copy is left out when it holds one;
+            # a box of the old format answers the request after this one instead.
+            if protocol.SYNC_CRC in old[1:]:
+                old = b""
+            return old + protocol.encode_serial(op, rid, payload, crc=True)
         return protocol.encode_serial(op, rid, payload, crc=self._tx_crc)
 
     async def send_oneway(self, op: int, payload: bytes = b""):

@@ -869,7 +869,11 @@ def unpack_hello(p: bytes):
         flags = p[off]
         ip, peer = p[off + 1:off + 5], p[off + 5:off + 9]
         port = struct.unpack_from("<H", p, off + 9)[0]
+        # 32: the network link is not the resident part's own (a packet driver) but Windows' (COMRADE /win):
+        # its device there keeps the connection, through Windows' TCP/IP.
         net = {"built_in": bool(flags & 1), "on": bool(flags & 2)}
+        if flags & 32:
+            net["in_windows"] = True
         if flags & 2:
             net.update(address=".".join(map(str, ip)) if any(ip) else None, connected=bool(flags & 8),
                        peer=".".join(map(str, peer)) if any(peer) else None, port=port, paired=bool(flags & 16))

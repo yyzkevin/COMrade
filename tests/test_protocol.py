@@ -273,3 +273,31 @@ def test_hello_network_block():
                             "peer": "10.0.2.2", "port": 2001, "paired": True}
     h = protocol.unpack_hello(base + bytes([1 | 4]) + bytes(10))
     assert h["network"] == {"built_in": True, "on": False} and h["serial"] is True
+
+
+def test_first_request_leaves_out_a_copy_with_the_other_sync():
+    # Before the box's format is known a request goes out in both.  The old-format copy is left out when it
+    # holds the CRC format's sync byte (a CRC-speaking box would take a frame to start there, and wait).
+    from comrade.connection import ConnectionManager
+    cm = ConnectionManager()
+    seen_both = seen_one = 0
+    for rid in range(1, 600):
+        old = p.encode_serial(Op.PING, rid, b"", crc=False)
+        new = p.encode_serial(Op.PING, rid, b"", crc=True)
+        w = cm._wire(Op.PING, rid, b"")
+        if p.SYNC_CRC in old[1:]:
+            assert w == new
+            seen_one += 1
+        else:
+            assert w == old + new
+            seen_both += 1
+    assert seen_one and seen_both
+
+
+def test_hello_says_the_network_is_windows():
+    name = b"COMRADE/x"
+    b = bytes([1, 80, 25]) + (1024).to_bytes(2, "little") + len(name).to_bytes(2, "little") + name
+    b += bytes([1 | 2 | 4 | 8 | 32, 10, 0, 2, 15, 0, 0, 0, 0]) + (2001).to_bytes(2, "little") + bytes([2]) + (0x0400).to_bytes(2, "little")
+    h = p.unpack_hello(b)
+    assert h["network"]["in_windows"] and h["network"]["connected"] and h["network"]["address"] == "10.0.2.15"
+    assert h["network"]["port"] == 2001
