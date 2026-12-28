@@ -22,8 +22,8 @@
 ;  Windows 3.1 has no TCP/IP of its own to do this with: the state says so
 ;  and nothing else happens there.
 
-SHELL_QueryAppyTime     equ 0017000Dh   ; -> EAX != 0: there is such a time
-KERNEL_err      equ     8000h           ; SetErrorMode: no box when a file is not found
+SHELL_LoadLibrary       equ 00170015h   ; C: (the file's name) -> EAX = the module, below 32 = no; only in
+                                        ; application time
 
 ; the resident part's block (isr.asm)
 BLK_NET         equ     50              ; byte: 0 no, 1 listen, 2 connect
@@ -291,7 +291,20 @@ wl_appy proc near
         VxDcall VMM_Get_Cur_VM_Handle
         mov     ebp, [ebx+CB_Client_Pointer]
 
-        mov     cap_busy, 1
+        cmp     byte ptr wl_st, WL_LOAD         ; WINSOCK.DLL: loaded by the system's own service for
+        jne     wy_0                            ; that (a library is not to be loaded from inside
+        cmp     wl_hinst, 0                     ; nested execution: loading lets other programs run)
+        jne     wy_0
+        mov     byte ptr wl_mark, 24
+        push    offset ws_dll
+        VxDcall SHELL_LoadLibrary
+        add     esp, 4
+        mov     byte ptr wl_mark, 25
+        or      eax, eax
+        jnz     wy_00
+        inc     eax                             ; (0: "out of memory"; kept apart from "not tried")
+wy_00:  mov     wl_hinst, eax
+wy_0:   mov     cap_busy, 1
         mov     esi, offset wl_step             ; the sockets: what came in
         call    wl_nest
         mov     cap_busy, 0
@@ -658,8 +671,6 @@ st_load:
         call    w16_ok
         jc      st_later
         mov     byte ptr wl_mark, 21
-        cmp     word ptr fn_tab[F_LoadLibrary*8+6], 0
-        je      st_nosock
         cmp     word ptr fn_tab[F_GetProcAddress*8+6], 0
         je      st_nosock
         call    wl_mem
@@ -670,35 +681,12 @@ st_load:
         mov     edi, wl_lin
         mov     ecx, 12
         rep     movsb
-        cmp     wl_hinst, 0
-        jne     st_l3
-        xor     esi, esi
-        cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
-        je      st_l1
-        mov     byte ptr wl_mark, 23
-        wpushi  KERNEL_err                      ; no "cannot find" box if it is not there
-        w16     F_SetErrorMode
-        movzx   esi, ax
-st_l1:  mov     byte ptr wl_mark, 24
-        push    esi
-        wpushw  wl_sel                          ; LoadLibrary("WINSOCK.DLL")
-        wpushi  0
-        w16     F_LoadLibrary
-        pop     esi
-        mov     byte ptr wl_mark, 25
-        push    eax
-        cmp     word ptr fn_tab[F_SetErrorMode*8+6], 0
-        je      st_l2
-        wpushi  esi
-        w16     F_SetErrorMode
-st_l2:  pop     eax
-        movzx   eax, ax
+        mov     eax, wl_hinst                   ; loaded before this look (wl_appy), or not there
         cmp     eax, 32
-        jae     st_l2a
+        jae     st_l3
         call    wl_err
+        mov     wl_hinst, 0
         jmp     st_nosock
-st_l2a: mov     wl_hinst, eax
-        mov     byte ptr wl_mark, 26
 st_l3:  xor     esi, esi                        ; its entries, by number
 st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
         wpushi  0
