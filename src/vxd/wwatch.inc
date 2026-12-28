@@ -147,11 +147,11 @@ ww_drop proc near
         mov     byte ptr [esi+W_AWAIT], 0
         mov     eax, [esi+W_ATMO]
         or      eax, eax
-        jz      wd_1
+        jz      wdr_1
         mov     dword ptr [esi+W_ATMO], 0
         mov     esi, eax
         VxDcall VMM_Cancel_Time_Out
-wd_1:   pop     esi
+wdr_1:   pop     esi
         pop     eax
         ret
 ww_drop endp
@@ -189,17 +189,17 @@ dw_off:                                         ; [2][number, 0 = all] -> [statu
         cmp     eax, WW_N
         ja      bad_args
         or      eax, eax
-        jz      do_all
+        jz      dwo_all
         call    ww_slot
         call    ww_drop
-        jmp     do_ok
-do_all: mov     esi, offset ww_tab
+        jmp     dwo_ok
+dwo_all: mov     esi, offset ww_tab
         mov     ecx, WW_N
-do_1:   call    ww_drop
+dwo_1:   call    ww_drop
         add     esi, W_SIZE
         dec     ecx
-        jnz     do_1
-do_ok:  mov     byte ptr [edi], ST_OK
+        jnz     dwo_1
+dwo_ok:  mov     byte ptr [edi], ST_OK
         mov     eax, 1
         ret
 
@@ -434,19 +434,19 @@ do_watch endp
 ww_start proc near
         pushad
         cmp     ww_fast, 0
-        jne     ws_1
+        jne     wst_1
         mov     eax, 1
         VxDcall VTD_Begin_Min_Int_Period
-        jc      ws_1
+        jc      wst_1
         mov     ww_fast, 1
-ws_1:   cmp     ww_timer, 0
-        jne     ws_ret
+wst_1:   cmp     ww_timer, 0
+        jne     wst_ret
         mov     eax, 2
         xor     edx, edx
         mov     esi, offset ww_tick
         VxDcall VMM_Set_Global_Time_Out
         mov     ww_timer, esi
-ws_ret: popad
+wst_ret: popad
         ret
 ww_start endp
 
@@ -1053,10 +1053,10 @@ wr_close endp
 ; condition.
 ww_pix  proc near
         cmp     wr_open_f, 0
-        jne     wx_0
+        jne     wpx_0
         call    wr_open
-wx_0:   cmp     wr_open_f, 1
-        jne     wx_ret
+wpx_0:   cmp     wr_open_f, 1
+        jne     wpx_ret
         mov     esi, ww_cur
         wpushw  wr_dc
         wpushw  [esi+W_COND+4]
@@ -1065,14 +1065,14 @@ wx_0:   cmp     wr_open_f, 1
         movzx   eax, ax
         mov     wr_bm, eax
         or      eax, eax
-        jz      wx_ret
+        jz      wpx_ret
         wpushw  wr_mdc
         wpushw  wr_bm
         w16     F_SelectObject
         movzx   eax, ax
         mov     wr_old, eax
         or      eax, eax
-        jz      wx_del
+        jz      wpx_del
         wpushw  wr_mdc                          ; BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY)
         wpushi  0
         wpushi  0
@@ -1089,7 +1089,7 @@ wx_0:   cmp     wr_open_f, 1
         wpushw  wr_old
         w16     F_SelectObject
         or      di, di
-        jz      wx_del
+        jz      wpx_del
         mov     edi, cap_lin
         mov     ecx, HDR_BYTES/4
         xor     eax, eax
@@ -1119,35 +1119,35 @@ wx_0:   cmp     wr_open_f, 1
         w16     F_DeleteObject
         mov     wr_bm, 0
         or      di, di
-        jz      wx_ret
+        jz      wpx_ret
         call    wr_weigh
         mov     esi, ww_cur
         cmp     byte ptr [esi+W_STATE], WS_ARMED
-        jne     wx_ret
+        jne     wpx_ret
         cmp     byte ptr [esi+W_KIND], 10
-        je      wx_chg
+        je      wpx_chg
         movzx   eax, word ptr [esi+W_COND+12]   ; so many pixels of the colour, or fewer
         mov     edx, wr_count
         cmp     edx, eax
         setae   al
         cmp     byte ptr [esi+W_KIND], 11
-        je      wx_1
+        je      wpx_1
         xor     al, 1
-wx_1:   call    ww_level
+wpx_1:   call    ww_level
         ret
-wx_chg: mov     eax, wr_hash
+wpx_chg: mov     eax, wr_hash
         cmp     byte ptr [esi+W_HAVE], 0
-        jne     wx_2
+        jne     wpx_2
         mov     byte ptr [esi+W_HAVE], 1
         mov     [esi+W_BASE], eax
         ret
-wx_2:   cmp     eax, [esi+W_BASE]
-        je      wx_ret
+wpx_2:   cmp     eax, [esi+W_BASE]
+        je      wpx_ret
         mov     [esi+W_BASE], eax
         mov     [esi+W_DETAIL], eax
         call    ww_fire
-wx_ret: ret
-wx_del: wpushw  wr_bm
+wpx_ret: ret
+wpx_del: wpushw  wr_bm
         w16     F_DeleteObject
         mov     wr_bm, 0
         ret
