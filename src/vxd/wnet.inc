@@ -141,6 +141,9 @@ wl_rgn          dd      0
 wl_rgt          dd      0
 wl_qn           dd      0                       ; the question's length
 wl_tries        db      0
+wl_sub          db      0
+                align   4
+wl_subt         dd      0
                 align   4
 wl_rg           db      256 dup (0)
 wl_s            dd      0FFFFh                  ; the socket that listens
@@ -1056,10 +1059,30 @@ st_nosock:                                      ; no TCP/IP in this Windows (yet
 ;     was told (MSTCP's NameServer) or got from DHCP (option 6 in what it
 ;     keeps of the lease), both in the registry.
 st_name:
+        VxDcall VMM_Get_System_Time             ; (staged, for finding a fault)
+        sub     eax, wl_subt
+        cmp     eax, 2000
+        jb      st_nwr
+        VxDcall VMM_Get_System_Time
+        mov     wl_subt, eax
+        inc     byte ptr wl_sub
+        mov     al, byte ptr wl_sub
+        add     al, 40
+        mov     byte ptr wl_mark, al
+        cmp     byte ptr wl_sub, 2
+        je      st_nsrv
+        cmp     byte ptr wl_sub, 3
+        je      st_n1
+        cmp     byte ptr wl_sub, 4
+        je      st_nq
+        cmp     byte ptr wl_sub, 5
+        je      st_nsend
+        ret
+st_nsrv:
         call    wl_server
         mov     wl_dns, eax
         or      eax, eax
-        jnz     st_n1
+        jnz     st_nwr
         mov     eax, 1                          ; (error "1": no name server known)
         call    wl_err
         jmp     st_n9
@@ -1072,6 +1095,8 @@ st_n1:  apush   2                               ; socket(AF_INET, SOCK_DGRAM, 0)
         je      st_n8
         mov     wl_u, esi
         call    wl_nowait
+        ret
+st_nq:
         ; the question: number, "recursion wanted", one question; the name as
         ; counted labels; its address (1), on the Internet (1)
         mov     edi, wl_lin
@@ -1113,6 +1138,9 @@ st_n6:  mov     dword ptr [edi], 01000100h      ; 00 01, 00 01
         sub     edi, WL_QRY
         mov     wl_qn, edi
         mov     byte ptr wl_tries, 3
+        ret
+st_nsend:
+        mov     byte ptr wl_sub, 0
         call    wl_query
         mov     byte ptr wl_st, WL_NAMEW
         mov     al, WNS_DIAL
