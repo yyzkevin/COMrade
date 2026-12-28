@@ -57,7 +57,7 @@ async def test_idle_link_is_asked_and_its_round_trip_kept():
         assert cm.connected.is_set()
         first = dos.pings                                   # the probe that brought the link up
         assert await _until(lambda: cm.health_pings >= 2)    # nobody asks: the bridge does, again and again
-        assert dos.pings >= first + 2
+        assert await _until(lambda: dos.pings >= first + 2)   # (counted when sent here, when received there)
         h = cm.health()
         assert h["state"] == "ok" and h["misses"] == 0
         assert h["ms"] is not None and 0 <= h["ms"] < 300
@@ -214,7 +214,7 @@ async def test_no_health_file_without_the_variable(tmp_path, monkeypatch):
         async with server._lifespan(server.mcp):
             await asyncio.sleep(0.3)
             assert server._machines["box"].health()["routes"]["network"]["state"] in ("ok", "none")
-            assert os.listdir(tmp_path) == []
+            assert [f for f in os.listdir(tmp_path) if not f.endswith(".lock")] == []   # (the link's lock file may be here)
     finally:
         server.MACHINES.clear()
         await dos.close()
