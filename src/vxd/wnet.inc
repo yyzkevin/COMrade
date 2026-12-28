@@ -806,30 +806,7 @@ st_nosock:                                      ; no TCP/IP in this Windows (yet
 ;     the desktop's with a message that means nothing; the device looks in
 ;     the buffer for the answer itself.
 st_name:
-        cmp     wl_desk, 0
-        jne     st_n1
-        push    offset ws_user                  ; USER is there already: this only finds it
-        VxDcall SHELL_LoadLibrary
-        add     esp, 4
-        movzx   eax, ax
-        cmp     eax, 32
-        jb      st_n9
-        push    USER_GetDesktopWindow
-        push    eax
-        VxDcall SHELL_GetProcAddress
-        add     esp, 8
-        or      eax, eax
-        jz      st_n9
-        push    0                               ; GetDesktopWindow()
-        push    0
-        push    eax
-        push    0
-        VxDcall SHELL_CallDll
-        add     esp, 16
-        movzx   eax, ax
-        or      eax, eax
-        jz      st_n9
-        mov     wl_desk, eax
+        mov     byte ptr wl_mark, 40
 st_n1:  mov     esi, blk_lin
         mov     ecx, sys_vm
         add     esi, [ecx+CB_High_Linear]
@@ -844,6 +821,7 @@ st_n1:  mov     esi, blk_lin
         xor     eax, eax
         mov     ecx, 256
         rep     stosd
+        mov     byte ptr wl_mark, 41
         apush   wl_desk                         ; WSAAsyncGetHostByName(window, message 0, name, room, 1024)
         apush   0
         apushw  wl_sel
@@ -852,6 +830,7 @@ st_n1:  mov     esi, blk_lin
         apush   WL_HENT
         apush   1024
         ws      WS_byname
+        mov     byte ptr wl_mark, 42
         or      ax, ax
         jz      st_n8
         VxDcall VMM_Get_System_Time
