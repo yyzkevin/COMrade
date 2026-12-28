@@ -450,7 +450,9 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
     """'tcp:HOST:PORT', 'HOST:PORT', 'listen:[HOST:]PORT' (wait for COMRADE /connect),
     'rfc2217:HOST:PORT' (a serial server whose speed can be changed: RFC 2217, as ser2net speaks it),
     'serial:DEVICE[@BAUD]' or a device path ('/dev/ttyUSB0', 'COM3'), or a screen channel (screens/: '86box:SOCKET',
-    'qemu:SOCKET', 'x11:DISPLAY/WINDOW', 'screen:SOCKET'). Joined with + for a machine with several."""
+    'qemu:SOCKET', 'x11:DISPLAY/WINDOW', 'screen:SOCKET'). Joined with + for a machine with several.
+    'line:HOST:PORT' is a serial line that is reached over TCP (an emulator's COM1 behind a local port): the same as
+    tcp: by itself, and the serial one of two routes ('tcp:HOST:PORT+line:HOST:PORT')."""
     t = text.strip()
     parts = [x.strip() for x in t.split("+")]
     seen = [x for x in parts if screens.is_screen(x)]
@@ -464,16 +466,19 @@ def parse_endpoint(text: str, baud: int = 115200) -> dict:
         # Two routes to one machine: a network one (tcp:, listen:) and a serial line (serial:, rfc2217:).
         specs = [parse_endpoint(x, baud) for x in t.split("+")]
         net = [x for x in specs if x["transport"] in ("tcp", "listen")]
-        ser = [x for x in specs if x["transport"] in ("serial", "rfc2217")]
+        ser = [x for x in specs if x["transport"] in ("serial", "rfc2217") or x.get("line")]
+        net = [x for x in net if not x.get("line")]
         if len(specs) != 2 or len(net) != 1 or len(ser) != 1:
             raise ValueError(f"can't read endpoint {text!r}: two routes are one network endpoint (tcp:, listen:) "
-                             "and one serial line (serial:, rfc2217:), joined with +")
+                             "and one serial line (serial:, rfc2217:, line:), joined with +")
         return {"transport": "dual", "routes": [net[0], ser[0]]}
     if t.startswith("listen:"):
         host, _, port = t[7:].rpartition(":")
         if not port.isdigit():
             raise ValueError(f"can't read endpoint {text!r}: use listen:[HOST:]PORT")
         return {"transport": "listen", "host": host.strip("[]") or "0.0.0.0", "port": int(port)}
+    if t.startswith("line:"):
+        return {**parse_endpoint("tcp:" + t[5:], baud), "line": True}
     rfc = t.startswith("rfc2217:") or t.startswith("rfc2217://")
     if rfc:
         t = t.split(":", 1)[1].lstrip("/")
