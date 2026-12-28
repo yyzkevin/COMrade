@@ -305,6 +305,9 @@ hs_unknown      db      0                       ; ... a window not kept, ... one
 hs_nomatch      db      0
                 align   4
 nw_tab          db      NW_N*NW_SIZE dup (0)    ; the top-level windows made last (hook_see)
+HK_LOG          equ     40
+hk_n            dd      0
+hk_log          dd      HK_LOG dup (0)          ; wParam:2, code:2 of the hook's calls since the trigger was armed
 hook_met        dd      0                       ; stages met in the hook itself
 tm_handle       dd      0                       ; the time-out that is set, 0 = none
 tm2_handle      dd      0                       ; and the short one after the hook's word

@@ -486,8 +486,12 @@ dg9_1:  mov     eax, [esi]
         add     edi, 8
         dec     ecx
         jnz     dg9_1
+        mov     esi, offset hk_log
+        mov     ecx, HK_LOG
+        cld
+        rep     movsd
         pop     edi
-        mov     eax, 32+NW_N*8
+        mov     eax, 32+NW_N*8+HK_LOG*4
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -616,6 +620,7 @@ da_1:   lea     eax, [esi+3]
         mov     ev_pending, al
         mov     ev_sent, al
         mov     hook_bad, al
+        mov     hk_n, eax
         VxDcall VMM_Get_System_Time
         mov     trig_t0, eax
         mov     trig_check, 1
@@ -898,7 +903,13 @@ hook_cb endp
 ; this way; the looks see it.
 ; ESI -> the hook call's arguments.  EBX = the VM.
 hook_see proc near
-        movzx   eax, word ptr [esi+10]
+        mov     eax, hk_n                       ; (for finding faults: the calls since it was armed)
+        cmp     eax, HK_LOG
+        jae     hs_0
+        mov     ecx, [esi+8]                    ; wParam, code
+        mov     dword ptr hk_log[eax*4], ecx
+        inc     hk_n
+hs_0:   movzx   eax, word ptr [esi+10]
         cmp     eax, 3
         je      hs_made
         cmp     eax, 4
