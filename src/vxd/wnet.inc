@@ -1330,25 +1330,8 @@ st_dial:
         pop     eax
         or      ax, ax
         jz      st_d1
-        mov     edi, wl_lin
-        mov     dword ptr [edi+WL_ONE], 2
-        mov     dword ptr [edi+WL_TV], 0
-        apush   wl_c                            ; getsockopt(c, SOL_SOCKET, SO_ERROR, &error, &2): refused?
-        apush   0FFFFh
-        apush   1007h
-        apushw  wl_sel
-        apush   WL_TV
-        apushw  wl_sel
-        apush   WL_ONE
-        ws      WS_getopt
-        mov     eax, 955
+        mov     eax, 957
         call    wl_err
-        mov     edi, wl_lin
-        mov     ax, [edi+WL_TV]
-        or      ax, ax
-        jz      st_dw
-        call    wl_err
-        jmp     st_d9
 st_dw:  VxDcall VMM_Get_System_Time
         sub     eax, wl_until
         js      st_d0
