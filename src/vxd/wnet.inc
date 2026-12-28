@@ -6,11 +6,14 @@
 ;  makes that connection here, through Windows' own TCP/IP, and carries the
 ;  same frames on it.
 ;
-;    * how: Windows Sockets, the 16-bit WINSOCK.DLL every Windows 95 with
-;      TCP/IP has, called as w16.inc calls USER and GDI (nested execution in
-;      the system VM, in a program's own time).  The sockets are never
-;      waited on: every call returns at once, and the device asks again at
-;      its next look.
+;    * how: Windows Sockets, the 16-bit WINSOCK.DLL of Windows 95, called
+;      through the system's own service for calling a 16-bit library from a
+;      device (_SHELL_CallDll with an entry's address).  Not nested
+;      execution, as w16.inc does for USER and GDI: these calls go on into
+;      32-bit code and to the disk, and nested execution in application time
+;      does not survive that (it stopped Windows in the first try).  The
+;      sockets are never waited on: every call returns at once, and the
+;      device asks again at its next look.
 ;    * when: Windows 95's "application time", asked for from a time-out, and
 ;      again at once while bytes are moving.
 ;    * the frames: nothing is answered here.  What came in is handed to the
@@ -22,8 +25,12 @@
 ;  Windows 3.1 has no TCP/IP of its own to do this with: the state says so
 ;  and nothing else happens there.
 
-SHELL_LoadLibrary       equ 00170015h   ; C: (the file's name) -> EAX = the module, below 32 = no; only in
-                                        ; application time
+; all three: C procedures, in application time only
+SHELL_LoadLibrary       equ 00170015h   ; (the file's name) -> EAX = the module, below 32 = no
+SHELL_GetProcAddress    equ 00170017h   ; (module, an entry's number) -> EAX = selector:offset, 0 = no
+SHELL_CallDll           equ 00170018h   ; (0, selector:offset, bytes of arguments, the arguments as they
+                                        ; lie on the stack: the last one first) -> EAX = its DX:AX
+WL_ARGS         equ     64
 
 ; the resident part's block (isr.asm)
 BLK_NET         equ     50              ; byte: 0 no, 1 listen, 2 connect
@@ -91,6 +98,14 @@ ws      macro   fn
         mov     eax, fn
         call    ws_call
         endm
+apush   macro   value                   ; an argument (a word), left to right as the call is written
+        mov     eax, value
+        call    wl_push
+        endm
+apushw  macro   var
+        movzx   eax, word ptr var
+        call    wl_push
+        endm
 
 ;----------------------------------------------------------------------
 _LDATA  segment
@@ -127,6 +142,9 @@ wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
 wl_mark         db      0                       ; (for finding faults) how far the last look got
+                align   4
+wl_ap           dd      offset wl_args+WL_ARGS  ; where the next argument goes: downwards, as a stack
+wl_args         db      WL_ARGS dup (0)
                 align   4
 
 _LDATA  ends
@@ -257,21 +275,6 @@ wlt_1:   call    wl_arm
 wt_ret: ret
 wl_tick endp
 
-; ESI = a procedure to run inside nested execution (Windows' 16-bit side),
-; EBX = the VM, EBP = its registers.
-wl_nest proc near
-        sub     esp, CR_SIZE
-        mov     edi, esp
-        VxDcall VMM_Save_Client_State
-        VxDcall VMM_Begin_Nest_Exec
-        call    esi
-        VxDcall VMM_End_Nest_Exec
-        mov     esi, esp
-        VxDcall VMM_Restore_Client_State
-        add     esp, CR_SIZE
-        ret
-wl_nest endp
-
 ; Windows 95: application time.  A C procedure: (ref, flags).
 wl_appy proc near
         push    ebx
@@ -289,11 +292,10 @@ wl_appy proc near
         mov     byte ptr wl_moved, 0
         inc     wl_looks
         VxDcall VMM_Get_Cur_VM_Handle
-        mov     ebp, [ebx+CB_Client_Pointer]
 
-        cmp     byte ptr wl_st, WL_LOAD         ; WINSOCK.DLL: loaded by the system's own service for
-        jne     wy_0                            ; that (a library is not to be loaded from inside
-        cmp     wl_hinst, 0                     ; nested execution: loading lets other programs run)
+        cmp     byte ptr wl_st, WL_LOAD         ; WINSOCK.DLL, loaded
+        jne     wy_0
+        cmp     wl_hinst, 0
         jne     wy_0
         mov     byte ptr wl_mark, 24
         push    offset ws_dll
@@ -304,10 +306,7 @@ wl_appy proc near
         jnz     wy_00
         inc     eax                             ; (0: "out of memory"; kept apart from "not tried")
 wy_00:  mov     wl_hinst, eax
-wy_0:   mov     cap_busy, 1
-        mov     esi, offset wl_step             ; the sockets: what came in
-        call    wl_nest
-        mov     cap_busy, 0
+wy_0:   call    wl_step                         ; the sockets: what came in
 
         mov     ecx, 4                          ; the resident part fetches it, and answers
 wy_1:   mov     eax, wl_rxn
@@ -324,10 +323,7 @@ wy_1:   mov     eax, wl_rxn
 wy_2:
         cmp     wl_txn, 0                       ; what is to go out
         je      wy_3
-        mov     cap_busy, 1
-        mov     esi, offset wl_send
-        call    wl_nest
-        mov     cap_busy, 0
+        call    wl_send
 wy_3:
         mov     byte ptr wl_busy, 0
         call    jobs_any                        ; a picture asked for meanwhile
@@ -440,19 +436,33 @@ dl_no:  mov     eax, -1
         ret
 do_link endp
 
-; Call entry EAX of ws_fn; its arguments are on the client's stack (wpushi,
-; left to right).  Inside nested execution.  Returns EAX = its DX:AX.
+; An argument for the next call: AX.
+wl_push proc near
+        push    edi
+        mov     edi, wl_ap
+        sub     edi, 2
+        mov     [edi], ax
+        mov     wl_ap, edi
+        pop     edi
+        ret
+wl_push endp
+
+; Call entry EAX of ws_fn with the arguments given (apush).  Application time
+; only.  Returns EAX = its DX:AX.
 ws_call proc near
         push    ecx
         push    edx
         mov     byte ptr wl_last, al
-        movzx   ecx, word ptr ws_fn[eax*4+2]
-        movzx   edx, word ptr ws_fn[eax*4]
-        VxDcall VMM_Simulate_Far_Call
-        VxDcall VMM_Resume_Exec
-        movzx   eax, word ptr [ebp+CR_EDX]
-        shl     eax, 16
-        mov     ax, [ebp+CR_EAX]
+        mov     edx, wl_ap
+        mov     ecx, offset wl_args+WL_ARGS
+        sub     ecx, edx
+        push    edx
+        push    ecx
+        push    dword ptr ws_fn[eax*4]
+        push    0
+        VxDcall SHELL_CallDll
+        add     esp, 16
+        mov     wl_ap, offset wl_args+WL_ARGS
         pop     edx
         pop     ecx
         ret
@@ -514,11 +524,11 @@ wl_pause endp
 wl_nowait proc near
         mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 1
-        wpushi  esi                             ; ioctlsocket(s, FIONBIO, &1)
-        wpushi  8004h
-        wpushi  667Eh
-        wpushw  wl_sel
-        wpushi  WL_ONE
+        apush   esi                             ; ioctlsocket(s, FIONBIO, &1)
+        apush   8004h
+        apush   667Eh
+        apushw  wl_sel
+        apush   WL_ONE
         ws      WS_ioctl
         ret
 wl_nowait endp
@@ -543,20 +553,20 @@ wl_isup proc near
         call    wl_nowait
         mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 1
-        wpushi  wl_c                            ; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &1, 2): an
-        wpushi  6                               ; answer leaves at once
-        wpushi  1
-        wpushw  wl_sel
-        wpushi  WL_ONE
-        wpushi  2
+        apush   wl_c                            ; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &1, 2): an
+        apush   6                               ; answer leaves at once
+        apush   1
+        apushw  wl_sel
+        apush   WL_ONE
+        apush   2
         ws      WS_setopt
         mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 16
-        wpushi  wl_c                            ; getsockname(c, &address, &16): this PC's address
-        wpushw  wl_sel
-        wpushi  WL_ADDR
-        wpushw  wl_sel
-        wpushi  WL_ONE
+        apush   wl_c                            ; getsockname(c, &address, &16): this PC's address
+        apushw  wl_sel
+        apush   WL_ADDR
+        apushw  wl_sel
+        apush   WL_ONE
         ws      WS_sockname
         mov     edi, wl_lin
         mov     eax, [edi+WL_ADDR+4]
@@ -613,7 +623,7 @@ wl_drop proc near
         mov     eax, wl_c
         cmp     eax, 0FFFFh
         je      wd_1
-        wpushi  eax
+        apush   eax
         ws      WS_close
 wd_1:   mov     wl_c, 0FFFFh
         xor     eax, eax
@@ -637,8 +647,7 @@ wd_3:   call    wl_pause
         ret
 wl_drop endp
 
-; One look at the sockets.  Inside nested execution: EBX = the VM, EBP = its
-; registers.
+; One look at the sockets.  In application time.
 wl_step proc near
         movzx   eax, byte ptr wl_st
         cmp     al, WL_LOAD
@@ -668,31 +677,22 @@ st_ret: ret
 ; --- WINSOCK.DLL: loaded, its entries found, started
 st_load:
         mov     byte ptr wl_mark, 20
-        call    w16_ok
-        jc      st_later
-        mov     byte ptr wl_mark, 21
-        cmp     word ptr fn_tab[F_GetProcAddress*8+6], 0
-        je      st_nosock
         call    wl_mem
         jc      st_later
         mov     byte ptr wl_mark, 22
-        cld
-        mov     esi, offset ws_dll
-        mov     edi, wl_lin
-        mov     ecx, 12
-        rep     movsb
-        mov     eax, wl_hinst                   ; loaded before this look (wl_appy), or not there
+        movzx   eax, word ptr wl_hinst          ; loaded before this look (wl_appy), or not there
         cmp     eax, 32
         jae     st_l3
         call    wl_err
         mov     wl_hinst, 0
         jmp     st_nosock
 st_l3:  xor     esi, esi                        ; its entries, by number
-st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
-        wpushi  0
-        movzx   eax, word ptr ws_ord[esi*2]
-        VxDcall VMM_Simulate_Push
-        w16     F_GetProcAddress
+st_l4:  movzx   eax, word ptr ws_ord[esi*2]
+        push    eax
+        movzx   eax, word ptr wl_hinst
+        push    eax
+        VxDcall SHELL_GetProcAddress
+        add     esp, 8
         or      eax, eax
         jz      st_nosock
         mov     ws_fn[esi*4], eax
@@ -700,9 +700,9 @@ st_l4:  wpushi  wl_hinst                        ; GetProcAddress(module, number)
         cmp     esi, WS_N
         jb      st_l4
         mov     byte ptr wl_mark, 27
-        wpushi  0101h                           ; WSAStartup(1.1, &data)
-        wpushw  wl_sel
-        wpushi  WL_DATA
+        apush   0101h                           ; WSAStartup(1.1, &data)
+        apushw  wl_sel
+        apush   WL_DATA
         ws      WS_Startup
         or      ax, ax
         jz      st_l5
@@ -739,8 +739,8 @@ st_name:
         mov     ecx, 48
         cld
         rep     movsb
-        wpushw  wl_sel                          ; gethostbyname(name) -> its record
-        wpushi  WL_HOST
+        apushw  wl_sel                          ; gethostbyname(name) -> its record
+        apush   WL_HOST
         ws      WS_byname
         or      eax, eax
         jz      st_n9
@@ -778,9 +778,9 @@ st_sock:
         jne     st_s0
         mov     byte ptr wl_st, WL_NAME_ST
         ret
-st_s0:  wpushi  2                               ; socket(AF_INET, SOCK_STREAM, 0)
-        wpushi  1
-        wpushi  0
+st_s0:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
+        apush   1
+        apush   0
         ws      WS_socket
         movzx   esi, ax
         cmp     esi, 0FFFFh
@@ -798,24 +798,24 @@ st_s1:  push    esi
         mov     wl_s, esi
         mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 1
-        wpushi  wl_s                            ; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &1, 2)
-        wpushi  0FFFFh
-        wpushi  4
-        wpushw  wl_sel
-        wpushi  WL_ONE
-        wpushi  2
+        apush   wl_s                            ; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &1, 2)
+        apush   0FFFFh
+        apush   4
+        apushw  wl_sel
+        apush   WL_ONE
+        apush   2
         ws      WS_setopt
         xor     eax, eax
         call    wl_setaddr
-        wpushi  wl_s                            ; bind(s, &address, 16)
-        wpushw  wl_sel
-        wpushi  WL_ADDR
-        wpushi  16
+        apush   wl_s                            ; bind(s, &address, 16)
+        apushw  wl_sel
+        apush   WL_ADDR
+        apush   16
         ws      WS_bind
         or      ax, ax
         jnz     st_s9
-        wpushi  wl_s                            ; listen(s, 1)
-        wpushi  1
+        apush   wl_s                            ; listen(s, 1)
+        apush   1
         ws      WS_listen
         or      ax, ax
         jnz     st_s9
@@ -825,7 +825,7 @@ st_s1:  push    esi
         ret
 st_s9:  ws      WS_error
         call    wl_err
-        wpushi  wl_s
+        apush   wl_s
         ws      WS_close
         mov     wl_s, 0FFFFh
         mov     eax, 5000
@@ -834,10 +834,10 @@ st_s9:  ws      WS_error
 st_out: mov     wl_c, esi
         mov     eax, wl_peer
         call    wl_setaddr
-        wpushi  wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
-        wpushw  wl_sel
-        wpushi  WL_ADDR
-        wpushi  16
+        apush   wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
+        apushw  wl_sel
+        apush   WL_ADDR
+        apush   16
         ws      WS_connect
         or      ax, ax
         jz      st_o2
@@ -874,15 +874,15 @@ st_dial:
         xor     eax, eax
         mov     [edi+WL_TV], eax
         mov     [edi+WL_TV+4], eax
-        wpushi  0                               ; select(0, 0, &can be written, &failed, &no time)
-        wpushi  0
-        wpushi  0
-        wpushw  wl_sel
-        wpushi  WL_WSET
-        wpushw  wl_sel
-        wpushi  WL_ESET
-        wpushw  wl_sel
-        wpushi  WL_TV
+        apush   0                               ; select(0, 0, &can be written, &failed, &no time)
+        apush   0
+        apush   0
+        apushw  wl_sel
+        apush   WL_WSET
+        apushw  wl_sel
+        apush   WL_ESET
+        apushw  wl_sel
+        apush   WL_TV
         ws      WS_select
         mov     edi, wl_lin
         cmp     word ptr [edi+WL_ESET], 0
@@ -914,11 +914,11 @@ st_u0:  mov     ecx, WL_RXMAX
         jbe     st_u9
         mov     esi, wl_rxn
         add     esi, WL_RX
-        wpushi  wl_c                            ; recv(c, room, its size, 0)
-        wpushw  wl_sel
-        wpushi  esi
-        wpushi  ecx
-        wpushi  0
+        apush   wl_c                            ; recv(c, room, its size, 0)
+        apushw  wl_sel
+        apush   esi
+        apush   ecx
+        apush   0
         ws      WS_recv
         movzx   eax, ax
         or      eax, eax
@@ -939,11 +939,11 @@ wl_step endp
 
 ; Take a connection, if one waits at the socket that listens.
 wl_accept proc near
-        wpushi  wl_s                            ; accept(s, 0, 0)
-        wpushi  0
-        wpushi  0
-        wpushi  0
-        wpushi  0
+        apush   wl_s                            ; accept(s, 0, 0)
+        apush   0
+        apush   0
+        apush   0
+        apush   0
         ws      WS_accept
         movzx   esi, ax
         cmp     esi, 0FFFFh
@@ -952,7 +952,7 @@ wl_accept proc near
         mov     eax, wl_c
         cmp     eax, 0FFFFh
         je      wla_1
-        wpushi  eax
+        apush   eax
         ws      WS_close
 wla_1:   pop     esi
         mov     wl_c, esi
@@ -960,7 +960,7 @@ wla_1:   pop     esi
 wc_ret: ret
 wl_accept endp
 
-; What is to go out.  Inside nested execution.
+; What is to go out.  In application time.
 wl_send proc near
         cmp     byte ptr wl_st, WL_UP
         jne     sn_none
@@ -970,11 +970,11 @@ wl_send proc near
         cmp     ecx, 4000h
         jbe     sn_1
         mov     ecx, 4000h
-sn_1:   wpushi  wl_c                            ; send(c, bytes, count, 0)
-        wpushw  wl_sel
-        wpushi  WL_TX
-        wpushi  ecx
-        wpushi  0
+sn_1:   apush   wl_c                            ; send(c, bytes, count, 0)
+        apushw  wl_sel
+        apush   WL_TX
+        apush   ecx
+        apush   0
         ws      WS_send
         movzx   eax, ax
         cmp     eax, 0FFFFh

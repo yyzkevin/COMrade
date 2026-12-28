@@ -99,8 +99,7 @@ F_GetParent             equ 32
 F_IsWindow              equ 33
 F_GetForegroundWindow   equ 34          ; Windows 95 only
 F_SendMessage           equ 35          ; for a field's own text (wui.inc); a list is made without it
-F_GetProcAddress        equ 36          ; for wnet.inc (Windows Sockets); not needed otherwise
-F_COUNT                 equ 37
+F_COUNT                 equ 36
 F_UI_FIRST              equ F_GetWindowText
 F_UI_LAST               equ F_IsWindow
 
@@ -212,8 +211,6 @@ fn_tab          label   byte                    ; module, 1 = may be missing, or
                 dw      608, 0, 0               ; GetForegroundWindow
                 db      MOD_USER, 1
                 dw      111, 0, 0               ; SendMessage
-                db      MOD_KERNEL, 1
-                dw      50, 0, 0                ; GetProcAddress
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)
