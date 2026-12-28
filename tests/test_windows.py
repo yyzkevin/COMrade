@@ -359,6 +359,169 @@ async def test_the_screen_channel_made_of_it():
         await asyncio.to_thread(t.grab)
 
 
+# ---- Windows' windows, the trigger, the event --------------------------------------------
+
+def ui_record(hwnd, title, cls, x=0, y=0, w=10, h=10, flags=3, parent=0, cid=0):
+    t, c = title.encode("cp1252"), cls.encode("cp1252")
+    return struct.pack("<HHHBhhhhB", hwnd, parent, cid, flags, x, y, w, h, len(t)) + t + bytes([len(c)]) + c
+
+
+class UiDevice:
+    """The device's windows and trigger, as the bridge sees them. `tops` and `inside` are lists of
+    ui_record() arguments; a trigger that is set fires by an event if `say` is given (a coroutine function
+    that sends one), stays armed if `silent`, and is unknown to an older device (`old`)."""
+
+    def __init__(self, tops=(), inside=None, old=False, say=None, silent=False, polls=0):
+        self.tops, self.inside, self.old, self.say, self.silent = list(tops), dict(inside or {}), old, say, silent
+        self.polls, self.waits, self.data, self.busy = polls, 0, b"", 0
+        self.trig = {"state": 0, "stage": 0, "n": 0, "hwnd": 0, "ctl": 0, "ms": 0, "title": b""}
+        self.asked: list = []
+        self.armed: list = []
+
+    async def request(self, op, payload=b"", timeout=None):
+        self.asked.append((op, payload[:1]))
+        if op == Op.WIN_UI:
+            sub = payload[0]
+            if sub == 0:
+                if self.busy:
+                    self.busy -= 1
+                    return Op.WIN_UI_OK, bytes([Status.BUSY])
+                what, hwnd = payload[1], struct.unpack_from("<H", payload, 2)[0]
+                rows = self.tops if what == 0 else self.inside.get(hwnd, [])
+                self.data, self.count, self.waits = b"".join(ui_record(*r) for r in rows), len(rows), self.polls
+                return Op.WIN_UI_OK, b"\0"
+            if sub == 1:
+                if self.waits:
+                    self.waits -= 1
+                    return Op.WIN_UI_OK, b"\0" + struct.pack("<BBHIHB", 1, 0, 0, 0, 0, 0)
+                return Op.WIN_UI_OK, b"\0" + struct.pack("<BBHIHB", 2, 0, self.count, len(self.data), 0, 0)
+            off, n = struct.unpack_from("<IH", payload, 1)
+            part = self.data[off:off + min(n, 50)]                  # small pieces: the bridge has to ask on
+            return Op.WIN_UI_OK, b"\0" + struct.pack("<H", len(part)) + part
+        if op == Op.WIN_TRIG and not self.old:
+            sub = payload[0]
+            if sub == 0:
+                self.armed.append(payload)
+                self.trig = {"state": 1, "stage": 0, "n": payload[5], "hwnd": 0, "ctl": 0, "ms": 0, "title": b""}
+                if self.say:
+                    asyncio.get_event_loop().create_task(self.say(self))
+                return Op.WIN_TRIG_OK, b"\0"
+            if sub == 1:
+                t = self.trig
+                return Op.WIN_TRIG_OK, b"\0" + struct.pack("<BBBHHIBBB", t["state"], t["stage"], t["n"], t["hwnd"],
+                                                             t["ctl"], t["ms"], 0, 0, len(t["title"])) + t["title"]
+            self.trig["state"] = 0
+            return Op.WIN_TRIG_OK, b"\0"
+        return Op.ERROR, bytes([Status.BAD_ARGS, 0, 0])
+
+
+def test_the_trigger_and_window_codec():
+    recs = ui_record(0x15D0, "Open", "#32770", 64, 57, 472, 247, 7) + ui_record(0x17FC, "Notepad - (Untitled)", "Notepad", -4, -4, 648, 488, 1)
+    a, b = protocol.parse_win_ui(recs)
+    assert a == {"hwnd": 0x15D0, "parent": 0, "id": 0, "title": "Open", "cls": "#32770", "visible": True,
+                 "enabled": True, "active": True, "x": 64, "y": 57, "w": 472, "h": 247}
+    assert (b["x"], b["y"], b["enabled"], b["active"]) == (-4, -4, False, False)
+    with pytest.raises(protocol.ProtocolError):
+        protocol.parse_win_ui(recs[:-3])
+    arm = protocol.pack_win_trig_arm([{"kind": "window", "text": "Open", "cls": "#32770"}, {"kind": "control", "text": "Cancel"}], 20000)
+    assert arm == b"\x00" + struct.pack("<IB", 20000, 2) + b"\x01\x04Open\x06#32770" + b"\x03\x06Cancel\x00"
+    for bad in ([], [{"kind": "x", "text": ""}], [{"kind": "window", "text": "a" * 65}], [{"kind": "window"}] * 9):
+        with pytest.raises(ValueError):
+            protocol.pack_win_trig_arm(bad, 1)
+    ev = protocol.unpack_win_event(bytes([1, 1, 2, 2]) + struct.pack("<HHI", 0x15D0, 0x1C4C, 587) + b"\x04Open")
+    assert ev == {"kind": "trigger", "result": "fired", "stage": 2, "stages": 2, "hwnd": 0x15D0, "control": 0x1C4C,
+                  "ms": 587, "title": "Open"}
+    assert protocol.unpack_win_event(bytes([1, 2, 0, 1]) + bytes(9))["result"] == "timeout"
+    assert protocol.unpack_win_event(b"\x07abc")["kind"] == "unknown"
+    assert protocol.unpack_win_info(struct.pack("<BBHIIIBB", 0, 1, 0x0400, 1, 1, 1, 0x1D, 0) + bytes(4))["windows_list"]
+
+
+async def test_windows_and_controls_are_listed():
+    d = UiDevice(tops=[(0x10, "Open", "#32770", 64, 57, 472, 247, 7), (0x20, "Program Manager", "Progman")],
+                 inside={0x10: [(0x11, "OK", "Button", 433, 91, 88, 23, 3, 0x10, 1),
+                                (0x12, "&Help", "Button", 433, 156, 88, 23, 0, 0x10, 1038)]}, polls=2)
+    d.busy = 1                                                      # in the middle of another list: asked again
+    w = windows.Windows(d)
+    tops = await w.windows()
+    assert [(x["hwnd"], x["title"], x["cls"], x["active"]) for x in tops] == [(0x10, "Open", "#32770", True), (0x20, "Program Manager", "Progman", False)]
+    assert d.asked.count((Op.WIN_UI, b"\x02")) >= 2                 # it came in pieces
+    inside = await w.controls(0x10)
+    assert [(c["id"], c["title"], c["visible"], c["enabled"], c["parent"]) for c in inside] == [(1, "OK", True, True, 0x10), (1038, "&Help", False, False, 0x10)]
+    assert await w.controls(0x99) == []
+    with pytest.raises(windows.WindowsError, match="can't list"):
+        await windows.Windows(Device(MODE12)).windows()             # a device without it
+
+
+async def test_wait_for_is_told_by_the_device():
+    """The trigger fires in the device, which says so unasked (reqId 0): nothing is asked meanwhile."""
+    dos = MockDos(machine="BOX")
+
+    async def say(dev):
+        await asyncio.sleep(0.05)
+        dev.trig.update(state=2, stage=2, hwnd=0x15D0, ctl=0x1C4C, ms=587, title=b"Open")
+        await dos._send(Op.WIN_EVENT, 0, bytes([1, 1, 2, 2]) + struct.pack("<HHI", 0x15D0, 0x1C4C, 587) + b"\x04Open")
+
+    dos.windows = dev = UiDevice(say=say)
+    await dos.start_server()
+    from comrade.connection import ConnectionManager
+    cm = ConnectionManager(op_timeout=5)
+    await cm.start(dos.open_stream)
+    try:
+        await asyncio.wait_for(cm.connected.wait(), 5)
+        await dos._send(Op.WIN_EVENT, 0, bytes([1, 2, 0, 1]) + bytes(9))      # an old one, from a wait given up
+        await asyncio.sleep(0.05)
+        w = windows.Windows(cm)
+        r = await w.wait_for([{"kind": "window", "text": "open"}, {"kind": "control", "text": "Cancel"}], 20)
+        assert r == {"result": "fired", "stage": 2, "hwnd": 0x15D0, "title": "Open", "control": 0x1C4C, "ms": 587, "how": "event"}
+        assert dev.armed[0][1:5] == struct.pack("<I", 20000) and (Op.WIN_TRIG, b"\x01") not in dev.asked
+        assert cm.hello and cm.hellos >= 1                          # HELLO still goes where it went
+    finally:
+        await cm.stop()
+        await dos.close()
+
+
+async def test_wait_for_without_a_word_from_the_device():
+    # The event is lost: the trigger's state, asked for after a while, tells.
+    d = UiDevice(silent=True)
+    w = windows.Windows(d)
+    d.trig = {"state": 2, "stage": 1, "n": 1, "hwnd": 7, "ctl": 0, "ms": 40, "title": b"Setup"}
+    real = d.request
+
+    async def keep(op, payload=b"", timeout=None):                  # arming must not wipe what the test set
+        if op == Op.WIN_TRIG and payload[0] == 0:
+            return Op.WIN_TRIG_OK, b"\0"
+        return await real(op, payload, timeout)
+    d.request = keep
+    r = await w.wait_for([{"kind": "window", "text": "Setup"}], 5)
+    assert (r["result"], r["hwnd"], r["title"], r["how"]) == ("fired", 7, "Setup", "state")
+
+    # A device with no triggers: the bridge lists the windows itself, stage after stage.
+    d = UiDevice(tops=[(0x20, "Program Manager", "Progman")], inside={0x30: [(0x31, "Cancel", "Button", 0, 0, 5, 5, 3, 0x30, 2)]}, old=True)
+    w = windows.Windows(d)
+
+    async def later():
+        await asyncio.sleep(0.4)
+        d.tops.insert(0, (0x30, "Open", "#32770"))
+    asyncio.get_event_loop().create_task(later())
+    r = await w.wait_for([{"kind": "window", "text": "OPEN", "cls": "#32770"}, {"kind": "control", "text": "cancel"}], 5)
+    assert (r["result"], r["stage"], r["hwnd"], r["title"], r["control"], r["how"]) == ("fired", 2, 0x30, "Open", 0x31, "polled")
+    r = await w.wait_for([{"kind": "window_gone", "text": "Program"}], 0.5)
+    assert (r["result"], r["stage"], r["how"]) == ("timeout", 0, "polled")
+    r = await w.wait_for([{"kind": "window_gone", "text": "No such"}], 0.5)
+    assert r["result"] == "fired"
+
+    # The device forgot the trigger (Windows left and came back): the same.
+    d = UiDevice(tops=[(0x30, "Open", "#32770")], silent=True)
+    w = windows.Windows(d)
+
+    async def forget():
+        await asyncio.sleep(0.1)
+        d.trig["state"] = 0
+    asyncio.get_event_loop().create_task(forget())
+    r = await w.wait_for([{"kind": "window", "text": "Open"}], 5)
+    assert (r["result"], r["how"]) == ("fired", "polled")
+
+
 # ---- the tools, on a machine whose agent says Windows is there ---------------------------
 
 @pytest_asyncio.fixture
