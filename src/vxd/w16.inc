@@ -267,6 +267,8 @@ TS_ARMED        equ     1
 TS_FIRED        equ     2
 TS_TIMEOUT      equ     3
 TICK_MS         equ     250             ; how often an armed trigger looks again by itself
+SOON_MS         equ     60              ; and how soon after the hook told of a window,
+SOON_LOOKS      equ     2               ; this many times
 EV_OFFERS        equ     80              ; how often an event is offered to the resident part
 BLK_EVT         equ     46              ; dword: the resident part's entry for events
 WH_CBT          equ     5               ; the hook told of windows made, shown, put in front, closed
@@ -290,6 +292,7 @@ hook_h          dd      0                       ; the shell hook's handle
 hook_cbaddr     dd      0                       ; hook_cb as a program sees it
 hook_calls      dd      0
 tm_handle       dd      0                       ; the time-out that is set, 0 = none
+tm2_handle      dd      0                       ; and the short one after the hook's word
 trig_t0         dd      0
 trig_ms         dd      0
 trig_hwnd       dd      0
@@ -310,6 +313,7 @@ trig_state      db      TS_NONE
 trig_n          db      0
 trig_stage      db      0                       ; stages met so far
 trig_check      db      0                       ; 1: look, at the next moment Windows may be called
+trig_again      db      0                       ; looks still to come after the hook's word
 ev_pending      db      0                       ; 1: an event waits for the resident part to fetch it
 ev_sent         db      0                       ; 1: the last one was fetched
 ev_tries        db      0

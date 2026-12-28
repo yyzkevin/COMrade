@@ -791,8 +791,6 @@ hook_cb proc near
         lea     esi, [eax+edx]                  ; [return:4][lParam:4][wParam:2][code:2]
         cmp     trig_state, TS_ARMED
         jne     hc_0
-        cmp     trig_check, 0
-        jne     hc_0
         movzx   ecx, word ptr [esi+10]
         cmp     ecx, 31
         ja      hc_0
@@ -800,6 +798,10 @@ hook_cb proc near
         shl     eax, cl
         test    eax, HOOK_LOOK
         jz      hc_0
+        mov     trig_again, SOON_LOOKS          ; a window made now shows a moment later: look then too
+        call    tm2_start
+        cmp     trig_check, 0
+        jne     hc_0
         mov     trig_check, 1
         push    esi
         mov     esi, offset ev_post
@@ -853,6 +855,42 @@ tm_start proc near
         pop     eax
 ts_ret: ret
 tm_start endp
+
+; SOON_MS after the hook told of a window, and once more after that: look.
+tm2_start proc near
+        cmp     tm2_handle, 0
+        jne     t2_ret
+        push    eax
+        push    edx
+        push    esi
+        mov     eax, SOON_MS
+        xor     edx, edx
+        mov     esi, offset tm2_proc
+        VxDcall VMM_Set_Global_Time_Out
+        mov     tm2_handle, esi
+        pop     esi
+        pop     edx
+        pop     eax
+t2_ret: ret
+tm2_start endp
+
+tm2_proc proc near
+        pushad
+        mov     tm2_handle, 0
+        cmp     trig_state, TS_ARMED
+        jne     t2_end
+        cmp     trig_again, 0
+        je      t2_end
+        dec     trig_again
+        mov     trig_check, 1
+        mov     esi, offset ev_post
+        call    sys_event
+        cmp     trig_again, 0
+        je      t2_end
+        call    tm2_start
+t2_end: popad
+        ret
+tm2_proc endp
 
 ; Every TICK_MS while there is something to watch: an armed trigger looks
 ; again or runs out of time, an event not yet fetched is offered again, a
@@ -1008,7 +1046,12 @@ wui_exit proc near
         jz      we_1
         VxDcall VMM_Cancel_Time_Out
         mov     tm_handle, 0
-we_1:   ret
+we_1:   mov     esi, tm2_handle
+        or      esi, esi
+        jz      we_2
+        VxDcall VMM_Cancel_Time_Out
+        mov     tm2_handle, 0
+we_2:   ret
 wui_exit endp
 
 _LTEXT  ends

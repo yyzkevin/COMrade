@@ -13,6 +13,8 @@ is changed. When Windows ends, the resident part answers for itself again.
 | The screen | text, by the agent | no | Windows' picture as GDI copies it; a DOS box from the display itself | Windows' picture as GDI copies it |
 | The keyboard | BIOS buffer, 8042 | no | typed into the VM that has it (VKD) | the same |
 | The mouse | no | no | to a pixel or by a distance, with its buttons, through `mouse_event` | the same |
+| Windows' windows | no | no | listed by USER: titles, classes, places; a dialog's controls with their text | the same |
+| A trigger | no | no | the device watches for a window, a control, and says so by itself | the same |
 
 **Where this stands.** What has run, all over a serial line at 115200:
 
@@ -69,6 +71,7 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
                                keys:   VKD_Force_Keys, into the VM with the keyboard
                                mouse:  USER's mouse_event, called in the system VM
                                screen: GDI copies it to a bitmap; the device reads the bits
+                               windows: USER lists them; a trigger watches them and tells unasked
                                files:  through Windows' file system      memory: by linear address
 ```
 
@@ -96,6 +99,24 @@ mode; in 386 enhanced mode Windows' serial driver then takes a COM1-COM4 link aw
   goes to whichever VM is running, so the resident handler, run in the DOS box, waited on it for ever with
   interrupts off: the keyboard and the link were gone. The device therefore leaves the port's eight registers
   untrapped itself, in every VM and in each new one (`open_port`, `vm_ports`).
+- **Windows' windows.** USER is asked what windows there are (`GetWindow` from the desktop's first child on,
+  `GetWindowText`, `GetClassName`, `GetWindowRect` and so on), at the same moment a picture is taken: a program's
+  own time. So the bridge can find a dialog by its title and a button by its text, and click the middle of the
+  place USER gives for it, without reading a picture (`WIN_UI`; `windows()` and `controls()` in windows.py).
+- **The trigger.** The bridge can leave a small table in the device: a few stages (a window with this in its
+  title is there; it is gone; a control with this text is in the window found) and a time limit (`WIN_TRIG`;
+  `wait_for()`). The device looks at Windows' windows itself: when a hook says a window was made, put in front
+  or closed, and four times a second anyway. The hook is Windows' own kind (`SetWindowsHookEx`, the one told of
+  every window), but its procedure is a callback into the device and its owner is USER's own module: there is
+  no program or library of COMRADE's in Windows. It only sets a flag and passes the call on; the looking is done
+  at the next moment a program may ask USER. The hook is there only while a trigger is armed.
+- **The event.** When the trigger fires or its time is up, the machine speaks first. The device cannot send: the
+  resident part has the link. So the device calls the resident part (a far call into V86 mode in the system VM,
+  when that VM may be interrupted; `win_event_stub`, isr.asm), which takes its core lock if it is free, asks the
+  device for the event and sends it as a frame with reqId 0. If the resident part is busy with a request just
+  then, it returns at once and the device calls again 250 ms later. The bridge keeps such frames in a queue
+  (`ConnectionManager.next_event`); `wait_for()` waits there, asks for the trigger's state only if nothing has
+  come for a while, and lists the windows itself if the device has no triggers or lost this one.
 - **HELLO** says how Windows stands: none, standard or enhanced, and the VMM's version once the device answers.
 
 ## Not done yet
