@@ -300,6 +300,9 @@ w16_last        db      0
 w16_in          db      0
 dbg_where       db      0                       ; 1 a picture, 2 a list, 3 the trigger's look
 nw_next         db      0
+hs_skipped      db      0                       ; (for finding faults) put in front while a look was under way,
+hs_unknown      db      0                       ; ... a window not kept, ... one that is not the stage's
+hs_nomatch      db      0
                 align   4
 nw_tab          db      NW_N*NW_SIZE dup (0)    ; the top-level windows made last (hook_see)
 hook_met        dd      0                       ; stages met in the hook itself

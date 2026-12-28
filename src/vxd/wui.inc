@@ -468,7 +468,26 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         mov     [edi+26], al
         mov     eax, wi_hwnd
         mov     [edi+27], ax
-        mov     eax, 29
+        mov     al, hs_skipped
+        mov     [edi+29], al
+        mov     al, hs_unknown
+        mov     [edi+30], al
+        mov     al, hs_nomatch
+        mov     [edi+31], al
+        push    edi
+        add     edi, 32
+        mov     esi, offset nw_tab
+        mov     ecx, NW_N
+dd_1:   mov     eax, [esi]
+        mov     [edi], eax
+        mov     eax, [esi+NW_T]
+        mov     [edi+4], eax
+        add     esi, NW_SIZE
+        add     edi, 8
+        dec     ecx
+        jnz     dd_1
+        pop     edi
+        mov     eax, 32+NW_N*8
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -952,7 +971,7 @@ hs_front:                                       ; wParam: the window about to be
         cmp     trig_state, TS_ARMED
         jne     hs_ret
         cmp     cap_busy, 0                     ; a look is under way: it will see for itself
-        jne     hs_ret
+        jne     hs_busy
         movzx   eax, trig_stage
         cmp     al, trig_n
         jae     hs_ret
@@ -964,7 +983,7 @@ hs_front:                                       ; wParam: the window about to be
         movzx   eax, word ptr [esi+8]
         call    nw_find                         ; EDI -> what was kept of it
         or      edi, edi
-        jz      hs_ret
+        jz      hs_none
         push    esi
         push    edi
         push    edx
@@ -1000,7 +1019,16 @@ hs_front:                                       ; wParam: the window about to be
         mov     trig_check, 1                   ; the stages after it, and the firing: at the next look
         mov     esi, offset ev_post
         call    sys_event
+        pop     esi
+        ret
 hf_no:  pop     esi
+        inc     hs_nomatch
+        ret
+hs_busy:
+        inc     hs_skipped
+        ret
+hs_none:
+        inc     hs_unknown
         ret
 hook_see endp
 
