@@ -180,7 +180,7 @@ wl_sync         db      0                       ; and was answered inside the as
 wl_mark         db      0                       ; (for finding faults) how far the last look got
                 align   4
 wl_crs          dd      0                       ; Windows 3.1: the program's registers, for a call
-wl_host         dd      0                       ; ... the program whose time is borrowed (a task)
+wl_task         dd      0                       ; ... the program whose time is borrowed (a task)
 wl_cb31         dd      0                       ; ... net_cb as a program sees it
 wl_askt         dd      0                       ; ... when its time was asked for
 wl_31           db      0                       ; this is Windows 3.1
@@ -508,7 +508,7 @@ p3_1:   call    wl_mem
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     esi, wl_host
+        mov     esi, wl_task
         or      esi, esi
         jz      p3_find
         wpushi  esi
@@ -534,9 +534,9 @@ p3_find:
         jnz     p3_got
 p3_cur: w16     F_GetCurrentTask
 p3_got: movzx   esi, ax
-        cmp     esi, wl_host
+        cmp     esi, wl_task
         je      p3_have
-        mov     wl_host, esi                    ; another program: what the old one had is gone with it
+        mov     wl_task, esi                    ; another program: what the old one had is gone with it
         mov     byte ptr wl_started, 0
         mov     wl_hinst, 0
         mov     wl_s, 0FFFFh
@@ -584,7 +584,7 @@ net_cb  proc near
         mov     wl_crs, ebp
         w16     F_GetCurrentTask                ; only in the program the sockets belong to
         movzx   eax, ax
-        cmp     eax, wl_host
+        cmp     eax, wl_task
         jne     nc_1
         call    wl_look
         mov     ebp, wl_crs
@@ -701,11 +701,11 @@ wl_ini31 proc near                              ; the strings are in place: read
         mov     esi, wl_lin
         add     esi, S3_OUT
         mov     byte ptr [esi+60], 0
-in_1:   cmp     byte ptr [esi], ' '
-        jne     in_2
+i3_1:   cmp     byte ptr [esi], ' '
+        jne     i3_2
         inc     esi
-        jmp     in_1
-in_2:   call    wl_dotted
+        jmp     i3_1
+i3_2:   call    wl_dotted
         ret
 wl_ini31 endp
 wl_server31 proc near
