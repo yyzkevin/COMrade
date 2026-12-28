@@ -18,9 +18,11 @@
 
 #include <dos.h>
 #include <string.h>
+#include <conio.h>
 #include "types.h"
 #include "net.h"
 #include "resident.h"
+#include "tsr.h"
 
 typedef uint8_t __far *FP;
 
@@ -30,6 +32,7 @@ extern "C" void     pkt_api( PKTREGS __far *r );
 extern "C" void     pkt_set_vec( unsigned off, unsigned seg );
 extern "C" void     pkt_set_ring( unsigned off, unsigned seg, unsigned size );
 extern "C" uint16_t __far *pkt_ring_state( void );   /* rx_w, rx_r, rx_used */
+extern "C" uint8_t __far *pkt_probe( void );          /* rx_probe, -, rx_imr:2, rx_isr:2 */
 extern "C" void __far *pkt_recv_ptr( void );
 
 /* ------------------------------------------------------------ constants */
@@ -806,6 +809,32 @@ int net_rx_pending( void )
   return rxs && rx_peek( &off ) != RX_NONE;
 }
 
+/* Which interrupt line is the card on?  Few packet drivers say (net_irq_vec),
+   but a frame's arrival shows it (netisr.asm, rcv_look): the one line in
+   service then, or the one line masked then and not now.  With it the core is
+   run behind the card's own interrupt, and a request is answered when it
+   comes instead of at the next timer tick.  Unclear (two lines, none): the
+   next frame is looked at.  Not while Windows runs: a vector written inside
+   one virtual machine is that machine's alone. */
+static uint8_t __far *nicp;
+
+static void nic_find( void )
+{
+  uint16_t imr, isr, d;
+  uint8_t irq = 0;
+  if ( win_blk.mode ) return;
+  imr = *(uint16_t __far *)( nicp + 2 );
+  isr = *(uint16_t __far *)( nicp + 4 ) & 0xFFFBu;          /* without the cascade */
+  if ( isr && !( isr & 3 ) ) d = isr;
+  else d = imr & ~( (uint16_t)inp( 0x21 ) | ( (uint16_t)inp( 0xA1 ) << 8 ) ) & 0xFFF8u;
+  if ( !d || ( d & ( d - 1 ) ) ) { *nicp = 1; return; }
+  while ( !( d & 1 ) ) { d >>= 1; irq++; }
+  *nicp = 0;
+  core_nic_hook( ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 ) );
+}
+
+void net_irq_known( void ) { *nicp = 0; }
+
 void net_poll( void )
 {
   uint32_t now;
@@ -819,6 +848,7 @@ void net_poll( void )
     }
     rx_free( off, len );
   }
+  if ( *nicp == 2 ) nic_find( );
   now = now_ticks( );
   if ( dh_state != D_STATIC ) dhcp_tick( now );
   dns_tick( now );
@@ -880,6 +910,7 @@ static void release_type( uint16_t h )
 
 int net_open( const net_cfg *c, const net_mem *m )
 {
+  nicp = pkt_probe( );
   PKTREGS r;
   uint8_t n;
   cfg = *c;

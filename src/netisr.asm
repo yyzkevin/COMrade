@@ -54,6 +54,12 @@ rx_off          dw      0               ; the ring (far)
 rx_seg          dw      0
 rx_size         dw      0               ; even
 rx_drops        dw      0
+; Finding the card's interrupt line (net.cpp, nic_find): while rx_probe is set,
+; each frame leaves what the interrupt controllers showed as it came in.
+rx_probe        db      1               ; 1 wanted, 2 a sample is here, 0 no more
+                db      0
+rx_imr          dw      0               ; the mask registers (lines 0..7 low, 8..15 high)
+rx_isr          dw      0               ; the in-service registers
 
 ;-----------------------------------------------------------------------
 ; Receive upcall.  Preserves everything but ES:DI (AX=0 return) and AX.
@@ -61,6 +67,9 @@ rx_drops        dw      0
 pkt_recv_       proc    far
         or      ax, ax
         jnz     rcv_done
+        cmp     cs:rx_probe, 0
+        jne     rcv_look
+rcv_known:
         cmp     cx, RX_MAXFRAME         ; AX=0: CX = frame length
         ja      rcv_drop
         push    bx
@@ -134,6 +143,33 @@ rcv_done:                               ; AX=1: the frame is in
         pop     es
         ret
 pkt_recv_       endp
+
+; The upcall runs inside the packet driver's interrupt handler, so the card's
+; line shows in the controllers now: in service (a driver that sends its EOI
+; afterwards) or masked off (one that masks its line, sends the EOI and takes
+; the frame with interrupts on, as Crynwr's do).  AX = 0 again on return.
+rcv_look:
+        in      al, 0A1h
+        mov     ah, al
+        in      al, 21h
+        mov     cs:rx_imr, ax
+        mov     al, 0Bh                 ; OCW3: read the in-service register
+        out     0A0h, al
+        jmp     short $+2
+        in      al, 0A0h
+        mov     ah, al
+        mov     al, 0Bh
+        out     20h, al
+        jmp     short $+2
+        in      al, 20h
+        mov     cs:rx_isr, ax
+        mov     al, 0Ah                 ; and back to the request register, as after power-on
+        out     0A0h, al
+        jmp     short $+2
+        out     20h, al
+        mov     cs:rx_probe, 2
+        xor     ax, ax
+        jmp     rcv_known
 
 ;-----------------------------------------------------------------------
 ; void pkt_api( PKTREGS __far *r )   (watcall: DX:AX = r)
@@ -226,6 +262,13 @@ pkt_recv_ptr_   proc    far
         mov     ax, offset pkt_recv_
         ret
 pkt_recv_ptr_   endp
+
+        public  pkt_probe_              ; uint8_t __far *: rx_probe, -, rx_imr, rx_isr
+pkt_probe_      proc    far
+        mov     dx, cs
+        mov     ax, offset rx_probe
+        ret
+pkt_probe_      endp
 
         public  pkt_drops_              ; unsigned pkt_drops(void)
 pkt_drops_      proc    far

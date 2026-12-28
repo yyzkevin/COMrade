@@ -214,8 +214,9 @@ static void flags_set( unsigned f );
 
 /* The network card's own interrupt.  The timer alone would answer a frame at
    the next tick, up to 55 ms late; behind the packet driver's handler (which
-   takes the frame and sends the EOI) the core runs at once.  Hooked before
-   going resident, when the packet driver names its vector (net_irq_vec). */
+   takes the frame and sends the EOI) the core runs at once.  Hooked when the
+   vector is known: the driver names it (net_irq_vec) or a frame shows it
+   (net.cpp, nic_find).  A direct write: this runs where DOS can't be called. */
 static INTVEC  oldNic = 0;
 static uint8_t nicVec = 0;
 static tsr_ctl __far *g_tc = 0;
@@ -240,12 +241,17 @@ static void nic_ctl_fill( void )
 
 void core_nic_hook( uint8_t vec )
 {
+  INTVEC __far *v = (INTVEC __far *)MK_FP( 0, 4 * vec );
+  unsigned f;
   if ( nicVec || !vec ) return;
-  oldNic = _dos_getvect( vec );
-  if ( !oldNic ) return;
-  nicVec = vec;
-  _dos_setvect( vec, (INTVEC)nic_isr );
-  nic_ctl_fill( );
+  f = flags_cli( );
+  oldNic = *v;
+  if ( oldNic ) {                                /* (nothing on that vector: not the card's after all) */
+    nicVec = vec;
+    *v = (INTVEC)nic_isr;
+    nic_ctl_fill( );
+  }
+  flags_set( f );
 }
 
 void timer_ctl_fill( tsr_ctl __far *c )
