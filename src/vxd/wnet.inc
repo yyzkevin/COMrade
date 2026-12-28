@@ -2074,27 +2074,27 @@ do_net  proc near
         xor     ebp, ebp                        ; EBP = the answer's first byte
         mov     esi, blk_lin
         or      esi, esi
-        jz      dn_bad
+        jz      nq_bad
         mov     ebx, sys_vm
         add     esi, [ebx+CB_High_Linear]       ; ESI -> the resident part's block
         or      ecx, ecx
-        jz      dn_say
+        jz      nq_say
         mov     al, [edx]
         or      al, al
-        jz      dn_say
+        jz      nq_say
         cmp     al, 2
-        je      dn_stop
+        je      nq_stop
         cmp     al, 1
-        jne     dn_bad
+        jne     nq_bad
         ; --- begin
         cmp     ecx, 2
-        jb      dn_bad
+        jb      nq_bad
         cmp     byte ptr wl_shutq, 0
-        jne     dn_have
+        jne     nq_have
         cmp     byte ptr wl_mode, 0
-        jne     dn_have
+        jne     nq_have
         cmp     byte ptr wl_savedok, 0          ; what the command line said is kept, once
-        jne     dn_1
+        jne     nq_1
         push    esi
         push    edi
         push    ecx
@@ -2109,17 +2109,17 @@ do_net  proc near
         mov     byte ptr wl_saved+BLK_NSTATE-BLK_NFIRST, 0
         mov     byte ptr wl_saved+BLK_NRT-BLK_NFIRST, 0
         mov     byte ptr wl_savedok, 1
-dn_1:   mov     al, [edx+1]
+nq_1:   mov     al, [edx+1]
         or      al, al
-        jnz     dn_new
+        jnz     nq_new
         call    wl_unrt                         ; as the command line said
         cmp     byte ptr [esi+BLK_NET], 0
-        je      dn_nothing
-        jmp     dn_go
-dn_new: cmp     al, 2
-        ja      dn_bad
+        je      nq_nothing
+        jmp     nq_go
+nq_new: cmp     al, 2
+        ja      nq_bad
         cmp     ecx, 9
-        jb      dn_bad
+        jb      nq_bad
         push    edi
         push    ecx
         lea     edi, [esi+BLK_NFIRST]
@@ -2137,10 +2137,10 @@ dn_new: cmp     al, 2
         mov     [esi+BLK_NPEER], eax
         movzx   eax, byte ptr [edx+8]           ; the pairing code
         cmp     eax, 11
-        ja      dn_undo
+        ja      nq_undo
         lea     ebx, [eax+10]
         cmp     ebx, ecx
-        ja      dn_undo
+        ja      nq_undo
         push    esi
         push    edi
         push    ecx
@@ -2153,12 +2153,12 @@ dn_new: cmp     al, 2
         pop     esi
         movzx   eax, byte ptr [edx+ebx-1]       ; the peer's name
         cmp     eax, 47
-        ja      dn_undo
+        ja      nq_undo
         push    eax
         add     eax, ebx
         cmp     eax, ecx
         pop     eax
-        ja      dn_undo
+        ja      nq_undo
         push    esi
         push    edi
         push    ecx
@@ -2170,16 +2170,16 @@ dn_new: cmp     al, 2
         pop     edi
         pop     esi
         cmp     byte ptr [esi+BLK_NET], 2       ; connect: to whom?
-        jne     dn_2
+        jne     nq_2
         cmp     dword ptr [esi+BLK_NPEER], 0
-        jne     dn_2
+        jne     nq_2
         cmp     byte ptr [esi+BLK_NHOST], 0
-        je      dn_undo
-dn_2:   cmp     word ptr [esi+BLK_NPORT], 0
-        je      dn_undo
+        je      nq_undo
+nq_2:   cmp     word ptr [esi+BLK_NPORT], 0
+        je      nq_undo
         mov     byte ptr [esi+BLK_NRT], 1
         mov     byte ptr wl_rt, 1
-dn_go:  mov     al, [esi+BLK_NET]
+nq_go:  mov     al, [esi+BLK_NET]
         mov     byte ptr wl_mode, al
         mov     ax, [esi+BLK_NPORT]
         mov     wl_port, ax
@@ -2188,46 +2188,46 @@ dn_go:  mov     al, [esi+BLK_NET]
         mov     word ptr [esi+BLK_NERR], 0
         mov     byte ptr wl_31, 0
         cmp     vmm_ver, 0400h
-        jae     dn_3
+        jae     nq_3
         mov     byte ptr wl_31, 1
-dn_3:   mov     byte ptr wl_ending, 0
+nq_3:   mov     byte ptr wl_ending, 0
         mov     byte ptr wl_st, WL_LOAD
         mov     byte ptr [esi+BLK_NSTATE], WNS_WAIT
         mov     eax, 100
         call    wl_arm
-        jmp     dn_say
-dn_undo:
+        jmp     nq_say
+nq_undo:
         call    wl_unrt
         mov     byte ptr [esi+BLK_NSTATE], 0
         cmp     byte ptr [esi+BLK_NET], 0
-        je      dn_bad
+        je      nq_bad
         mov     byte ptr [esi+BLK_NSTATE], WNS_STOPPED
-        jmp     dn_bad
+        jmp     nq_bad
         ; --- end
-dn_stop:
+nq_stop:
         cmp     byte ptr wl_mode, 0
-        je      dn_none
+        je      nq_none
         mov     byte ptr wl_shutq, 1
         cmp     byte ptr wl_st, WL_OFF          ; (nothing to close: off at once)
-        jne     dn_s1
+        jne     nq_s1
         mov     byte ptr wl_shutq, 0
         mov     byte ptr wl_mode, 0
         call    wl_unrt
-        jmp     dn_say
-dn_s1:  mov     eax, 20
+        jmp     nq_say
+nq_s1:  mov     eax, 20
         call    wl_arm
-        jmp     dn_say
-dn_none:
+        jmp     nq_say
+nq_none:
         mov     ebp, NR_NONE
-        jmp     dn_say
-dn_nothing:
+        jmp     nq_say
+nq_nothing:
         mov     ebp, NR_NOTHING
-        jmp     dn_say
-dn_have:
+        jmp     nq_say
+nq_have:
         mov     ebp, NR_HAVE
-        jmp     dn_say
-dn_bad: mov     ebp, NR_BAD
-dn_say: mov     eax, ebp
+        jmp     nq_say
+nq_bad: mov     ebp, NR_BAD
+nq_say: mov     eax, ebp
         mov     [edi], al
         xor     eax, eax
         mov     [edi+1], eax
@@ -2235,17 +2235,17 @@ dn_say: mov     eax, ebp
         mov     [edi+9], eax
         mov     [edi+12], eax
         or      esi, esi
-        jz      dn_ret
+        jz      nq_ret
         cmp     blk_lin, 0
-        je      dn_ret
+        je      nq_ret
         mov     al, 2
         cmp     byte ptr [esi+BLK_NRT], 0
-        jne     dn_h
+        jne     nq_h
         mov     al, 1
         cmp     byte ptr [esi+BLK_NET], 0
-        jne     dn_h
+        jne     nq_h
         xor     al, al
-dn_h:   mov     [edi+1], al
+nq_h:   mov     [edi+1], al
         mov     al, [esi+BLK_NET]
         mov     [edi+2], al
         mov     al, [esi+BLK_NSTATE]
@@ -2258,7 +2258,7 @@ dn_h:   mov     [edi+1], al
         mov     [edi+10], ax
         mov     eax, [esi+BLK_NPEER]
         mov     [edi+12], eax
-dn_ret: mov     eax, 16
+nq_ret: mov     eax, 16
         pop     ebp
         pop     ebx
         pop     esi
