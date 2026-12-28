@@ -22,7 +22,8 @@
 ;      the device posts a WM_TIMER message to the running program whose
 ;      "timer procedure" is a callback into this device (tick_cb): Windows
 ;      calls it when that program takes its next message.  In Windows 95 the
-;      system offers the same moment itself ("application time").
+;      system offers the same moment itself ("application time").  USER's
+;      calls about windows (wui.inc) wait for that moment too.
 
 ; --- services (see vmm.inc for the form)
 VMM_Allocate_PM_Call_Back   equ 0001000Ch   ; EDX = ref, ESI = proc -> EAX = sel:off, CF = failed
@@ -82,7 +83,24 @@ F_GetSystemPaletteEntries equ 16
 F_CreatePalette         equ 17
 F_SelectPalette         equ 18
 F_RealizePalette        equ 19
-F_COUNT                 equ 20
+F_SetWindowsHookEx      equ 20          ; from here on: for wui.inc, and not needed
+F_UnhookWindowsHookEx   equ 21          ; for the mouse and the screen (an entry that
+F_CallNextHookEx        equ 22          ; is not there only switches wui.inc off)
+F_GetWindowText         equ 23
+F_GetClassName          equ 24
+F_GetWindowRect         equ 25
+F_IsWindowVisible       equ 26
+F_IsWindowEnabled       equ 27
+F_GetActiveWindow       equ 28
+F_GetDlgCtrlID          equ 29
+F_GetDesktopWindow      equ 30
+F_GetWindow             equ 31
+F_GetParent             equ 32
+F_IsWindow              equ 33
+F_GetForegroundWindow   equ 34          ; Windows 95 only
+F_COUNT                 equ 35
+F_UI_FIRST              equ F_GetWindowText
+F_UI_LAST               equ F_IsWindow
 
 WM_TIMER        equ 0113h
 TICK_ID         equ 0C0DEh          ; our message's wParam
@@ -119,7 +137,7 @@ mod_name        db      6, 'KERNEL', 0, 0       ; 9 bytes each: length, name
 mod_base        dd      MOD_COUNT dup (0)
 mod_lim         dd      MOD_COUNT dup (0)
 
-fn_tab          label   byte                    ; module, 0, ordinal:2, offset:2, selector:2
+fn_tab          label   byte                    ; module, 1 = may be missing, ordinal:2, offset:2, selector:2
                 db      MOD_KERNEL, 0
                 dw      36, 0, 0                ; GetCurrentTask
                 db      MOD_KERNEL, 0
@@ -160,6 +178,36 @@ fn_tab          label   byte                    ; module, 0, ordinal:2, offset:2
                 dw      282, 0, 0               ; SelectPalette
                 db      MOD_USER, 0
                 dw      283, 0, 0               ; RealizePalette
+                db      MOD_USER, 1
+                dw      291, 0, 0               ; SetWindowsHookEx
+                db      MOD_USER, 1
+                dw      292, 0, 0               ; UnhookWindowsHookEx
+                db      MOD_USER, 1
+                dw      293, 0, 0               ; CallNextHookEx
+                db      MOD_USER, 1
+                dw      36, 0, 0                ; GetWindowText
+                db      MOD_USER, 1
+                dw      58, 0, 0                ; GetClassName
+                db      MOD_USER, 1
+                dw      32, 0, 0                ; GetWindowRect
+                db      MOD_USER, 1
+                dw      49, 0, 0                ; IsWindowVisible
+                db      MOD_USER, 1
+                dw      35, 0, 0                ; IsWindowEnabled
+                db      MOD_USER, 1
+                dw      60, 0, 0                ; GetActiveWindow
+                db      MOD_USER, 1
+                dw      277, 0, 0               ; GetDlgCtrlID
+                db      MOD_USER, 1
+                dw      286, 0, 0               ; GetDesktopWindow
+                db      MOD_USER, 1
+                dw      262, 0, 0               ; GetWindow
+                db      MOD_USER, 1
+                dw      46, 0, 0                ; GetParent
+                db      MOD_USER, 1
+                dw      47, 0, 0                ; IsWindow
+                db      MOD_USER, 1
+                dw      608, 0, 0               ; GetForegroundWindow
 
 w16_ready       db      0                       ; 1: every entry above is found
 w16_err         db      0                       ; where finding them stopped (for WIN_GRAB 9)
@@ -169,7 +217,7 @@ mouse_tail      db      0
 grab_state      db      GS_NONE
 grab_bits       db      0
 grab_err        db      0                       ; how far the last picture got
-cap_busy        db      0                       ; 1: a picture is being taken right now
+cap_busy        db      0                       ; 1: Windows' calls are being made right now (safe_work)
                 align   4
 pte_buf         dd      18 dup (0)
 mouse_q         dw      MQ_COUNT*3 dup (0)      ; flags, x, y
@@ -197,6 +245,72 @@ cap_opal        dd      0
 cap_gdc         dd      0                       ; the context GetDIBits is given
 cap_usage       dd      0                       ; and how it is to give colours
 vf_answers      dd      0
+mod_sel         dd      MOD_COUNT dup (0)       ; each module table's selector
+safe_t          dd      0                       ; when a program's own time was asked for, 0 = not
+
+; --- wui.inc: Windows' windows, the trigger, the event
+T_OFF           equ     0               ; in the buffer GDI is given too (cap_buf): a window's text,
+C_OFF           equ     100h            ; its class,
+R_OFF           equ     200h            ; its place
+T_MAX           equ     100
+C_MAX           equ     40
+UI_ROOM         equ     24000           ; bytes of list kept
+UI_REC          equ     160             ; the most one window takes there
+TR_MAX          equ     8               ; stages a trigger can have
+TR_TEXT         equ     64
+TR_CLS          equ     32
+TR_SIZE         equ     100             ; [kind][len][text 64][len][class 32]
+TR_T            equ     1
+TR_C            equ     66
+TS_NONE         equ     0
+TS_ARMED        equ     1
+TS_FIRED        equ     2
+TS_TIMEOUT      equ     3
+TICK_MS         equ     250             ; how often an armed trigger looks again by itself
+EV_TRIES        equ     80              ; how often an event is offered to the resident part
+BLK_EVT         equ     46              ; dword: the resident part's entry for events
+WH_SHELL        equ     10
+HOOK_ARGS       equ     8               ; a hook procedure's arguments, in bytes
+CR_ESP          equ     30h
+CR_SS           equ     34h
+
+ui_buf          dd      0                       ; the list
+ui_bytes        dd      0
+ui_count        dd      0
+ui_root         dd      0                       ; what 1: the window whose inside is listed
+ui_active       dd      0
+wi_hwnd         dd      0                       ; the window being looked at
+wi_tlen         dd      0
+wi_clen         dd      0
+wi_guard        dd      0
+wk_root         dd      0
+hook_h          dd      0                       ; the shell hook's handle
+hook_cbaddr     dd      0                       ; hook_cb as a program sees it
+hook_calls      dd      0
+tm_handle       dd      0                       ; the time-out that is set, 0 = none
+trig_t0         dd      0
+trig_ms         dd      0
+trig_hwnd       dd      0
+trig_ctl        dd      0
+trig_elapsed    dd      0
+trig_tlen       dd      0
+ev_len          dd      0
+ui_state        db      GS_NONE
+ui_err          db      0
+ui_what         db      0
+ui_trunc        db      0
+hook_bad        db      0                       ; 1: Windows would not take the hook
+trig_state      db      TS_NONE
+trig_n          db      0
+trig_stage      db      0                       ; stages met so far
+trig_check      db      0                       ; 1: look, at the next moment Windows may be called
+ev_pending      db      0                       ; 1: an event waits for the resident part to fetch it
+ev_sent         db      0                       ; 1: the last one was fetched
+ev_tries        db      0
+                align   4
+trig_tab        db      TR_MAX*TR_SIZE dup (0)
+trig_title      db      T_MAX+4 dup (0)
+ev_buf          db      T_MAX+20 dup (0)
 
 _LDATA  ends
 
@@ -299,6 +413,7 @@ wf_mod: imul    esi, edx, 9
         pop     ecx
         jne     wf_modn
         mov     mod_base[edx*4], eax
+        mov     mod_sel[edx*4], edi
         mov     mod_lim[edx*4], ecx
 wf_modn:
         inc     edx
@@ -319,8 +434,12 @@ wf_fn:  movzx   edx, byte ptr [esi]
         mov     edx, mod_lim[edx*4]
         movzx   ebx, word ptr [esi+2]
         call    ne_entry
-        jc      wf_fail
-        mov     [esi+4], ax
+        jnc     wf_got
+        cmp     byte ptr [esi+1], 1
+        jne     wf_fail
+        xor     eax, eax
+        xor     edx, edx
+wf_got: mov     [esi+4], ax
         mov     [esi+6], dx
         add     esi, 8
         inc     w16_err                         ; 3 + the entry's number, if it stops
@@ -669,11 +788,17 @@ do_grab endp
 ; The event after WIN_GRAB [0]: ask for a moment when GDI may be called.
 ; EBX = the system VM, EBP = its registers.
 ev_post proc near
-        cmp     grab_state, GS_COMING
-        jne     ep_ret
+        call    jobs_any
+        jz      ep_ret
         cmp     cap_busy, 0
         jne     ep_ret
-        mov     grab_err, 1
+        VxDcall VMM_Get_System_Time             ; asked already, and not long ago: it will come
+        mov     ecx, safe_t
+        jecxz   ep_0
+        sub     eax, ecx
+        cmp     eax, 1500
+        jb      ep_ret
+ep_0:   mov     grab_err, 1
         call    w16_ok
         jc      ep_fail
         cmp     vmm_ver, 0400h
@@ -712,6 +837,9 @@ ep_2:   VxDcall VMM_End_Nest_Exec
         or      esi, esi
         jz      ep_fail
         mov     grab_err, 5                     ; posted; tick_cb goes on from here
+ep_ok:  VxDcall VMM_Get_System_Time
+        or      eax, 1
+        mov     safe_t, eax
 ep_ret: ret
 ep_95:  mov     grab_err, 6
         push    0
@@ -723,25 +851,75 @@ ep_95:  mov     grab_err, 6
         or      eax, eax
         jz      ep_fail
         mov     grab_err, 7
-        ret
-ep_fail:
+        jmp     ep_ok
+ep_fail:                                        ; no such moment to be had
+        cmp     grab_state, GS_COMING
+        jne     ep_f1
         mov     grab_state, GS_FAILED
-        ret
+ep_f1:  cmp     byte ptr ui_state, GS_COMING
+        jne     ep_f2
+        mov     byte ptr ui_state, GS_FAILED
+        mov     byte ptr ui_err, 1
+ep_f2:  ret
 ev_post endp
+
+; Zero flag clear if something waits for a program's own time.
+jobs_any proc near
+        cmp     grab_state, GS_COMING
+        je      ja_yes
+        cmp     byte ptr ui_state, GS_COMING
+        je      ja_yes
+        cmp     byte ptr trig_state, TS_ARMED
+        jne     ja_1
+        cmp     byte ptr trig_check, 0
+        jne     ja_yes
+        cmp     dword ptr hook_h, 0             ; armed: the hook is to be there
+        jne     ja_no
+        cmp     byte ptr hook_bad, 0
+        jne     ja_no
+        jmp     ja_yes
+ja_1:   cmp     dword ptr hook_h, 0             ; not armed: and gone
+        jne     ja_yes
+ja_no:  xor     eax, eax                        ; ZF set
+        ret
+ja_yes: or      eax, -1                         ; ZF clear
+        ret
+jobs_any endp
+
+; What waits for a program's own time.  Inside nested execution.  EBX = the
+; VM, EBP = its registers.  One at a time: a call of Windows' can let another
+; program run, and that one can bring us here again.
+safe_work proc near
+        cmp     cap_busy, 0
+        jne     sw_ret
+        mov     cap_busy, 1
+        cmp     grab_state, GS_COMING
+        jne     sw_1
+        call    capture
+sw_1:   cmp     byte ptr ui_state, GS_COMING
+        jne     sw_2
+        call    ui_list
+sw_2:   call    trig_work
+        mov     cap_busy, 0
+        call    jobs_any                        ; asked for meanwhile: once more
+        jz      sw_ret
+        mov     esi, offset ev_post
+        call    sys_event
+sw_ret: ret
+safe_work endp
 
 ; Windows 3.1: the program that got our WM_TIMER message is between two
 ; messages and "calls its timer procedure", which is this.  EBX = the VM,
 ; EBP = its registers.  Returns to it as a timer procedure does.
 tick_cb proc near
-        cmp     grab_state, GS_COMING
-        jne     tc_ret
+        mov     safe_t, 0
+        call    jobs_any
+        jz      tc_ret
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     cap_busy, 1
-        call    capture
-        mov     cap_busy, 0
+        call    safe_work
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
@@ -757,17 +935,16 @@ appy_cb proc near
         push    esi
         push    edi
         push    ebp
-        cmp     grab_state, GS_COMING
-        jne     ac_ret
+        mov     safe_t, 0
+        call    jobs_any
+        jz      ac_ret
         VxDcall VMM_Get_Cur_VM_Handle
         mov     ebp, [ebx+CB_Client_Pointer]
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        mov     cap_busy, 1
-        call    capture
-        mov     cap_busy, 0
+        call    safe_work
         VxDcall VMM_End_Nest_Exec
         mov     esi, esp
         VxDcall VMM_Restore_Client_State

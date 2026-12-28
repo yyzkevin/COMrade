@@ -408,6 +408,14 @@ static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
   return 1;
 }
 
+/* The device has an event: ask it for the payload (it answers OP_WIN_EVENT
+   with the event's frame type) and send that with reqId 0, on the link the
+   last request came in on.  With the core lock held (serial.cpp, win_event). */
+void resident_event( void )
+{
+  vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
+}
+
 /* One request.  While Windows runs with COMRADE's device in it, the device
    answers (vxd_pass): files, memory and the Windows requests are its work
    there, and this copy only carries the bytes.  Whatever it leaves alone, and

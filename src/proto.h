@@ -62,6 +62,15 @@
                                     bottom row first, packed as WIN_VMEM's */
 #define OP_WIN_PEEK     0x27     /* [linear address:4][len:2] -> memory as Windows' system VM sees it */
 #define OP_WIN_POKE     0x28     /* [linear address:4][bytes] */
+#define OP_WIN_UI       0x29     /* Windows' windows, as USER lists them: [0][what:1][window:2] make the list
+                                    (what 0: the top-level windows, 1: every window inside that one), [1] its
+                                    state, [2][offset:4][len:2] its bytes: see doc/PROTOCOL.md */
+#define OP_WIN_TRIG     0x2A     /* a trigger: [0][timeout ms:4][stages:1]{[kind:1][len:1][text][len:1][class]}
+                                    arm (kind 1 a window is there, 2 it is gone, 3 a control in the window
+                                    found), [1] its state, [2] disarm.  When it fires or runs out of time the
+                                    device says so by itself: a WIN_EVENT frame with reqId 0 */
+#define OP_WIN_EVENT    0x2F     /* never sent by the host: the resident part asks the device with it for the
+                                    event the device said it has (resident_event) */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81
@@ -89,6 +98,10 @@
 #define OP_WIN_GRAB_OK  0xA6
 #define OP_WIN_PEEK_OK  0xA7
 #define OP_WIN_POKE_OK  0xA8
+#define OP_WIN_UI_OK    0xA9
+#define OP_WIN_TRIG_OK  0xAA
+#define OP_WIN_EVENT_IS 0xAF     /* unasked (reqId 0): [1 a trigger][1 fired, 2 out of time][stage reached]
+                                    [stages][window:2][control:2][ms since armed:4][len:1][the window's title] */
 
 /* status codes */
 #define ST_OK            0

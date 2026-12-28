@@ -28,6 +28,7 @@ void     resident_set_net_inbuf( uint8_t __far *p, unsigned size );
 extern volatile uint8_t g_core_busy;
 void core_service( void );
 void resident_idle( void );            /* a deferred file op (lock held) */
+void resident_event( void );           /* fetch the Windows device's event and send it (lock held) */
 
 /* serial.cpp: BIOS ticks counted by our timer hook (network mode only). */
 uint32_t core_ticks( void );

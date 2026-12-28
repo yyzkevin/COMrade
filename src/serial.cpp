@@ -159,6 +159,24 @@ static void __interrupt __far uart_isr( void )
   }
 }
 
+/* The Windows device's call: an event to send.  Not an interrupt: the device
+   runs this in the system VM when that VM may be interrupted.  Same rule as
+   the interrupt handlers: only with the core lock, on the private stack. */
+static void __far event_service( void )
+{
+  resident_event( );
+  core_service( );                               /* releases the lock */
+}
+
+void __far __loadds win_event( void )
+{
+  _disable( );
+  if ( g_core_busy ) { _enable( ); return; }
+  g_core_busy = 1;
+  g_fn = event_service;
+  pump_priv( );
+}
+
 /* ---------------------------------------------------------- timer (network)
 
    In network mode the stack is driven from the timer: after the BIOS has had

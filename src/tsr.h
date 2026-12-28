@@ -61,6 +61,7 @@ typedef struct {
   uint8_t   rsv;
   uint16_t  uartBase;                  /* the serial link's UART, 0: none */
   uint32_t  note;                      /* the device's notes on freeing that port (comvxd.asm, free_port) */
+  void ( __far *evt )( void );         /* the device calls this when it has an event to send (win_event) */
 } win_blk_t;
 #pragma pack( pop )
 #ifdef __cplusplus

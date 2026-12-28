@@ -132,6 +132,8 @@ win_mode        db      0               ; +38 0 no Windows, 1 standard mode, 2 3
 win_uart        dw      0               ; +40 the serial link's UART (0: none), for the device:
                                         ;     Windows has to leave that port to us
 win_note        dd      0               ; +42 the device's notes on how that went (comvxd.asm)
+win_evt         dd      0               ; +46 where the device calls us when it has something to say
+                                        ;     unasked (win_event, serial.cpp); 0: nowhere
 
         public  int2f_stub_
 int2f_stub_     proc    far
