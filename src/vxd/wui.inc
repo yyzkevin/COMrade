@@ -449,7 +449,9 @@ dt_dbg: mov     byte ptr [edi], ST_OK           ; [9] -> for finding faults
         mov     [edi+11], eax
         mov     eax, trig_looks
         mov     [edi+15], eax
-        mov     eax, 19
+        mov     eax, hook_met
+        mov     [edi+19], eax
+        mov     eax, 23
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -704,7 +706,13 @@ match_cur proc near
         wpushw  wi_hwnd
         w16     F_IsWindowVisible
         or      ax, ax
-        jz      mc_no
+        jnz     match_text
+        stc
+        ret
+match_cur endp
+
+; The same without asking whether it shows.
+match_text proc near
         call    win_text
         push    esi
         movzx   edx, byte ptr [esi+TR_T]
@@ -729,7 +737,7 @@ mc_yes: clc
         ret
 mc_no:  stc
         ret
-match_cur endp
+match_text endp
 
 ;----------------------------------------------------------------------
 ; The hook.
@@ -810,10 +818,13 @@ hook_cb proc near
 hc_0:   xor     ecx, ecx
         cmp     hook_h, 0
         je      hc_ret
+        mov     hook_args, esi
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
+        call    hook_see
+        mov     esi, hook_args
         wpushw  hook_h+2                        ; CallNextHookEx(hook, code, wParam, lParam)
         wpushw  hook_h
         wpushw  [esi+10]
@@ -835,6 +846,54 @@ hc_ret: mov     [ebp+CR_EAX], cx
         VxDcall VMM_Simulate_Far_Ret_N
         ret
 hook_cb endp
+
+; In the hook, a window being put in front (which Windows tells before it
+; shows): if the stage waited for is a window's, and this is one, the stage
+; is met here and now.  A dialog that is closed again the moment it opens
+; is gone before any look.  Inside nested execution.
+hook_see proc near
+        cmp     trig_state, TS_ARMED
+        jne     hs_ret
+        mov     esi, hook_args
+        cmp     word ptr [esi+10], 5            ; "about to be the active window"
+        jne     hs_ret
+        cmp     cap_busy, 0                     ; a look is under way: it will see for itself
+        jne     hs_ret
+        movzx   eax, trig_stage
+        cmp     al, trig_n
+        jae     hs_ret
+        imul    eax, eax, TR_SIZE
+        add     eax, offset trig_tab
+        cmp     byte ptr [eax], 1
+        jne     hs_ret
+        call    ui_have
+        jc      hs_ret
+        mov     cap_busy, 1
+        movzx   ecx, word ptr [esi+8]           ; wParam: the window
+        mov     wi_hwnd, ecx
+        mov     esi, eax                        ; ESI -> the stage
+        call    cap_buf
+        jc      hs_end
+        call    match_text
+        jc      hs_end
+        mov     eax, wi_hwnd
+        mov     trig_hwnd, eax
+        mov     trig_ctl, 0
+        mov     ecx, wi_tlen
+        mov     trig_tlen, ecx
+        mov     esi, cap_lin
+        add     esi, T_OFF
+        mov     edi, offset trig_title
+        cld
+        rep     movsb
+        inc     trig_stage
+        inc     hook_met
+        mov     trig_check, 1                   ; the stages after it, and the firing: at the next look
+hs_end: mov     cap_busy, 0
+        mov     esi, offset ev_post
+        call    sys_event
+hs_ret: ret
+hook_see endp
 
 ;----------------------------------------------------------------------
 ; Time.
