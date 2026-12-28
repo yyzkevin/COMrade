@@ -29,6 +29,14 @@
 
 static UNICODE_STRING g_nt, g_dos;
 
+/* MmGetPhysicalAddress returns a PHYSICAL_ADDRESS, a 64-bit structure.  The
+   kernel (Microsoft's compiler) hands that back in EDX:EAX; Open Watcom
+   expects a structure back through a hidden pointer it pushes as one more
+   argument, so calling it by the DDK's own prototype unbalances the stack
+   and asks about the wrong address - Windows 2000 stopped on the first
+   WIN_PEEK.  Called as returning a 64-bit integer, both agree. */
+typedef ULONGLONG ( NTAPI *PHYS_OF )( PVOID );
+
 static NTSTATUS done( PIRP irp, NTSTATUS st, ULONG info )
 {
   irp->IoStatus.Status = st;
@@ -70,13 +78,13 @@ static NTSTATUS virt_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
     if ( a + PAGE < a ) break;                    /* the last page of the address space */
   }
   while ( len ) {
-    ULONG            in_page = PAGE - ( addr & ( PAGE - 1 ) );
-    ULONG            n = len < in_page ? len : in_page;
-    PHYSICAL_ADDRESS pa;
-    NTSTATUS         st;
+    ULONG     in_page = PAGE - ( addr & ( PAGE - 1 ) );
+    ULONG     n = len < in_page ? len : in_page;
+    ULARGE_INTEGER pa;                           /* (taken apart as two halves: no 64-bit helpers in here) */
+    NTSTATUS  st;
 
     if ( !MmIsAddressValid( (PVOID)addr ) ) return STATUS_ACCESS_VIOLATION;
-    pa = MmGetPhysicalAddress( (PVOID)addr );
+    pa.QuadPart = ( (PHYS_OF)MmGetPhysicalAddress )( (PVOID)addr );
     if ( pa.HighPart || !pa.LowPart ) return STATUS_ACCESS_VIOLATION;
     st = phys_copy( pa.LowPart, buf, n, write );
     if ( !NT_SUCCESS( st ) ) return st;
