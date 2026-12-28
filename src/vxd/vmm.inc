@@ -19,6 +19,8 @@ VMM_Cancel_Time_Out         equ 0001003Eh   ; ESI = handle
 VMM_Simulate_Far_Ret        equ 0001004Ah
 VMM_HeapAllocate            equ 0001004Fh   ; C: (bytes, flags) -> EAX = address, 0 = none
 VMM_MapPhysToLinear         equ 0001006Ch   ; C: (phys, bytes, 0) -> EAX = linear, -1 = no
+VMM_Disable_Global_Trapping equ 00010099h   ; EDX = port: not trapped in any VM, new ones included
+VMM_Disable_Local_Trapping  equ 0001009Ah   ; EBX = VM, EDX = port
 
 VKD_Get_Version             equ 000D0000h
 VKD_Force_Keys              equ 000D0007h   ; ESI -> scan codes, ECX = count -> CF: ECX left over
@@ -31,6 +33,9 @@ VCD_Set_Port_Global         equ 000E0001h   ; EAX = COM port (1-4), EDX = 0 loca
 Sys_Critical_Init           equ 0
 Device_Init                 equ 1
 System_Exit                 equ 5
+Create_VM                   equ 7
+VM_Critical_Init            equ 8
+VM_Init                     equ 9
 
 ; --- a VM's control block (EBX = VM handle points at it)
 CB_High_Linear              equ 04h         ; its V86 memory, always addressable here

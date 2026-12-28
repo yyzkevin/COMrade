@@ -104,6 +104,12 @@ COMRADE_Control proc near
         je      dev_init
         cmp     eax, System_Exit
         je      sys_exit
+        cmp     eax, Create_VM
+        je      vm_ports
+        cmp     eax, VM_Critical_Init
+        je      vm_ports
+        cmp     eax, VM_Init
+        je      vm_ports
         clc
         ret
 COMRADE_Control endp
@@ -140,6 +146,7 @@ di_novga:
         add     esp, 8
         mov     rle_buf, eax                    ; 0: no packing
         call    free_port
+        call    open_port
         xor     edx, edx
         mov     esi, offset api_proc
         VxDcall VMM_Allocate_V86_Call_Back
@@ -202,6 +209,57 @@ fp_found:
         or      byte ptr [esi+BLK_NOTE], 8      ; 8: VCD made the port global
 fp_ret: ret
 free_port endp
+
+; Windows 95 calls the port global and still shows a DOS box an imitation of
+; it (every register reads FFh), while the port's interrupt goes to whichever
+; VM is running: the resident COMRADE's handler, run in the DOS box, then
+; reads "a byte has arrived" for ever, with interrupts off, and the keyboard
+; and the link are gone.  So the port's eight registers are left untrapped:
+; in every VM here, and (vm_ports) in each new one, after the other devices
+; have set it up (this device is the last to hear of it).
+open_port proc near
+        mov     ebx, sys_vm
+        mov     esi, blk_lin
+        add     esi, [ebx+CB_High_Linear]
+        movzx   edx, word ptr [esi+BLK_UART]
+        or      edx, edx
+        jz      op_ret
+        mov     ecx, 8
+op_1:   push    ecx
+        push    edx
+        VxDcall VMM_Disable_Global_Trapping
+        pop     edx
+        pop     ecx
+        inc     edx
+        dec     ecx
+        jnz     op_1
+op_ret: ret
+open_port endp
+
+; A VM is being made (EBX): the port is the real one there too.
+vm_ports proc near
+        pushad
+        mov     esi, blk_lin
+        or      esi, esi
+        jz      vp_ret
+        mov     eax, sys_vm
+        add     esi, [eax+CB_High_Linear]
+        movzx   edx, word ptr [esi+BLK_UART]
+        or      edx, edx
+        jz      vp_ret
+        mov     ecx, 8
+vp_1:   push    ecx
+        push    edx
+        VxDcall VMM_Disable_Local_Trapping
+        pop     edx
+        pop     ecx
+        inc     edx
+        dec     ecx
+        jnz     vp_1
+vp_ret: popad
+        clc
+        ret
+vm_ports endp
 
 ; ESI = a V86 linear address: ZF set if the TSR's block is there (EBX = VM).
 blk_check proc near
