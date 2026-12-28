@@ -70,7 +70,7 @@ WL_RX           equ     400h            ; what came in
 WL_RXMAX        equ     1000h
 WL_TX           equ     1400h           ; what is to go out
 WL_TXMAX        equ     6800h
-WL_QRY          equ     7C00h           ; a question for the name server (256 bytes)
+WL_QRY          equ     7C00h           ; a question for the name server (256 bytes): its length, then it
 WL_ANS          equ     7D00h           ; and its answer (768)
 WL_ANSMAX       equ     300h
 
@@ -83,9 +83,10 @@ WL_LISTEN       equ     4
 WL_DIAL         equ     5
 WL_UP           equ     6
 WL_REST         equ     7               ; until wl_until, then again
-WL_NAMEW        equ     8               ; the name is being looked up
+WL_NAMEW        equ     8               ; the name is being looked up: the answer is awaited
+WL_NAMEC        equ     9               ; ... the name server is being connected to
 
-WS_N            equ     17
+WS_N            equ     15
 WS_Startup      equ     0
 WS_socket       equ     1
 WS_ioctl        equ     2
@@ -99,10 +100,8 @@ WS_send         equ     9
 WS_close        equ     10
 WS_error        equ     11
 WS_setopt       equ     12
-WS_sendto       equ     13
-WS_sockname     equ     14
-WS_getopt       equ     15
-WS_recvfrom     equ     16
+WS_sockname     equ     13
+WS_getopt       equ     14
 
 ws      macro   fn
         mov     eax, fn
@@ -120,7 +119,7 @@ apushw  macro   var
 ;----------------------------------------------------------------------
 _LDATA  segment
 
-ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 20, 6, 7, 17
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 6, 7
 ws_dll          db      'WINSOCK.DLL', 0
 rg_tcp          db      'System\CurrentControlSet\Services\VxD\MSTCP', 0
 rg_ns           db      'NameServer', 0
@@ -140,10 +139,7 @@ wl_hk           dd      0
 wl_rgn          dd      0
 wl_rgt          dd      0
 wl_qn           dd      0                       ; the question's length
-wl_tries        db      0
-wl_sub          db      0
-                align   4
-wl_subt         dd      0
+wl_an           dd      0                       ; bytes of answer so far
                 align   4
 wl_rg           db      256 dup (0)
 wl_s            dd      0FFFFh                  ; the socket that listens
@@ -343,6 +339,8 @@ wl_tick proc near
         cmp     byte ptr wl_st, WL_DIAL
         je      wlt_1
         cmp     byte ptr wl_st, WL_NAMEW
+        je      wlt_1
+        cmp     byte ptr wl_st, WL_NAMEC
         je      wlt_1
         mov     eax, 500
 wlt_1:   call    wl_arm
@@ -737,39 +735,14 @@ wd_3:   call    wl_pause
         ret
 wl_drop endp
 
-; Send the question (again) to the name server.
-wl_query proc near
-        mov     edi, wl_lin
-        mov     word ptr [edi+WL_ADDR], 2
-        mov     word ptr [edi+WL_ADDR+2], 3500h ; port 53
-        mov     eax, wl_dns
-        mov     [edi+WL_ADDR+4], eax
-        xor     eax, eax
-        mov     [edi+WL_ADDR+8], eax
-        mov     [edi+WL_ADDR+12], eax
-        apush   wl_u                            ; sendto(u, question, its length, 0, &address, 16)
-        apushw  wl_sel
-        apush   WL_QRY
-        apush   wl_qn
-        apush   0
-        apushw  wl_sel
-        apush   WL_ADDR
-        apush   16
-        ws      WS_sendto
-        VxDcall VMM_Get_System_Time
-        add     eax, 2000
-        mov     wl_until, eax
-        ret
-wl_query endp
-
-; The name server's answer at WL_ANS, ECX bytes -> EAX = the first address in
+; The name server's answer at WL_ANS+2, ECX bytes -> EAX = the first address in
 ; it (as its bytes came), 0 = none.
 wl_answer proc near
         push    ebx
         push    edx
         push    esi
         mov     esi, wl_lin
-        add     esi, WL_ANS
+        add     esi, WL_ANS+2
         xor     eax, eax
         cmp     word ptr [esi], 0DEC0h          ; our number
         jne     an_ret
@@ -984,6 +957,8 @@ wl_step proc near
         je      st_up
         cmp     al, WL_NAMEW
         je      st_namew
+        cmp     al, WL_NAMEC
+        je      st_namec
         cmp     al, WL_REST
         jne     st_ret
         VxDcall VMM_Get_System_Time
@@ -1055,39 +1030,20 @@ st_nosock:                                      ; no TCP/IP in this Windows (yet
 ;     program that asked), Windows Sockets lets other programs run meanwhile,
 ;     and a call from application time does not survive that - select and
 ;     the lookup both stopped Windows.  So the device asks the name server
-;     itself, with a datagram socket that never waits: the server Windows
-;     was told (MSTCP's NameServer) or got from DHCP (option 6 in what it
-;     keeps of the lease), both in the registry.
+;     itself: the server Windows was told (MSTCP's NameServer) or got from
+;     DHCP (option 6 in what it keeps of the lease), both in the registry.
+;     Over TCP, with the same calls the link itself uses and that never
+;     wait (a datagram's sendto does: it hung here).
 st_name:
-        VxDcall VMM_Get_System_Time             ; (staged, for finding a fault)
-        sub     eax, wl_subt
-        cmp     eax, 2000
-        jb      st_nwr
-        VxDcall VMM_Get_System_Time
-        mov     wl_subt, eax
-        inc     byte ptr wl_sub
-        mov     al, byte ptr wl_sub
-        add     al, 40
-        mov     byte ptr wl_mark, al
-        cmp     byte ptr wl_sub, 2
-        je      st_nsrv
-        cmp     byte ptr wl_sub, 3
-        je      st_n1
-        cmp     byte ptr wl_sub, 4
-        je      st_nq
-        cmp     byte ptr wl_sub, 5
-        je      st_nsend
-        ret
-st_nsrv:
         call    wl_server
         mov     wl_dns, eax
         or      eax, eax
-        jnz     st_nwr
+        jnz     st_n1
         mov     eax, 1                          ; (error "1": no name server known)
         call    wl_err
         jmp     st_n9
-st_n1:  apush   2                               ; socket(AF_INET, SOCK_DGRAM, 0)
-        apush   2
+st_n1:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
+        apush   1
         apush   0
         ws      WS_socket
         movzx   esi, ax
@@ -1095,12 +1051,11 @@ st_n1:  apush   2                               ; socket(AF_INET, SOCK_DGRAM, 0)
         je      st_n8
         mov     wl_u, esi
         call    wl_nowait
-        ret
-st_nq:
-        ; the question: number, "recursion wanted", one question; the name as
-        ; counted labels; its address (1), on the Internet (1)
+        ; the question: its length, then number, "recursion wanted", one
+        ; question; the name as counted labels; its address (1), on the
+        ; Internet (1)
         mov     edi, wl_lin
-        add     edi, WL_QRY
+        add     edi, WL_QRY+2
         mov     dword ptr [edi], 0001DEC0h      ; C0 DE, 01 00
         mov     dword ptr [edi+4], 00000100h    ; 00 01, 00 00
         mov     dword ptr [edi+8], 0
@@ -1135,19 +1090,41 @@ st_n5:  cmp     byte ptr [edx], 0               ; (a name that ends in a dot: it
 st_n6:  mov     dword ptr [edi], 01000100h      ; 00 01, 00 01
         add     edi, 4
         sub     edi, wl_lin
-        sub     edi, WL_QRY
+        sub     edi, WL_QRY+2
+        mov     eax, edi
+        mov     edx, wl_lin
+        xchg    al, ah
+        mov     [edx+WL_QRY], ax
+        add     edi, 2
         mov     wl_qn, edi
-        mov     byte ptr wl_tries, 3
-        ret
-st_nsend:
-        mov     byte ptr wl_sub, 0
-        call    wl_query
-        mov     byte ptr wl_st, WL_NAMEW
+        mov     edi, wl_lin
+        mov     word ptr [edi+WL_ADDR], 2
+        mov     word ptr [edi+WL_ADDR+2], 3500h ; port 53
+        mov     eax, wl_dns
+        mov     [edi+WL_ADDR+4], eax
+        xor     eax, eax
+        mov     [edi+WL_ADDR+8], eax
+        mov     [edi+WL_ADDR+12], eax
+        apush   wl_u                            ; connect(u, &the name server, 16)
+        apushw  wl_sel
+        apush   WL_ADDR
+        apush   16
+        ws      WS_connect
+        or      ax, ax
+        jz      st_n7
+        ws      WS_error
+        cmp     ax, 10035
+        jne     st_n8a
+st_n7:  VxDcall VMM_Get_System_Time
+        add     eax, 8000
+        mov     wl_until, eax
+        mov     wl_an, 0
+        mov     byte ptr wl_st, WL_NAMEC
         mov     al, WNS_DIAL
         call    wl_note
         ret
 st_n8:  ws      WS_error
-        call    wl_err
+st_n8a: call    wl_err
 st_n9:  mov     eax, wl_u
         cmp     eax, 0FFFFh
         je      st_n9a
@@ -1160,42 +1137,79 @@ st_n9a: mov     al, WNS_NONAME
         call    wl_pause
         ret
 
-; the answer
-st_namew:
-        apush   wl_u                            ; recvfrom(u, room, its size, 0, 0, 0)
+; connected to the name server?  Then the question goes.
+st_namec:
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 16
+        apush   wl_u                            ; getpeername(u, &address, &16)
         apushw  wl_sel
-        apush   WL_ANS
-        apush   WL_ANSMAX
+        apush   WL_WSET
+        apushw  wl_sel
+        apush   WL_ONE
+        ws      WS_peername
+        or      ax, ax
+        jnz     st_nt
+        apush   wl_u                            ; send(u, question, its length, 0)
+        apushw  wl_sel
+        apush   WL_QRY
+        apush   wl_qn
         apush   0
+        ws      WS_send
+        cmp     ax, word ptr wl_qn
+        jne     st_n8
+        mov     byte ptr wl_st, WL_NAMEW
+        ret
+
+; the answer: its length, then the answer
+st_namew:
+        mov     ecx, WL_ANSMAX
+        sub     ecx, wl_an
+        jbe     st_nw8
+        mov     esi, wl_an
+        add     esi, WL_ANS
+        apush   wl_u                            ; recv(u, room, its size, 0)
+        apushw  wl_sel
+        apush   esi
+        apush   ecx
         apush   0
-        apush   0
-        apush   0
-        apush   0
-        ws      WS_recvfrom
-        movzx   ecx, ax
-        cmp     ecx, 0FFFFh
-        je      st_nw5
-        cmp     ecx, 12
-        jb      st_nw5
-        call    wl_answer                       ; ECX = its length -> EAX = the address, 0 = none in it
+        ws      WS_recv
+        movzx   eax, ax
         or      eax, eax
-        jz      st_nw8                          ; "no such name", or nothing of use: no point in asking again
+        jz      st_nw8                          ; closed before it was all there
+        cmp     eax, 0FFFFh
+        je      st_nw5
+        add     eax, wl_an
+        mov     wl_an, eax
+        cmp     eax, 2
+        jb      st_nwr
+        mov     edi, wl_lin
+        mov     cx, [edi+WL_ANS]
+        xchg    cl, ch
+        movzx   ecx, cx                         ; ECX = the answer's length
+        sub     eax, 2
+        cmp     eax, ecx
+        jb      st_nwr                          ; not all there yet
+        cmp     ecx, 12
+        jb      st_nw8
+        call    wl_answer                       ; -> EAX = the address, 0 = none in it
+        or      eax, eax
+        jz      st_nw8
         mov     wl_peer, eax
         apush   wl_u
         ws      WS_close
         mov     wl_u, 0FFFFh
         mov     byte ptr wl_st, WL_SOCK
         ret
-st_nw5: VxDcall VMM_Get_System_Time             ; nothing yet: asked again after two seconds, three times
+st_nw5: ws      WS_error
+        cmp     ax, 10035
+        jne     st_n8a
+st_nt:  VxDcall VMM_Get_System_Time             ; nothing yet: for eight seconds in all
         sub     eax, wl_until
         js      st_nwr
-        dec     byte ptr wl_tries
-        jz      st_nw8
-        call    wl_query
-st_nwr: ret
 st_nw8: mov     eax, 2                          ; (error "2": the name server gave no address for it)
         call    wl_err
         jmp     st_n9
+st_nwr: ret
 
 ; --- a socket: to listen on, or to connect with
 st_sock:
