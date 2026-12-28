@@ -66,6 +66,7 @@ WL_RX           equ     400h            ; what came in
 WL_RXMAX        equ     1000h
 WL_TX           equ     1400h           ; what is to go out
 WL_TXMAX        equ     6800h
+WL_HENT         equ     7C00h           ; what a name's lookup gives (1024 bytes)
 
 ; our state
 WL_OFF          equ     0
@@ -76,6 +77,8 @@ WL_LISTEN       equ     4
 WL_DIAL         equ     5
 WL_UP           equ     6
 WL_REST         equ     7               ; until wl_until, then again
+WL_NAMEW        equ     8               ; the name is being looked up
+USER_GetDesktopWindow equ 286
 
 WS_N            equ     16
 WS_Startup      equ     0
@@ -91,7 +94,7 @@ WS_send         equ     9
 WS_close        equ     10
 WS_error        equ     11
 WS_setopt       equ     12
-WS_byname       equ     13
+WS_byname       equ     13              ; WSAAsyncGetHostByName
 WS_sockname     equ     14
 WS_getopt       equ     15
 
@@ -111,8 +114,9 @@ apushw  macro   var
 ;----------------------------------------------------------------------
 _LDATA  segment
 
-ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 52, 6, 7
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 103, 6, 7
 ws_dll          db      'WINSOCK.DLL', 0
+ws_user         db      'USER.EXE', 0
 ws_line1        db      'SYSLOP '
 ws_line2        db      ' LINK comrade', 13, 10
                 align   4
@@ -120,6 +124,7 @@ ws_fn           dd      WS_N dup (0)            ; each entry: offset, selector
 wl_lin          dd      0                       ; the buffer
 wl_sel          dd      0                       ; and its selector
 wl_hinst        dd      0
+wl_desk         dd      0                       ; the desktop's window (a name's lookup wants one to tell)
 wl_s            dd      0FFFFh                  ; the socket that listens
 wl_c            dd      0FFFFh                  ; the connection
 wl_rxn          dd      0
@@ -315,6 +320,8 @@ wl_tick proc near
         cmp     byte ptr wl_st, WL_LISTEN
         je      wlt_1
         cmp     byte ptr wl_st, WL_DIAL
+        je      wlt_1
+        cmp     byte ptr wl_st, WL_NAMEW
         je      wlt_1
         mov     eax, 500
 wlt_1:   call    wl_arm
@@ -724,6 +731,8 @@ wl_step proc near
         je      st_dial
         cmp     al, WL_UP
         je      st_up
+        cmp     al, WL_NAMEW
+        je      st_namew
         cmp     al, WL_REST
         jne     st_ret
         VxDcall VMM_Get_System_Time
@@ -790,9 +799,38 @@ st_nosock:                                      ; no TCP/IP in this Windows (yet
         call    wl_pause
         ret
 
-; --- the peer's name
+; --- the peer's name.  Not gethostbyname: it waits for the answer, and
+;     Windows Sockets lets other programs run meanwhile, which a call from
+;     here does not survive (select stopped Windows that way).  The lookup
+;     that answers later is used: it wants a window to tell, and is given
+;     the desktop's with a message that means nothing; the device looks in
+;     the buffer for the answer itself.
 st_name:
-        mov     esi, blk_lin
+        cmp     wl_desk, 0
+        jne     st_n1
+        push    offset ws_user                  ; USER is there already: this only finds it
+        VxDcall SHELL_LoadLibrary
+        add     esp, 4
+        movzx   eax, ax
+        cmp     eax, 32
+        jb      st_n9
+        push    USER_GetDesktopWindow
+        push    eax
+        VxDcall SHELL_GetProcAddress
+        add     esp, 8
+        or      eax, eax
+        jz      st_n9
+        push    0                               ; GetDesktopWindow()
+        push    0
+        push    eax
+        push    0
+        VxDcall SHELL_CallDll
+        add     esp, 16
+        movzx   eax, ax
+        or      eax, eax
+        jz      st_n9
+        mov     wl_desk, eax
+st_n1:  mov     esi, blk_lin
         mov     ecx, sys_vm
         add     esi, [ecx+CB_High_Linear]
         add     esi, BLK_NHOST
@@ -801,36 +839,65 @@ st_name:
         mov     ecx, 48
         cld
         rep     movsb
-        apushw  wl_sel                          ; gethostbyname(name) -> its record
+        mov     edi, wl_lin
+        add     edi, WL_HENT
+        xor     eax, eax
+        mov     ecx, 256
+        rep     stosd
+        apush   wl_desk                         ; WSAAsyncGetHostByName(window, message 0, name, room, 1024)
+        apush   0
+        apushw  wl_sel
         apush   WL_HOST
+        apushw  wl_sel
+        apush   WL_HENT
+        apush   1024
         ws      WS_byname
-        or      eax, eax
-        jz      st_n9
-        call    far2lin                         ; the record: ..., +12 the list of addresses
-        jc      st_n9
-        mov     eax, [eax+12]
-        call    far2lin                         ; the list: the first one's place
-        jc      st_n9
-        mov     eax, [eax]
-        or      eax, eax
-        jz      st_n9
-        call    far2lin                         ; the first address
-        jc      st_n9
-        mov     eax, [eax]
-        or      eax, eax
-        jz      st_n9
-        mov     wl_peer, eax
+        or      ax, ax
+        jz      st_n8
+        VxDcall VMM_Get_System_Time
+        add     eax, 30000
+        mov     wl_until, eax
+        mov     byte ptr wl_st, WL_NAMEW
         mov     al, WNS_DIAL
         call    wl_note
-        mov     byte ptr wl_st, WL_SOCK
-        jmp     st_sock
-st_n9:  ws      WS_error
+        ret
+st_n8:  ws      WS_error
         call    wl_err
-        mov     al, WNS_NONAME
+st_n9:  mov     al, WNS_NONAME
         call    wl_note
         mov     eax, 30000
         call    wl_pause
         ret
+
+; the answer: a record with the kind of address (2), its length (4) and, at
+; +12, where the list of addresses is - all in our buffer
+st_namew:
+        mov     edi, wl_lin
+        cmp     word ptr [edi+WL_HENT+8], 2
+        jne     st_nw9
+        cmp     word ptr [edi+WL_HENT+10], 4
+        jne     st_nw9
+        movzx   eax, word ptr [edi+WL_HENT+12]  ; the list
+        cmp     eax, WL_BYTES-4
+        ja      st_nw9
+        movzx   eax, word ptr [edi+eax]         ; its first entry: where the address is
+        cmp     eax, WL_BYTES-4
+        ja      st_nw9
+        or      eax, eax
+        jz      st_nw9
+        mov     eax, [edi+eax]
+        or      eax, eax
+        jz      st_nw9
+        mov     wl_peer, eax
+        mov     byte ptr wl_st, WL_SOCK
+        ret
+st_nw9: VxDcall VMM_Get_System_Time
+        sub     eax, wl_until
+        js      st_nwr
+        xor     eax, eax
+        call    wl_err
+        jmp     st_n9
+st_nwr: ret
 
 ; --- a socket: to listen on, or to connect with
 st_sock:
@@ -1110,34 +1177,5 @@ wl_dbg  proc near
         mov     eax, 40
         ret
 wl_dbg  endp
-
-; EAX = a 16-bit program's far pointer (selector:offset) -> EAX = where that
-; is; carry if nowhere.
-far2lin proc near
-        push    ecx
-        push    edx
-        push    esi
-        movzx   esi, ax
-        shr     eax, 16
-        jz      f2l_no
-        push    0
-        push    eax
-        push    sys_vm
-        VxDcall VMM_SelectorMapFlat
-        add     esp, 12
-        cmp     eax, -1
-        je      f2l_no
-        add     eax, esi
-        pop     esi
-        pop     edx
-        pop     ecx
-        clc
-        ret
-f2l_no:  pop     esi
-        pop     edx
-        pop     ecx
-        stc
-        ret
-far2lin endp
 
 _LTEXT  ends
