@@ -845,7 +845,7 @@ tp_look:
 tp_1:   cmp     ev_pending, 0
         je      tp_2
         inc     ev_tries
-        cmp     ev_tries, EV_TRIES
+        cmp     ev_tries, EV_OFFERS
         jb      tp_1a
         mov     ev_pending, 0                   ; nobody takes it: the state still tells
         jmp     tp_2

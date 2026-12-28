@@ -267,7 +267,7 @@ TS_ARMED        equ     1
 TS_FIRED        equ     2
 TS_TIMEOUT      equ     3
 TICK_MS         equ     250             ; how often an armed trigger looks again by itself
-EV_TRIES        equ     80              ; how often an event is offered to the resident part
+EV_OFFERS        equ     80              ; how often an event is offered to the resident part
 BLK_EVT         equ     46              ; dword: the resident part's entry for events
 WH_SHELL        equ     10
 HOOK_ARGS       equ     8               ; a hook procedure's arguments, in bytes
