@@ -208,7 +208,7 @@ wl_init proc near
         cmp     vmm_ver, 0400h
         jb      wi_say                          ; Windows 3.1: not with what it has
         mov     byte ptr wl_st, WL_LOAD
-        mov     eax, 3000
+        mov     eax, 45000
         call    wl_arm
         mov     al, WNS_WAIT
 wi_say: call    wl_note
