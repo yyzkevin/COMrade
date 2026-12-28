@@ -487,11 +487,11 @@ dg9_1:  mov     eax, [esi]
         dec     ecx
         jnz     dg9_1
         mov     esi, offset hk_log
-        mov     ecx, HK_LOG
+        mov     ecx, HK_MAX
         cld
         rep     movsd
         pop     edi
-        mov     eax, 32+NW_N*8+HK_LOG*4
+        mov     eax, 32+NW_N*8+HK_MAX*4
         ret
 
 dt_off:                                         ; [2] -> [status]
@@ -904,7 +904,7 @@ hook_cb endp
 ; ESI -> the hook call's arguments.  EBX = the VM.
 hook_see proc near
         mov     eax, hk_n                       ; (for finding faults: the calls since it was armed)
-        cmp     eax, HK_LOG
+        cmp     eax, HK_MAX
         jae     hs_0
         mov     ecx, [esi+8]                    ; wParam, code
         mov     dword ptr hk_log[eax*4], ecx
