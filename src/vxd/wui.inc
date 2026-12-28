@@ -1422,7 +1422,10 @@ ev_make endp
 ev_tsr proc near
         mov     ev_dbg, 1
         cmp     ev_pending, 0
-        je      et_ret
+        jne     et_go
+        call    ww_rep_any                      ; (wwatch.inc) or a watch has something to tell
+        jz      et_ret
+et_go:
         mov     ev_dbg, 2
         mov     esi, blk_lin
         or      esi, esi
@@ -1455,7 +1458,7 @@ ev_tsr endp
 ; OP_WIN_EVENT, from the resident part: the event that waits, -1 if none.
 do_event proc near
         cmp     ev_pending, 0
-        je      de_none
+        je      ww_event                        ; (wwatch.inc) a watch's, if it has one
         mov     ecx, ev_len
         cmp     ecx, ebp
         ja      de_none

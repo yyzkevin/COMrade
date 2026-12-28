@@ -943,6 +943,8 @@ ev_post endp
 
 ; Zero flag clear if something waits for a program's own time.
 jobs_any proc near
+        cmp     byte ptr ww_due, 0              ; (wwatch.inc) a watch's look at the screen is due
+        jne     ja_yes
         cmp     grab_state, GS_COMING
         je      ja_yes
         cmp     byte ptr ui_state, GS_COMING
@@ -981,6 +983,8 @@ sw_1:   cmp     byte ptr ui_state, GS_COMING
         call    ui_list
 sw_2:   mov     dbg_where, 3
         call    trig_work
+        mov     dbg_where, 4
+        call    watch_work
         mov     dbg_where, 0
         mov     cap_busy, 0
         call    jobs_any                        ; asked for meanwhile: once more

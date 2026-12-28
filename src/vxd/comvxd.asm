@@ -292,6 +292,7 @@ sys_exit proc near
         mov     byte ptr w16_ready, 0
         mov     byte ptr grab_state, 0
         call    wui_exit
+        call    ww_exit
         call    wl_exit
         mov     edi, blk_lin
         or      edi, edi
@@ -335,6 +336,15 @@ api_proc proc near
         push    ebx
         push    esi
         push    eax
+        cmp     al, OP_WIN_EVENT                ; (wwatch.inc) when the host was last heard: not the
+        je      ap_seen                         ; resident part's own questions
+        cmp     al, OP_WIN_LINK
+        je      ap_seen
+        push    eax
+        VxDcall VMM_Get_System_Time
+        mov     dword ptr ww_seen, eax
+        pop     eax
+ap_seen:
         cmp     ebp, 64
         jb      ap_none
         cmp     al, OP_WIN_INFO
@@ -361,6 +371,8 @@ api_proc proc near
         je      ap_link
         cmp     al, OP_WIN_NET
         je      ap_net
+        cmp     al, 2Dh                         ; OP_WIN_WATCH (wwatch.inc)
+        je      ap_watch
         ; --- files and memory (vfile.inc): a handler there answers, or
         ;     returns -1 to leave the request to the resident part
         call    vf_find
@@ -406,6 +418,9 @@ ap_event:
         jmp     ap_done
 ap_net:
         call    do_net
+        jmp     ap_done
+ap_watch:
+        call    do_watch
         jmp     ap_done
 ap_link:
         call    do_link
@@ -455,7 +470,7 @@ do_info proc near
         cmp     vga_lin, 0
         je      in_1
         or      al, 1
-in_1:   or      al, 18h                         ; 10h: windows, triggers, events (wui.inc)
+in_1:   or      al, 38h                         ; 10h: windows, triggers, events (wui.inc)
         cmp     rle_buf, 0
         je      in_3
         or      al, 4
@@ -825,6 +840,7 @@ _LTEXT  ends
 
 include w16.inc
 include wui.inc
+include wwatch.inc
 include vfile.inc
 include wnet.inc
 

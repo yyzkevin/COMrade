@@ -69,6 +69,11 @@
                                     arm (kind 1 a window is there, 2 it is gone, 3 a control in the window
                                     found), [1] its state, [2] disarm.  When it fires or runs out of time the
                                     device says so by itself: a WIN_EVENT frame with reqId 0 */
+#define OP_WIN_WATCH    0x2D     /* watches, up to 8, that act by themselves (src/vxd/wwatch.inc, doc/TRIGGERS.md):
+                                    [0][number 1-8][kind][flags: 1 again][poll ms:2][limit ms:4][gap ms:2][times:2]
+                                    [steps][condition: 24 bytes]{step: 8 bytes}[len][text][len][class] arm;
+                                    [1] list; [2][number, 0 all] put away; [3][seconds:2] put all away when the
+                                    host has been silent that long (0: never).  Each firing: a WIN_EVENT, first byte 2 */
 #define OP_WIN_EVENT    0x2F     /* never sent by the host: the resident part asks the device with it for the
                                     event the device said it has (resident_event) */
 /* On Windows NT the agent is a service with a kernel driver (src/nt, doc/NT.md) and answers the
@@ -121,6 +126,7 @@
 #define OP_WIN_NET_OK   0xAC
 #define OP_WIN_POKE_OK  0xA8
 #define OP_WIN_UI_OK    0xA9
+#define OP_WIN_WATCH_OK 0xAD
 #define OP_WIN_TRIG_OK  0xAA
 #define OP_WIN_EVENT_IS 0xAF     /* unasked (reqId 0): [1 a trigger][1 fired, 2 out of time][stage reached]
                                     [stages][window:2][control:2][ms since armed:4][len:1][the window's title] */

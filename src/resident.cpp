@@ -490,7 +490,7 @@ no_room:
    everything when there is no device, is answered here. */
 static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
-  if ( op == OP_WIN_TRIG && plen && p[0] == 0 ) g_evt_link = g_link;   /* arming: its event comes back this way */
+  if ( ( op == OP_WIN_TRIG || op == OP_WIN_WATCH ) && plen && p[0] == 0 ) g_evt_link = g_link;   /* arming: its event comes back this way */
   if ( op == OP_WIN_LINK ) { send_error( reqId, ST_BAD_ARGS ); return; }    /* ours and the device's alone */
   if ( op == OP_WIN_NET ) {
     /* The link through Windows' TCP/IP, by a command: the device's to do.
