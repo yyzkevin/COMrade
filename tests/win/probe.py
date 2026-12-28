@@ -17,6 +17,7 @@ probe.py - try COMRADE's Windows device by hand, over the agent's serial line.
     ... wins                     Windows' top-level windows, front to back
     ... ctls HWND                what is inside window HWND (hex or decimal)
     ... wait SECONDS STAGE...    a trigger: stages are  window:TEXT[:CLASS]  gone:TEXT[:CLASS]  control:TEXT[:CLASS]
+    ... arm SECONDS STAGE...     only set the trigger (then, say: wkeys ... events 10)
     ... trig                     the trigger's state            ... disarm
     ... events SECONDS           print what the machine says unasked for that long
     ... raw OP HEX               any request
@@ -46,6 +47,7 @@ async def main(argv):
     cm = ConnectionManager(op_timeout=15.0)
     await cm.start(open_stream)
     w = windows.Windows(cm)
+    armed_at = __import__("time").monotonic()
     try:
         while cmds:
             c = cmds.pop(0)
@@ -137,7 +139,7 @@ async def main(argv):
                     print(f"  {x['hwnd']:04X} in {x['parent']:04X} id {x['id']:5d} {'V' if x['visible'] else '-'}"
                           f"{'E' if x['enabled'] else '-'} {x['x']:5d},{x['y']:5d} {x['w']:4d}x{x['h']:<4d} "
                           f"{x['cls']!r:18} {x['title']!r}")
-            elif c == "wait":
+            elif c in ("wait", "arm"):
                 import time
                 secs, stages = float(cmds.pop(0)), []
                 kinds = {"window": "window", "gone": "window_gone", "control": "control"}
@@ -145,9 +147,13 @@ async def main(argv):
                     k, _, rest = cmds.pop(0).partition(":")
                     text, _, cls = rest.partition(":")
                     stages.append({"kind": kinds[k], "text": text, "cls": cls})
-                t0 = time.monotonic()
-                r = await w.wait_for(stages, secs)
-                print(f"wait: {r} after {time.monotonic() - t0:.3f} s here")
+                t0 = armed_at = time.monotonic()
+                if c == "arm":                                  # only set it: "events" shows what it then says
+                    _, p = await cm.request(Op.WIN_TRIG, protocol.pack_win_trig_arm(stages, int(secs * 1000)))
+                    print("arm: status", p[0])
+                else:
+                    r = await w.wait_for(stages, secs)
+                    print(f"wait: {r} after {time.monotonic() - t0:.3f} s here")
             elif c == "trig":
                 print("trig:", await w.trigger_state())
             elif c == "disarm":
@@ -161,7 +167,8 @@ async def main(argv):
                         op, p = await cm.next_event(end - time.monotonic())
                     except TimeoutError:
                         break
-                    print(f"event: {op:#x}", protocol.unpack_win_event(p) if op == Op.WIN_EVENT else p.hex())
+                    print(f"event: {op:#x} at {time.monotonic() - armed_at:.3f} s",
+                          protocol.unpack_win_event(p) if op == Op.WIN_EVENT else p.hex())
             elif c == "sleep":
                 await asyncio.sleep(float(cmds.pop(0)))
             elif c == "raw":
