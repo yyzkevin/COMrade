@@ -72,6 +72,7 @@ class Op(IntEnum):
     WIN_UI = 0x29
     WIN_TRIG = 0x2A
     WIN_NET = 0x2C         # the link through Windows' TCP/IP, begun and ended by a command
+    WIN_WATCH = 0x2D       # watches in the device that act by themselves (doc/TRIGGERS.md)
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -100,6 +101,7 @@ class Op(IntEnum):
     WIN_POKE_OK = 0xA8
     WIN_UI_OK = 0xA9
     WIN_TRIG_OK = 0xAA
+    WIN_WATCH_OK = 0xAD
     WIN_NET_OK = 0xAC
     WIN_EVENT = 0xAF       # unasked (reqId 0): the device has something to say
 
@@ -728,14 +730,134 @@ def unpack_win_trig_state(p: bytes) -> dict:
 
 
 def unpack_win_event(p: bytes) -> dict:
-    """A WIN_EVENT's payload. Only a trigger's so far: [1][1 fired, 2 out of time][stages met][stages]
-    [window:2][control:2][ms since armed:4][len][the window's title]."""
+    """A WIN_EVENT's payload. A trigger's: [1][1 fired, 2 out of time][stages met][stages][window:2][control:2]
+    [ms since armed:4][len][the window's title]. A watch's (WIN_WATCH): [2][number][1 fired, 2 out of time, 3 fired
+    for the last time, 4 put away: the host was silent][kind][fired:4][firings since the last event:2]
+    [ms since armed of the last firing:4][steps done][steps][detail:4]."""
+    if len(p) >= 20 and p[0] == 2:
+        n, what, kind, fired, since, ms, done, steps, detail = struct.unpack_from("<BBBIHIBBI", p, 1)
+        return {"kind": "watch", "trigger": n, "result": WATCH_RESULTS.get(what, "unknown"),
+                "watching": WATCH_NAMES.get(kind, str(kind)), "fired": fired, "firings": since, "ms": ms,
+                "steps_done": done, "steps": steps, "detail": detail}
     if len(p) < 13 or p[0] != 1:
         return {"kind": "unknown", "raw": bytes(p)}
     result, stage, stages, hwnd, ctl, ms, tl = struct.unpack_from("<BBBHHIB", p, 1)
     return {"kind": "trigger", "result": {1: "fired", 2: "timeout"}.get(result, "unknown"), "stage": stage,
             "stages": stages, "hwnd": hwnd, "control": ctl, "ms": ms,
             "title": p[13:13 + tl].decode(WIN_TEXT, "replace")}
+
+
+# WIN_WATCH: watches in the device that act by themselves (src/vxd/wwatch.inc, doc/TRIGGERS.md). Up to WATCH_COUNT
+# at once, each a condition, what to do when it is met (steps run in the device, at once), once or again and again.
+WATCH_COUNT, WATCH_STEPS, WATCH_PIXELS, WATCH_BYTES = 8, 32, 4096, 16
+WATCH_KINDS = {"window": 1, "window_gone": 2, "pixels_change": 10, "colour": 11, "no_colour": 12,
+               "memory_is": 20, "memory_not": 21, "memory_change": 22, "port_is": 30, "port_not": 31}
+WATCH_NAMES = {v: k for k, v in WATCH_KINDS.items()}
+WATCH_STATES = {0: "free", 1: "armed", 2: "acting", 3: "done", 4: "timeout", 5: "stopped"}
+WATCH_RESULTS = {1: "fired", 2: "timeout", 3: "fired, the last time", 4: "stopped: the host was silent"}
+WS_WAIT, WS_MOUSE, WS_KEYS, WS_DISARM = 1, 2, 3, 4
+
+
+def watch_step_wait(ms: int) -> bytes:
+    if not 0 <= int(ms) <= 60000:
+        raise ValueError("a wait is 0 to 60000 ms")
+    return struct.pack("<BBH4x", WS_WAIT, 0, int(ms))
+
+
+def watch_step_mouse(flags: int, x: int = 0, y: int = 0) -> bytes:
+    return struct.pack("<BBHHH", WS_MOUSE, 0, flags & 0xFFFF, x & 0xFFFF, y & 0xFFFF)
+
+
+def watch_step_keys(codes: bytes) -> bytes:
+    if not 1 <= len(codes) <= 6:
+        raise ValueError("a keys step is 1 to 6 scan codes")
+    return bytes([WS_KEYS, len(codes)]) + bytes(codes).ljust(6, b"\0")
+
+
+def watch_step_disarm(which: int) -> bytes:
+    """which: 0 this one (no more firings after this), 0xFF all the others, or a watch's number."""
+    return struct.pack("<BB6x", WS_DISARM, which & 0xFF)
+
+
+def pack_win_watch_arm(number: int, kind: str, cond: dict, steps=(), repeat: bool = False, poll_ms: int = 0,
+                       limit_ms: int = 0, gap_ms: int = 0, times: int = 0) -> bytes:
+    """cond by kind: window, window_gone {text, cls}; pixels_change {x, y, w, h}; colour, no_colour {x, y, w, h,
+    rgb: (r, g, b), tolerance, count}; memory_is, memory_not {address, bytes}; memory_change {address, length};
+    port_is, port_not {port, mask, value}. steps: watch_step_*() bytes, 8 each."""
+    k = WATCH_KINDS.get(kind)
+    if k is None:
+        raise ValueError(f"a watch's kind is one of {', '.join(WATCH_KINDS)}: {kind!r}")
+    if not 1 <= int(number) <= WATCH_COUNT:
+        raise ValueError(f"a watch's number is 1 to {WATCH_COUNT}")
+    steps = [bytes(st) for st in steps]
+    if len(steps) > WATCH_STEPS or any(len(st) != 8 for st in steps):
+        raise ValueError(f"a watch does {WATCH_STEPS} steps at most")
+    if repeat and not 1 <= int(times) <= 0xFFFF:
+        raise ValueError("a watch that fires again and again says how many times at most (1 to 65535)")
+    text = cls = b""
+    if k in (1, 2):
+        text = (cond.get("text") or "").encode(WIN_TEXT, "replace")
+        cls = (cond.get("cls") or "").encode(WIN_TEXT, "replace")
+        if not text and not cls:
+            raise ValueError("a window watch needs text (of its title) or cls")
+        if len(text) > TRIG_TEXT or len(cls) > TRIG_CLS:
+            raise ValueError(f"the text is {TRIG_TEXT} bytes at most, the class {TRIG_CLS}")
+        c = b""
+    elif k in (10, 11, 12):
+        x, y, w, h = (int(cond[n]) for n in ("x", "y", "w", "h"))
+        if w < 1 or h < 1 or w > 256 or h > 256 or w * h > WATCH_PIXELS or x < 0 or y < 0:
+            raise ValueError(f"a watched rectangle is {WATCH_PIXELS} pixels at most (64 x 64, say), 256 a side")
+        r, g, b = (int(v) & 0xFF for v in (cond.get("rgb") or (0, 0, 0)))
+        count = int(cond.get("count", 1))
+        if k != 10 and not 1 <= count <= w * h:
+            raise ValueError("count is 1 to the rectangle's pixels")
+        c = struct.pack("<HHHHBBBBH", x, y, w, h, r, g, b, int(cond.get("tolerance", 0)) & 0xFF, count)
+    elif k in (20, 21, 22):
+        data = bytes(cond.get("bytes") or b"")
+        n = len(data) if k != 22 else int(cond.get("length", 1))
+        if not 1 <= n <= WATCH_BYTES:
+            raise ValueError(f"watched memory is 1 to {WATCH_BYTES} bytes")
+        c = struct.pack("<IB3x", int(cond["address"]) & 0xFFFFFFFF, n) + (data if k != 22 else b"")
+    else:
+        c = struct.pack("<HBB", int(cond["port"]) & 0xFFFF, int(cond.get("mask", 0xFF)) & 0xFF,
+                        int(cond["value"]) & 0xFF)
+    return (struct.pack("<BBBBHIHHB", 0, int(number), k, 1 if repeat else 0, max(0, min(int(poll_ms), 0xFFFF)),
+                        max(0, min(int(limit_ms), 0xFFFFFFFF)), max(0, min(int(gap_ms), 0xFFFF)),
+                        max(0, min(int(times), 0xFFFF)), len(steps))
+            + c.ljust(24, b"\0") + b"".join(steps) + bytes([len(text)]) + text + bytes([len(cls)]) + cls)
+
+
+def pack_win_watch_list() -> bytes:
+    return b"\x01"
+
+
+def pack_win_watch_off(number: int = 0) -> bytes:
+    return bytes([2, number & 0xFF])
+
+
+def pack_win_watch_silence(seconds: int) -> bytes:
+    return struct.pack("<BH", 3, max(0, min(int(seconds), 0xFFFF)))
+
+
+def unpack_win_watch(p: bytes) -> None:
+    _win_status(p, "WIN_WATCH")
+
+
+def unpack_win_watch_list(p: bytes) -> dict:
+    _win_status(p, "WIN_WATCH")
+    if len(p) < 4:
+        raise ProtocolError("WIN_WATCH: short answer")
+    n, cost = struct.unpack_from("<BH", p, 1)
+    out = []
+    for i in range(n):
+        if len(p) < 4 + (i + 1) * 25:
+            break
+        state, kind, flags, done, steps, fired, last, armed, looks, detail = struct.unpack_from("<BBBBBIIIII", p, 4 + i * 25)
+        out.append({"trigger": i + 1, "state": WATCH_STATES.get(state, str(state)),
+                    "watching": WATCH_NAMES.get(kind, "") if state else "", "repeat": bool(flags & 1),
+                    "steps_done": done, "steps": steps, "fired": fired, "last_ms": last, "armed_ms": armed,
+                    "looks": looks, "detail": detail})
+    return {"screen_look_ms": cost, "triggers": out}
 
 
 # WIN_NET: the network link through Windows' own TCP/IP, begun and ended by a command. For a COMRADE that was

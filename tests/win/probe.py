@@ -171,6 +171,40 @@ async def main(argv):
                 else:
                     r = await w.wait_for(stages, secs)
                     print(f"wait: {r} after {time.monotonic() - t0:.3f} s here")
+            elif c == "warm":
+                # warm <n> <kind> <cond json> <steps json> [repeat=N] [poll=ms] [gap=ms] [limit=s]
+                import json as _j
+                n, kind = int(cmds.pop(0)), cmds.pop(0)
+                cond, steps = _j.loads(cmds.pop(0)), _j.loads(cmds.pop(0))
+                if "bytes" in cond:
+                    cond["bytes"] = bytes.fromhex(cond["bytes"])
+                kw = {}
+                while cmds and "=" in cmds[0] and cmds[0].split("=")[0] in ("repeat", "poll", "gap", "limit"):
+                    k, v = cmds.pop(0).split("=")
+                    kw[k] = float(v)
+                r = await w.triggers_arm(n, kind, cond, steps, repeat="repeat" in kw, times=int(kw.get("repeat", 0)),
+                                         poll_ms=int(kw.get("poll", 0)), gap_ms=int(kw.get("gap", 0)),
+                                         limit_s=kw.get("limit", 600.0))
+                armed_at = __import__("time").monotonic()
+                print("warm:", r)
+            elif c == "wlist":
+                r = await w.triggers_list()
+                print("wlist: screen look", r["screen_look_ms"], "ms")
+                for t in r["triggers"]:
+                    if t["state"] != "free":
+                        print("  ", t)
+            elif c == "woff":
+                await w.triggers_disarm(int(cmds.pop(0)))
+                print("woff: done")
+            elif c == "wsilence":
+                await w.triggers_silence(int(cmds.pop(0)))
+                print("wsilence: set")
+            elif c == "wevents":
+                import time
+                end = time.monotonic() + float(cmds.pop(0))
+                while time.monotonic() < end:
+                    for ev in await w.trigger_events(min(0.5, max(0.0, end - time.monotonic()))):
+                        print(f"wevent at {time.monotonic() - armed_at:.3f} s:", ev)
             elif c == "trig":
                 print("trig:", await w.trigger_state())
             elif c == "disarm":

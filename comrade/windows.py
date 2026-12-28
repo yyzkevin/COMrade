@@ -462,6 +462,139 @@ class Windows:
             st = await self.net_status()
         return st
 
+    # ---- watches: triggers that act in the device by themselves (WIN_WATCH, doc/TRIGGERS.md) ----
+    async def watch_steps(self, steps) -> list:
+        """What a watch does when it fires, as the device takes it (8 bytes a step). A step is a dict:
+          {"do": "wait", "ms": 30}
+          {"do": "move", "x": 200, "y": 200}                         the pointer to a pixel
+          {"do": "click", "x": 200, "y": 200, "button": "left", "double": false, "hold_ms": 20}   (x, y optional)
+          {"do": "button", "button": "left", "down": true}
+          {"do": "keys", "keys": "{Enter}"}                          keys_send's notation: text, {F1}, {Alt+F}
+          {"do": "key", "key": "Left", "down": true}                 one key held or let go
+          {"do": "disarm", "trigger": 3}                             a number, "self" (no more firings) or "others"
+        A click is three or four of the device's steps, a key press one, a combination several."""
+        from .screens import strokes
+        out = []
+        for i, st in enumerate(steps, 1):
+            do = st.get("do")
+            try:
+                if do == "wait":
+                    out.append(protocol.watch_step_wait(int(st.get("ms", 0))))
+                elif do in ("move", "click"):
+                    if st.get("x") is not None:
+                        w, h = await self.screen_size()
+                        out.append(protocol.watch_step_mouse(protocol.ME_MOVE | protocol.ME_ABSOLUTE,
+                                                             *place(int(st["x"]), int(st["y"]), w, h)))
+                    elif do == "move":
+                        raise WindowsError("move needs x and y")
+                    if do == "click":
+                        b = st.get("button", "left")
+                        if b not in BUTTONS:
+                            raise WindowsError(f"no mouse button {b!r}")
+                        for n in range(2 if st.get("double") else 1):
+                            if n:
+                                out.append(protocol.watch_step_wait(60))
+                            out.append(protocol.watch_step_mouse(BUTTONS[b][0]))
+                            if int(st.get("hold_ms", 20)) > 0:
+                                out.append(protocol.watch_step_wait(int(st.get("hold_ms", 20))))
+                            out.append(protocol.watch_step_mouse(BUTTONS[b][1]))
+                elif do == "button":
+                    b = st.get("button", "left")
+                    if b not in BUTTONS:
+                        raise WindowsError(f"no mouse button {b!r}")
+                    out.append(protocol.watch_step_mouse(BUTTONS[b][0 if st.get("down", True) else 1]))
+                elif do == "keys":
+                    parts = requests(scancodes(strokes.parse(str(st.get("keys", "")))), 1)
+                    for j, (codes, ends) in enumerate(parts):
+                        for k in range(0, len(codes), 6):
+                            out.append(protocol.watch_step_keys(codes[k:k + 6]))
+                        if not ends and j + 1 < len(parts):     # inside a combination: Windows has to see Ctrl down
+                            out.append(protocol.watch_step_wait(15))
+                elif do == "key":
+                    out.append(protocol.watch_step_keys(key_code(str(st.get("key", "")), not st.get("down", True))))
+                elif do == "disarm":
+                    t = st.get("trigger", "self")
+                    out.append(protocol.watch_step_disarm(0 if t == "self" else 0xFF if t == "others" else int(t)))
+                else:
+                    raise WindowsError(f"no such step {do!r} (wait, move, click, button, keys, key, disarm)")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise WindowsError(f"step {i}: {exc}") from exc
+            except WindowsError as exc:
+                raise WindowsError(f"step {i}: {exc}") from exc
+        if len(out) > protocol.WATCH_STEPS:
+            raise WindowsError(f"these steps come to {len(out)} of the device's, and a watch holds "
+                               f"{protocol.WATCH_STEPS}: a click is 3 or 4 of them, a key press 1")
+        return out
+
+    async def triggers_arm(self, number: int, kind: str, cond: dict, steps=(), repeat: bool = False,
+                           poll_ms: int = 0, limit_s: float = 600.0, gap_ms: int = 0, times: int = 0) -> dict:
+        """Arm watch `number` (1 to 8; one that was there is replaced). kind and cond: protocol.pack_win_watch_arm.
+        steps: what it does by itself when it fires (watch_steps). repeat: again after each firing, `times` at
+        most, `gap_ms` apart. limit_s: put away after that long whatever happened (0: never)."""
+        low = await self.watch_steps(steps)
+        req = protocol.pack_win_watch_arm(number, kind, cond, low, repeat, poll_ms, int(limit_s * 1000), gap_ms, times)
+        waited = 0.0
+        while True:
+            try:
+                _, p = await self.cm.request(Op.WIN_WATCH, req)
+            except protocol.DosError as exc:
+                raise WindowsError(f"this COMRADE has no watches ({exc}): its COMRADE.EXE may be older, or Windows "
+                                   "isn't running with its device") from exc
+            if p and p[0] == protocol.Status.BUSY and waited < 3.0:
+                await asyncio.sleep(0.1)
+                waited += 0.1
+                continue
+            protocol.unpack_win_watch(p)
+            return {"trigger": number, "steps": len(low)}
+
+    async def triggers_list(self) -> dict:
+        _, p = await self.cm.request(Op.WIN_WATCH, protocol.pack_win_watch_list())
+        return protocol.unpack_win_watch_list(p)
+
+    async def triggers_disarm(self, number: int = 0) -> None:
+        """Put watch `number` away, or all of them (0)."""
+        _, p = await self.cm.request(Op.WIN_WATCH, protocol.pack_win_watch_off(number))
+        protocol.unpack_win_watch(p)
+
+    async def triggers_silence(self, seconds: int) -> None:
+        """Have the device put every watch away by itself when no request has come from here for `seconds`
+        (0: never, which is how it starts)."""
+        _, p = await self.cm.request(Op.WIN_WATCH, protocol.pack_win_watch_silence(seconds))
+        protocol.unpack_win_watch(p)
+
+    def _kept(self) -> list:
+        if not hasattr(self.cm, "watch_events"):
+            self.cm.watch_events = []
+        return self.cm.watch_events
+
+    def _sort_events(self) -> None:
+        """Take what the machine said unasked off the queue: the watches' events are kept, the rest forgotten."""
+        q, others = getattr(self.cm, "events", None), []
+        while q is not None and not q.empty():
+            op, payload = q.get_nowait()
+            ev = protocol.unpack_win_event(payload) if op == Op.WIN_EVENT else {}
+            if ev.get("kind") == "watch":
+                self._kept().append(ev)
+            else:
+                others.append((op, payload))
+        if getattr(self.cm, "win_waiting", False):              # a wait_for() is out for its trigger's event
+            for it in others:
+                q.put_nowait(it)
+        del self._kept()[:-200]
+
+    async def trigger_events(self, wait_s: float = 0.0) -> list:
+        """The watches' events since the last call, oldest first; if there are none, wait up to wait_s for one."""
+        loop = asyncio.get_event_loop()
+        end = loop.time() + max(0.0, wait_s)
+        while True:
+            self._sort_events()
+            kept = self._kept()
+            if kept or loop.time() >= end:
+                out = list(kept)
+                kept.clear()
+                return out
+            await asyncio.sleep(0.05)
+
     async def trigger_state(self) -> dict:
         _, p = await self.cm.request(Op.WIN_TRIG, protocol.pack_win_trig_state())
         return protocol.unpack_win_trig_state(p)
@@ -487,8 +620,7 @@ class Windows:
         stages = [dict(s) for s in stages]
         protocol.pack_win_trig_arm(stages, 0)                       # (says what is wrong with them)
         async with self._wait_lock:
-            if hasattr(self.cm, "drop_events"):
-                self.cm.drop_events()
+            self._sort_events()                                 # (a watch's events are kept for trigger_events)
             armed, waited = False, 0.0
             while True:
                 try:
@@ -504,6 +636,7 @@ class Windows:
             if not armed:
                 return await self._wait_polled(stages, timeout_s)
             t0 = asyncio.get_event_loop().time()
+            self.cm.win_waiting = True
             try:
                 return await self._wait_armed(stages, timeout_s, t0)
             except asyncio.CancelledError:
@@ -512,6 +645,8 @@ class Windows:
                 except Exception:                              # noqa: BLE001 -- the wait is over either way
                     pass
                 raise
+            finally:
+                self.cm.win_waiting = False
 
     @staticmethod
     def _told(d: dict, how: str) -> dict:
@@ -535,6 +670,8 @@ class Windows:
             if ev is not None:
                 if ev.get("kind") == "trigger":
                     return self._told(ev, "event")
+                if ev.get("kind") == "watch":
+                    self._kept().append(ev)
                 continue
             try:
                 st = await self.trigger_state()
