@@ -49,8 +49,8 @@ FJ_PATMAX       equ 128
 FJ_PROGMAX      equ 2048
 FJ_STACKN       equ 192             ; places to go back to
 FJ_STEPS        equ 6000            ; steps for each place in memory
-FJ_SLICE        equ 256             ; pages looked through in a slice (1 MB)
-FJ_HOLES        equ 32768           ; pages that are not there, passed in a slice (128 MB)
+FJC_SLICE        equ 256             ; pages looked through in a slice (1 MB)
+FJC_HOLES        equ 32768           ; pages that are not there, passed in a slice (128 MB)
 FJ_TICK_MS      equ 2               ; between slices
 FJ_BUDGET_MS    equ 12              ; a slice ends early after this long
 FJ_BATCH        equ 1024            ; page-table entries fetched at a time
@@ -252,7 +252,7 @@ dfs_m2: mov     fj_max, al
         movzx   eax, word ptr [edx+11]
         or      eax, eax
         jnz     dfs_s1
-        mov     eax, FJ_SLICE
+        mov     eax, FJC_SLICE
 dfs_s1: mov     fj_slice, eax
         xor     eax, eax
         mov     fj_nhits, eax
@@ -462,15 +462,15 @@ fj_pteof proc near
         mov     ecx, eax
         sub     ecx, fj_pbase
         cmp     ecx, fj_pcount
-        jb      fp_have
+        jb      fq_have
         pushad
         mov     fj_pbase, eax
         mov     ecx, 100000h
         sub     ecx, eax
         cmp     ecx, FJ_BATCH
-        jbe     fp_1
+        jbe     fq_1
         mov     ecx, FJ_BATCH
-fp_1:   mov     fj_pcount, ecx
+fq_1:   mov     fj_pcount, ecx
         push    0
         push    offset fj_pte
         push    ecx
@@ -478,14 +478,14 @@ fp_1:   mov     fj_pcount, ecx
         VxDcall VMM_CopyPageTable
         add     esp, 16
         or      eax, eax
-        jnz     fp_got
+        jnz     fq_got
         mov     ecx, fj_pcount
         cmp     ecx, 16
-        jbe     fp_2
+        jbe     fq_2
         mov     ecx, 16
         mov     fj_pcount, ecx
-fp_2:   xor     esi, esi
-fp_3:   mov     dword ptr fj_pte[esi*4], 0
+fq_2:   xor     esi, esi
+fq_3:   mov     dword ptr fj_pte[esi*4], 0
         push    0
         lea     eax, fj_pte[esi*4]
         push    eax
@@ -496,14 +496,14 @@ fp_3:   mov     dword ptr fj_pte[esi*4], 0
         VxDcall VMM_CopyPageTable
         add     esp, 16
         or      eax, eax
-        jnz     fp_4
+        jnz     fq_4
         mov     dword ptr fj_pte[esi*4], 0
-fp_4:   inc     esi
+fq_4:   inc     esi
         cmp     esi, fj_pcount
-        jb      fp_3
-fp_got: popad
+        jb      fq_3
+fq_got: popad
         xor     ecx, ecx
-fp_have:
+fq_have:
         mov     eax, fj_pte[ecx*4]
         pop     ecx
         ret
@@ -520,7 +520,7 @@ fj_tick proc near
         mov     fj_tick0, eax
         mov     eax, fj_slice
         mov     fj_left, eax
-        mov     fj_holes, FJ_HOLES
+        mov     fj_holes, FJC_HOLES
 ft_page:
         mov     eax, fj_cur
         cmp     eax, fj_last
