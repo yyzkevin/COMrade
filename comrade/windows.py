@@ -536,7 +536,9 @@ class Windows:
         waited = 0.0
         while True:
             try:
-                _, p = await self.cm.request(Op.WIN_WATCH, req)
+                op, p = await self.cm.request(Op.WIN_WATCH, req)
+                if op == Op.ERROR:
+                    raise protocol.DosError(p[0] if p else 0)
             except protocol.DosError as exc:
                 raise WindowsError(f"this COMRADE has no watches ({exc}): its COMRADE.EXE may be older, or Windows "
                                    "isn't running with its device") from exc

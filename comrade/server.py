@@ -550,7 +550,7 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
 # Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
 _SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
                            "mouse_move", "mouse_click", "windows_list", "window_controls", "window_wait", "script_run",
-                           "windows_network"})
+                           "windows_network", "triggers_arm", "triggers_list", "triggers_disarm"})
 
 
 async def _windows(m: Machine) -> None:
@@ -1454,6 +1454,130 @@ async def window_wait(
         return await eng._poll(stages, seconds)
     except script_mod._Stuck as exc:
         raise RuntimeError(exc.why) from exc
+
+def _watch_cond(kind: str, cond: dict) -> dict:
+    """A trigger's condition as the tool is given it, as the helper takes it."""
+    c = dict(cond or {})
+    rgb = c.pop("colour", c.pop("color", c.get("rgb")))
+    if isinstance(rgb, str):
+        t = rgb.lstrip("#")
+        if len(t) != 6:
+            raise ValueError("a colour is \"#RRGGBB\" or [r, g, b]")
+        rgb = [int(t[i:i + 2], 16) for i in (0, 2, 4)]
+    if rgb is not None:
+        c["rgb"] = [int(v) for v in rgb]
+    elif kind in ("colour", "no_colour"):
+        raise ValueError("this trigger needs a colour: \"#RRGGBB\" or [r, g, b]")
+    if kind == "pixel":                                             # one pixel of a colour
+        c.update(w=1, h=1, count=1)
+    if isinstance(c.get("bytes"), str):
+        c["bytes"] = bytes.fromhex(c["bytes"])
+    elif c.get("bytes") is not None:
+        c["bytes"] = bytes(c["bytes"])
+    for k in ("address", "port", "mask", "value"):
+        if isinstance(c.get(k), str):
+            c[k] = int(c[k], 16)
+    return c
+
+
+@mcp.tool(name="triggers_arm",
+          description="Set a trigger inside the machine (Windows 3.1 in 386 enhanced mode, Windows 95) that watches by "
+                      "itself and ACTS by itself the moment its condition is met, faster than looking and answering "
+                      "from here could be: within some tens of milliseconds, with nothing on the link in between. Up "
+                      "to 8 at once (number 1 to 8), each with its own condition and its own steps, so that different "
+                      "parts of the screen can be watched for different (or the same) actions. Use it when the "
+                      "reaction has to be quick or exactly timed: a game (click where the ball shows), a dialog that "
+                      "must be answered at once, a value in memory that must be caught. For a slow thing (an "
+                      "installer's next window) window_wait is simpler.\n"
+                      "kind and condition:\n"
+                      "  pixels_change {x, y, w, h}: anything in the rectangle changes from how it was when armed\n"
+                      "  colour {x, y, w, h, colour: \"#RRGGBB\", tolerance: 0-255, count: N}: at least N pixels of "
+                      "the rectangle have that colour (each of red, green, blue within tolerance)\n"
+                      "  no_colour: the same, but fewer than N pixels have it (it went away)\n"
+                      "  pixel {x, y, colour, tolerance}: one pixel has the colour\n"
+                      "  window {text, cls} / window_gone {text, cls}: a top-level window with text in its title shows "
+                      "/ is gone\n"
+                      "  memory_is / memory_not {address, bytes: hex}: 1 to 16 bytes at a linear address (below 1 MB: "
+                      "the DOS memory Windows runs on) are / are not these; memory_change {address, length}\n"
+                      "  port_is / port_not {port, mask, value}: an I/O port read, masked, is / is not the value\n"
+                      "A rectangle is at most 4096 pixels (64 x 64, or 256 x 16) and 256 a side, in screen pixels as "
+                      "screenshot shows them. colour, pixel, window, memory_is and port conditions fire when they "
+                      "BEGIN to hold (not again while they go on holding); the change kinds fire on each change.\n"
+                      "steps, done in the machine one after the other when it fires (at most 32 device steps: a click "
+                      "is 3 or 4, a key 1): {do: wait, ms}, {do: move, x, y}, {do: click, x, y, button, double}, "
+                      "{do: button, button, down}, {do: keys, keys: \"{Enter}\"} (keys_send's notation), {do: key, "
+                      "key, down}, {do: disarm, trigger: N | \"self\" | \"others\"}. Example: when the area "
+                      "changes, wait 2 ms, click at 200,200, wait 30 ms, click at 300,300.\n"
+                      "Every firing is reported: triggers_list returns the events (which trigger, how often, when, "
+                      "how many steps were done). A trigger fires once unless repeat is given (then again and again, "
+                      "at least gap_ms apart, times at most). It is put away after limit_s whatever happened.\n"
+                      "Limits: the screen is looked at through Windows every poll_ms (default 20, least 5; a look "
+                      "costs 3 to 7 ms and Windows is left twice that between looks), so something on screen for less "
+                      "than that can be missed; waits are good to about 1 ms, 2 at worst; a full-screen DOS box is "
+                      "not seen at all, a game drawing past Windows (DirectDraw full screen) may not be. A trigger "
+                      "can only move the mouse, press keys and disarm triggers: it cannot run programs or touch files.")
+@_box_op()
+async def triggers_arm(
+        number: Annotated[int, Field(description="Which of the 8 triggers (1 to 8); one already there is replaced", ge=1, le=8)],
+        kind: Annotated[str, Field(description="pixels_change, colour, no_colour, pixel, window, window_gone, "
+                                               "memory_is, memory_not, memory_change, port_is or port_not")],
+        condition: Annotated[dict, Field(description="What is watched, by kind: {\"x\": 300, \"y\": 200, \"w\": 40, "
+                                                     "\"h\": 40, \"colour\": \"#FF0000\", \"tolerance\": 24, "
+                                                     "\"count\": 20}")],
+        steps: Annotated[list[dict], Field(description="What it does by itself when it fires, in order; empty to only "
+                                                       "report: [{\"do\": \"wait\", \"ms\": 2}, {\"do\": \"click\", "
+                                                       "\"x\": 200, \"y\": 200}]")] = [],
+        repeat: Annotated[int, Field(description="0: fire once. N: fire again after each time, N times at most", ge=0, le=65535)] = 0,
+        gap_ms: Annotated[int, Field(description="With repeat: the least time between two firings (10 at least)", ge=0, le=60000)] = 100,
+        poll_ms: Annotated[int, Field(description="How often it looks: 0 for the default (20), least 5 for the screen, "
+                                                  "50 for windows, 2 for memory and ports", ge=0, le=60000)] = 0,
+        limit_s: Annotated[float, Field(description="Put away after this long, fired or not (0: never; default ten minutes)", ge=0)] = 600.0,
+        stop_if_silent_s: Annotated[int | None, Field(description="For ALL triggers: put them away if nothing is heard "
+                                                                  "from this bridge for so many seconds (0: never, "
+                                                                  "which is how it starts). Leave out to keep it as it is")] = None,
+        machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "triggers_arm")
+    cond = _watch_cond(kind, condition)
+    low = {"pixel": "colour"}.get(kind, kind)
+    if stop_if_silent_s is not None:
+        await _win_ask(w.triggers_silence(int(stop_if_silent_s)))
+    try:
+        out = await _win_ask(w.triggers_arm(number, low, cond, steps, bool(repeat), poll_ms, limit_s, gap_ms, repeat))
+    except KeyError as exc:
+        raise ValueError(f"the condition of {kind} needs {exc.args[0]}") from exc
+    return {"armed": out["trigger"], "device_steps": out["steps"]}
+
+
+@mcp.tool(name="triggers_list",
+          description="What the triggers set with triggers_arm have done: the events since the last call (one for each "
+                      "firing: which trigger, result fired / fired, the last time / timeout / stopped, how many times "
+                      "it has fired in all, how many firings this event stands for when they came faster than they "
+                      "could be told, the time in ms since it was armed, how many of its steps were done) and the "
+                      "state of all 8 (free, armed, acting, done, timeout, stopped; firings; looks so far). wait_s "
+                      "waits here for the next event, with nothing asked of the machine meanwhile.")
+@_box_op()
+async def triggers_list(
+        wait_s: Annotated[float, Field(description="Wait up to this long for an event if there is none yet (at most 600)", ge=0)] = 0.0,
+        machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "triggers_list")
+    events = await _win_ask(w.trigger_events(min(float(wait_s), 600.0)))
+    st = await _win_ask(w.triggers_list())
+    events += await _win_ask(w.trigger_events(0.0))
+    return {"events": events, "triggers": [t for t in st["triggers"] if t["state"] != "free"],
+            "screen_look_ms": st["screen_look_ms"]}
+
+
+@mcp.tool(name="triggers_disarm",
+          description="Put a trigger set with triggers_arm away (number 1 to 8), or all of them at once (number 0). "
+                      "Steps that were being done stop where they are. Do this when the triggers are no longer "
+                      "wanted: an armed one goes on clicking and typing by itself.")
+@_box_op()
+async def triggers_disarm(
+        number: Annotated[int, Field(description="1 to 8, or 0 for all", ge=0, le=8)] = 0,
+        machine: MachineArg = None) -> dict:
+    w = _win_helper(machine, "triggers_disarm")
+    await _win_ask(w.triggers_disarm(number))
+    return {"disarmed": "all" if not number else number}
 
 
 @mcp.tool(name="windows_network",

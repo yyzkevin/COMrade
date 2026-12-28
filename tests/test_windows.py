@@ -695,3 +695,138 @@ def test_the_network_link_by_a_command():
         with pytest.raises(windows.WindowsError, match="not running"):
             await windows.Windows(Dev(refuse=1)).net_start(port=2001, listen=True)
     asyncio.run(go())
+
+
+# ---- watches in the device that act by themselves (WIN_WATCH, doc/TRIGGERS.md) ----
+
+class WatchDevice(Device):
+    """A device with watches: keeps what was armed, lists it, and can say an event."""
+
+    def __init__(self):
+        super().__init__(MODE12)
+        self.armed, self.off, self.silence, self.busy = {}, [], None, 0
+        self.events: asyncio.Queue = asyncio.Queue()
+        self.win_waiting = False
+
+    async def request(self, op, payload=b"", timeout=None):
+        if op != Op.WIN_WATCH:
+            return await super().request(op, payload, timeout)
+        sub = payload[0]
+        if sub == 0:
+            if self.busy:
+                self.busy -= 1
+                return Op.WIN_WATCH_OK, bytes([Status.BUSY])
+            self.armed[payload[1]] = payload
+            return Op.WIN_WATCH_OK, b"\0"
+        if sub == 1:
+            rows = b""
+            for i in range(1, 9):
+                a = self.armed.get(i)
+                rows += struct.pack("<BBBBBIIIII", 1, a[2], a[3], 0, a[14], 0, 0, 1234, 61, 0) if a else bytes(25)
+            return Op.WIN_WATCH_OK, b"\0" + struct.pack("<BH", 8, 4) + rows
+        if sub == 2:
+            self.off.append(payload[1])
+            return Op.WIN_WATCH_OK, b"\0"
+        self.silence = struct.unpack_from("<H", payload, 1)[0]
+        return Op.WIN_WATCH_OK, b"\0"
+
+
+def test_the_watch_codec():
+    wait, click = protocol.watch_step_wait(30), protocol.watch_step_mouse(protocol.ME_LEFT_DOWN)
+    arm = protocol.pack_win_watch_arm(3, "colour", {"x": 300, "y": 200, "w": 40, "h": 20, "rgb": (255, 0, 16),
+                                                    "tolerance": 24, "count": 12}, [wait, click], True, 10, 60000, 250, 5)
+    assert arm == (struct.pack("<BBBBHIHHB", 0, 3, 11, 1, 10, 60000, 250, 5, 2)
+                   + struct.pack("<HHHHBBBBH", 300, 200, 40, 20, 255, 0, 16, 24, 12).ljust(24, b"\0")
+                   + b"\x01\x00\x1e\x00\0\0\0\0" + b"\x02\x00\x02\x00\0\0\0\0" + b"\0\0")
+    assert len(arm) == 15 + 24 + 16 + 2
+    arm = protocol.pack_win_watch_arm(1, "window", {"text": "Open", "cls": "#32770"})
+    assert arm[2] == 1 and arm.endswith(b"\x04Open\x06#32770")
+    arm = protocol.pack_win_watch_arm(2, "memory_is", {"address": 0x417, "bytes": b"\x40"})
+    assert arm[15:24] == struct.pack("<IB3x", 0x417, 1) + b"\x40"
+    arm = protocol.pack_win_watch_arm(2, "port_not", {"port": 0x3DA, "mask": 8, "value": 0})
+    assert (arm[2], arm[15:19]) == (31, b"\xda\x03\x08\x00")
+    assert protocol.watch_step_keys(b"\x1c\x9c") == b"\x03\x02\x1c\x9c\0\0\0\0"
+    assert protocol.watch_step_disarm(0xFF) == b"\x04\xff" + bytes(6)
+    for bad in (dict(number=0, kind="window", cond={"text": "a"}), dict(number=9, kind="window", cond={"text": "a"}),
+                dict(number=1, kind="smell", cond={}), dict(number=1, kind="window", cond={}),
+                dict(number=1, kind="pixels_change", cond={"x": 0, "y": 0, "w": 65, "h": 64}),
+                dict(number=1, kind="pixels_change", cond={"x": 0, "y": 0, "w": 257, "h": 1}),
+                dict(number=1, kind="colour", cond={"x": 0, "y": 0, "w": 4, "h": 4, "count": 17}),
+                dict(number=1, kind="memory_is", cond={"address": 0, "bytes": bytes(17)}),
+                dict(number=1, kind="memory_change", cond={"address": 0, "length": 0}),
+                dict(number=1, kind="window", cond={"text": "a"}, repeat=True),
+                dict(number=1, kind="window", cond={"text": "a"}, steps=[b"\x01"] * 33),
+                dict(number=1, kind="window", cond={"text": "a"}, steps=[b"\x01"])):
+        with pytest.raises(ValueError):
+            protocol.pack_win_watch_arm(**bad)
+    with pytest.raises(ValueError):
+        protocol.watch_step_keys(bytes(7))
+    ev = protocol.unpack_win_event(struct.pack("<BBBBIHIBBI", 2, 3, 3, 11, 5, 2, 4711, 4, 4, 37))
+    assert ev == {"kind": "watch", "trigger": 3, "result": "fired, the last time", "watching": "colour", "fired": 5,
+                  "firings": 2, "ms": 4711, "steps_done": 4, "steps": 4, "detail": 37}
+    assert protocol.unpack_win_event(struct.pack("<BBBBIHIBBI", 2, 1, 4, 10, 0, 0, 0, 0, 0, 0))["result"].startswith("stopped")
+    st = protocol.unpack_win_watch_list(b"\0" + struct.pack("<BH", 8, 6) + struct.pack("<BBBBBIIIII", 2, 10, 1, 1, 3, 7, 900, 1000, 50, 9) + bytes(25 * 7))
+    assert st["screen_look_ms"] == 6 and len(st["triggers"]) == 8
+    assert st["triggers"][0] == {"trigger": 1, "state": "acting", "watching": "pixels_change", "repeat": True,
+                                 "steps_done": 1, "steps": 3, "fired": 7, "last_ms": 900, "armed_ms": 1000, "looks": 50, "detail": 9}
+    assert st["triggers"][1]["state"] == "free"
+    with pytest.raises(protocol.DosError):
+        protocol.unpack_win_watch(bytes([Status.BAD_ARGS]))
+
+
+async def test_a_watch_is_armed_with_what_it_does():
+    d = WatchDevice()
+    d.busy = 2                                                      # a look at the screen was going on: asked again
+    w = windows.Windows(d)
+    r = await w.triggers_arm(2, "pixels_change", {"x": 10, "y": 300, "w": 32, "h": 32},
+                             [{"do": "wait", "ms": 2}, {"do": "click", "x": 200, "y": 200},
+                              {"do": "wait", "ms": 30}, {"do": "click", "x": 300, "y": 300, "button": "right", "hold_ms": 0},
+                              {"do": "keys", "keys": "{Enter}"}, {"do": "disarm", "trigger": "others"}],
+                             repeat=True, gap_ms=100, times=4, limit_s=30)
+    a = d.armed[2]
+    assert r == {"trigger": 2, "steps": a[14]} and a[14] == 11
+    assert struct.unpack_from("<BBBBHIHH", a) == (0, 2, 10, 1, 0, 30000, 100, 4)
+    steps = [a[39 + i * 8:47 + i * 8] for i in range(a[14])]
+    x, y = windows.place(200, 200, 640, 480)
+    assert steps[0] == protocol.watch_step_wait(2)
+    assert steps[1] == protocol.watch_step_mouse(protocol.ME_MOVE | protocol.ME_ABSOLUTE, x, y)
+    assert steps[2:5] == [protocol.watch_step_mouse(protocol.ME_LEFT_DOWN), protocol.watch_step_wait(20),
+                          protocol.watch_step_mouse(protocol.ME_LEFT_UP)]
+    assert steps[5] == protocol.watch_step_wait(30)
+    assert steps[7:9] == [protocol.watch_step_mouse(protocol.ME_RIGHT_DOWN), protocol.watch_step_mouse(protocol.ME_RIGHT_UP)]
+    assert steps[9] == protocol.watch_step_keys(b"\x1c\x9c") and steps[10] == protocol.watch_step_disarm(0xFF)
+    for bad, why in (([{"do": "dance"}], "no such step"), ([{"do": "move"}], "needs x and y"),
+                     ([{"do": "click", "x": 700, "y": 1}], "off the screen"),
+                     ([{"do": "click", "button": "fourth"}], "no mouse button"),
+                     ([{"do": "click"}] * 11, "holds 32")):
+        with pytest.raises(windows.WindowsError, match=why):
+            await w.triggers_arm(1, "window", {"text": "x"}, bad)
+    assert 1 not in d.armed
+    st = await w.triggers_list()
+    assert [t["trigger"] for t in st["triggers"] if t["state"] != "free"] == [2] and st["screen_look_ms"] == 4
+    await w.triggers_disarm(2)
+    await w.triggers_disarm()
+    await w.triggers_silence(90)
+    assert d.off == [2, 0] and d.silence == 90
+    with pytest.raises(windows.WindowsError, match="no watches"):
+        await windows.Windows(UiDevice()).triggers_arm(1, "window", {"text": "x"})
+
+
+async def test_what_the_watches_say_is_kept():
+    d = WatchDevice()
+    w = windows.Windows(d)
+    fired = struct.pack("<BBBBIHIBBI", 2, 5, 1, 10, 1, 1, 70, 3, 3, 0)
+    d.events.put_nowait((Op.WIN_EVENT, bytes([1, 2, 0, 1]) + bytes(9)))       # the other trigger's, stale
+    d.events.put_nowait((Op.WIN_EVENT, fired))
+    got = await w.trigger_events()
+    assert [(e["trigger"], e["result"], e["steps_done"]) for e in got] == [(5, "fired", 3)]
+    assert d.events.empty() and await w.trigger_events() == []
+
+    async def later():
+        await asyncio.sleep(0.15)
+        d.events.put_nowait((Op.WIN_EVENT, fired))
+    asyncio.get_event_loop().create_task(later())
+    t0 = asyncio.get_event_loop().time()
+    got = await w.trigger_events(5)
+    assert len(got) == 1 and asyncio.get_event_loop().time() - t0 < 2
+    assert await w.trigger_events(0.1) == []
