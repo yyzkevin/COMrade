@@ -861,7 +861,12 @@ hook_cb endp
 ; shows): if the stage waited for is a window's, and this is one, the stage
 ; is met here and now.  A dialog that is closed again the moment it opens
 ; is gone before any look.  Inside nested execution.
+; Windows 3.1 only.  In Windows 95 the hook is called on whichever thread
+; puts the window in front, and asking for the title from there waits for
+; the window's own thread, which is waiting for this one: Windows stops.
 hook_see proc near                              ; ESI -> the hook call's arguments
+        cmp     vmm_ver, 0400h
+        jae     hs_ret
         cmp     trig_state, TS_ARMED
         jne     hs_ret
         cmp     word ptr [esi+10], 5            ; "about to be the active window"
