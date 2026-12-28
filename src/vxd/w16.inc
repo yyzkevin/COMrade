@@ -271,6 +271,10 @@ SOON_MS         equ     60              ; and how soon after the hook told of a 
 SOON_LOOKS      equ     2               ; this many times
 EV_OFFERS        equ     80              ; how often an event is offered to the resident part
 BLK_EVT         equ     46              ; dword: the resident part's entry for events
+NW_N            equ     8               ; top-level windows remembered from their making (a power of two)
+NW_SIZE         equ     100             ; [window:2][len][len][title 64][class 32]
+NW_T            equ     4
+NW_C            equ     68
 WH_CBT          equ     5               ; the hook told of windows made, shown, put in front, closed
 HOOK_LOOK       equ     023Ah           ; its codes that make a trigger look: 1 a window made small or
                                         ; large, 3 made, 4 closed, 5 put in front, 9 given the keyboard
@@ -293,8 +297,10 @@ hook_cbaddr     dd      0                       ; hook_cb as a program sees it
 hook_calls      dd      0
 w16_last        db      0
 w16_in          db      0
-dbg_where       db      0                       ; 1 a picture, 2 a list, 3 the trigger's look, 5 in the hook
-                db      0
+dbg_where       db      0                       ; 1 a picture, 2 a list, 3 the trigger's look
+nw_next         db      0
+                align   4
+nw_tab          db      NW_N*NW_SIZE dup (0)    ; the top-level windows made last (hook_see)
 hook_met        dd      0                       ; stages met in the hook itself
 tm_handle       dd      0                       ; the time-out that is set, 0 = none
 tm2_handle      dd      0                       ; and the short one after the hook's word

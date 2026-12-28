@@ -828,13 +828,13 @@ hook_cb proc near
 hc_0:   xor     ecx, ecx
         cmp     hook_h, 0
         je      hc_ret
+        push    esi
+        call    hook_see
+        pop     esi
         sub     esp, CR_SIZE
         mov     edi, esp
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_Exec
-        push    esi                             ; (not kept in memory: another program's call of
-        call    hook_see                        ;  the hook can come while Windows is asked)
-        pop     esi
         wpushw  hook_h+2                        ; CallNextHookEx(hook, code, wParam, lParam)
         wpushw  hook_h
         wpushw  [esi+10]
@@ -857,19 +857,92 @@ hc_ret: mov     [ebp+CR_EAX], cx
         ret
 hook_cb endp
 
-; In the hook, a window being put in front (which Windows tells before it
-; shows): if the stage waited for is a window's, and this is one, the stage
-; is met here and now.  A dialog that is closed again the moment it opens
-; is gone before any look.  Inside nested execution.
-; Windows 3.1 only.  In Windows 95 the hook is called on whichever thread
-; puts the window in front, and asking for the title from there waits for
-; the window's own thread, which is waiting for this one: Windows stops.
-hook_see proc near                              ; ESI -> the hook call's arguments
-        cmp     vmm_ver, 0400h
-        jae     hs_ret
+;----------------------------------------------------------------------
+; What the hook itself can tell, with no question asked of Windows (a
+; question from inside the hook can wait for ever in Windows 95: the hook
+; is called on whichever thread puts a window in front, and a window's title
+; is asked of the window's own thread, which is waiting for this one).
+;
+; When a top-level window is made the hook is handed how: its title and
+; class are kept here, for the last NW_N of them.  When one of those is put
+; in front (which Windows tells before it shows), and the stage waited for
+; is a window's, and this is one, the stage is met there and then.  So a
+; dialog that is closed again the moment it opens, gone before any look,
+; is still seen.  A window whose title is set after it is made is not seen
+; this way; the looks see it.
+; ESI -> the hook call's arguments.  EBX = the VM.
+hook_see proc near
+        movzx   eax, word ptr [esi+10]
+        cmp     eax, 3
+        je      hs_made
+        cmp     eax, 4
+        je      hs_gone
+        cmp     eax, 5
+        je      hs_front
+        ret
+
+hs_gone:                                        ; wParam: the window being closed
+        movzx   eax, word ptr [esi+8]
+        call    nw_find
+        or      edi, edi
+        jz      hs_ret
+        mov     word ptr [edi], 0
+hs_ret: ret
+
+hs_made:                                        ; wParam: the window; lParam -> [-> how it is made][...]
+        mov     eax, [esi+4]
+        call    far_lin
+        jz      hs_ret
+        mov     eax, [eax]
+        call    far_lin
+        jz      hs_ret
+        mov     edx, eax                        ; EDX -> a CREATESTRUCT: +18 style, +22 -> title, +26 -> class
+        test    dword ptr [edx+18], 40000000h   ; a window inside another: not ours to keep
+        jnz     hs_ret
+        movzx   edi, nw_next
+        inc     nw_next
+        and     nw_next, NW_N-1
+        imul    edi, edi, NW_SIZE
+        add     edi, offset nw_tab              ; EDI -> where it is kept: [window:2][len][len][title][class]
+        mov     ax, [esi+8]
+        mov     [edi], ax
+        mov     word ptr [edi+2], 0
+        mov     eax, [edx+22]
+        call    far_lin
+        jz      hm_cls
+        push    edi
+        add     edi, NW_T
+        mov     ecx, TR_TEXT-1
+        call    str_copy
+        pop     edi
+        mov     [edi+2], cl
+hm_cls: mov     eax, [edx+26]
+        test    eax, 0FFFF0000h
+        jnz     hm_name
+        or      eax, eax                        ; a class by number: "#32770"
+        jz      hs_ret
+        push    edi
+        add     edi, NW_C
+        mov     byte ptr [edi], '#'
+        inc     edi
+        call    dec_out                         ; ECX = digits
+        pop     edi
+        inc     ecx
+        mov     [edi+3], cl
+        ret
+hm_name:
+        call    far_lin
+        jz      hs_ret
+        push    edi
+        add     edi, NW_C
+        mov     ecx, TR_CLS-1
+        call    str_copy
+        pop     edi
+        mov     [edi+3], cl
+        ret
+
+hs_front:                                       ; wParam: the window about to be the active one
         cmp     trig_state, TS_ARMED
-        jne     hs_ret
-        cmp     word ptr [esi+10], 5            ; "about to be the active window"
         jne     hs_ret
         cmp     cap_busy, 0                     ; a look is under way: it will see for itself
         jne     hs_ret
@@ -880,36 +953,136 @@ hook_see proc near                              ; ESI -> the hook call's argumen
         add     eax, offset trig_tab
         cmp     byte ptr [eax], 1
         jne     hs_ret
-        call    ui_have
-        jc      hs_ret
-        mov     cap_busy, 1
-        mov     dbg_where, 5
-        movzx   ecx, word ptr [esi+8]           ; wParam: the window
-        mov     wi_hwnd, ecx
-        mov     esi, eax                        ; ESI -> the stage
-        call    cap_buf
-        jc      hs_end
-        call    match_text
-        jc      hs_end
-        mov     eax, wi_hwnd
+        mov     edx, eax                        ; EDX -> the stage
+        movzx   eax, word ptr [esi+8]
+        call    nw_find                         ; EDI -> what was kept of it
+        or      edi, edi
+        jz      hs_ret
+        push    esi
+        push    edi
+        push    edx
+        lea     esi, [edi+NW_T]
+        movzx   ecx, byte ptr [edi+2]
+        lea     edi, [edx+TR_T+1]
+        movzx   edx, byte ptr [edx+TR_T]
+        call    ci_has
+        pop     edx
+        pop     edi
+        jc      hf_no
+        push    edi
+        push    edx
+        lea     esi, [edi+NW_C]
+        movzx   ecx, byte ptr [edi+3]
+        lea     edi, [edx+TR_C+1]
+        movzx   edx, byte ptr [edx+TR_C]
+        call    ci_has
+        pop     edx
+        pop     edi
+        jc      hf_no
+        movzx   eax, word ptr [edi]
         mov     trig_hwnd, eax
         mov     trig_ctl, 0
-        mov     ecx, wi_tlen
+        movzx   ecx, byte ptr [edi+2]
         mov     trig_tlen, ecx
-        mov     esi, cap_lin
-        add     esi, T_OFF
+        lea     esi, [edi+NW_T]
         mov     edi, offset trig_title
         cld
         rep     movsb
         inc     trig_stage
         inc     hook_met
         mov     trig_check, 1                   ; the stages after it, and the firing: at the next look
-hs_end: mov     dbg_where, 0
-        mov     cap_busy, 0
         mov     esi, offset ev_post
         call    sys_event
-hs_ret: ret
+hf_no:  pop     esi
+        ret
 hook_see endp
+
+; AX = a window: EDI -> what is kept of it, 0 if nothing.
+nw_find proc near
+        push    ecx
+        mov     edi, offset nw_tab
+        mov     ecx, NW_N
+nf_1:   cmp     [edi], ax
+        je      nf_ok
+        add     edi, NW_SIZE
+        dec     ecx
+        jnz     nf_1
+        xor     edi, edi
+nf_ok:  pop     ecx
+        ret
+nw_find endp
+
+; EAX = a far pointer as a 16-bit program has it (offset, selector): EAX =
+; where that is, and the zero flag set if it is nowhere.  EBX = the VM.
+far_lin proc near
+        push    ecx
+        push    edx
+        movzx   ecx, ax
+        shr     eax, 16
+        jz      fl_no
+        push    ecx
+        push    0
+        push    eax
+        push    ebx
+        VxDcall VMM_SelectorMapFlat
+        add     esp, 12
+        pop     ecx
+        cmp     eax, -1
+        je      fl_no2
+        add     eax, ecx
+        pop     edx
+        pop     ecx
+        or      eax, eax
+        ret
+fl_no2: xor     eax, eax
+fl_no:  pop     edx
+        pop     ecx
+        ret
+far_lin endp
+
+; EAX -> a text ending in 0, EDI -> where to, ECX = the most bytes: ECX = bytes copied.
+str_copy proc near
+        push    esi
+        push    edx
+        mov     esi, eax
+        mov     edx, ecx
+        xor     ecx, ecx
+sc_1:   cmp     ecx, edx
+        jae     sc_end
+        mov     al, [esi+ecx]
+        or      al, al
+        jz      sc_end
+        mov     [edi+ecx], al
+        inc     ecx
+        jmp     sc_1
+sc_end: pop     edx
+        pop     esi
+        ret
+str_copy endp
+
+; EAX = a number (up to 65535), EDI -> where its digits go: ECX = how many.
+dec_out proc near
+        push    edx
+        push    esi
+        xor     ecx, ecx
+        mov     esi, 10
+do_1:   xor     edx, edx
+        div     esi
+        push    edx
+        inc     ecx
+        or      eax, eax
+        jnz     do_1
+        mov     esi, ecx
+do_2:   pop     edx
+        add     dl, '0'
+        mov     [edi], dl
+        inc     edi
+        dec     esi
+        jnz     do_2
+        pop     esi
+        pop     edx
+        ret
+dec_out endp
 
 ;----------------------------------------------------------------------
 ; Time.
