@@ -7,7 +7,7 @@
    before int29_stub and int28_stub (isr.asm).  A new COMRADE follows the
    current INT 29h / INT 28h vector back to them. */
 #define TSR_SIG      "COMRADE1"
-#define TSR_CTL_VER  4               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows */
+#define TSR_CTL_VER  5               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows; 5 the card's line */
 
 typedef void ( __interrupt __far *TSRVEC )( );
 
@@ -36,6 +36,9 @@ typedef struct {
   struct net_status_s __far *nstat;    /* the network link as it stands (0: no network) */
   /* version 4 */
   TSRVEC    isr2f, old2f;              /* our INT 2Fh hook (Windows' start and exit), 0: none */
+  /* version 5 */
+  uint8_t   nicVec, rsv5;              /* the network card's interrupt vector, once hooked (0: not) */
+  TSRVEC    isrNic, oldNic;            /* our hook behind the packet driver's handler */
 } tsr_ctl;
 
 /* A version 1 copy is serial-only. */
@@ -72,6 +75,7 @@ extern win_blk_t __far win_blk;
 }
 #endif
 
+#define TSR_NIC_VEC( c )     ( (c)->ver >= 5 && (c)->net ? (c)->nicVec : 0 )
 #define TSR_HAS_WIN( c )     ( (c)->ver >= 4 && (c)->isr2f )
 
 /* Hook INT 2Fh, to have Windows load the device in `file` (our own EXE) when

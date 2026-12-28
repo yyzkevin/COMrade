@@ -21,6 +21,7 @@
 #include "types.h"
 #include "net.h"
 #include "resident.h"
+#include "tsr.h"
 
 typedef uint8_t __far *FP;
 
@@ -30,6 +31,7 @@ extern "C" void     pkt_api( PKTREGS __far *r );
 extern "C" void     pkt_set_vec( unsigned off, unsigned seg );
 extern "C" void     pkt_set_ring( unsigned off, unsigned seg, unsigned size );
 extern "C" uint16_t __far *pkt_ring_state( void );   /* rx_w, rx_r, rx_used */
+extern "C" unsigned pkt_irq( void );                  /* the card's interrupt line, 0xFF: not seen yet */
 extern "C" void __far *pkt_recv_ptr( void );
 
 /* ------------------------------------------------------------ constants */
@@ -72,6 +74,7 @@ static uint8_t  mac[ 6 ];
 static uint32_t my_ip, my_mask, my_gw;
 static uint16_t ip_id;
 static uint16_t __far *rxs;                /* rx_w, rx_r, rx_used (netisr.asm) */
+static uint8_t nic_hooked;                 /* core_nic_hook() has been told the card's line */
 static uint8_t  started;
 static const uint8_t type_ip[ 2 ]  = { 0x08, 0x00 };
 static const uint8_t type_arp[ 2 ] = { 0x08, 0x06 };
@@ -818,6 +821,12 @@ void net_poll( void )
       else if ( et == ET_ARP ) arp_in( f, len );
     }
     rx_free( off, len );
+  }
+  /* The card's line shows with its first frame.  Not hooked while Windows runs:
+     a vector written inside one virtual machine is that machine's alone. */
+  if ( !nic_hooked && !win_blk.mode ) {
+    unsigned q = pkt_irq( );
+    if ( q != 0xFF ) { core_nic_hook( (uint8_t)q ); nic_hooked = 1; }
   }
   now = now_ticks( );
   if ( dh_state != D_STATIC ) dhcp_tick( now );

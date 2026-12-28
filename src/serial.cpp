@@ -206,17 +206,63 @@ static void __interrupt __far timer_isr( void )
   }
 }
 
-void timer_ctl_fill( tsr_ctl __far *c )
-{
-  c->isr08 = (TSRVEC)timer_isr;
-  c->old08 = oldInt08;
-}
-
 /* Leaves the interrupt flag as it found it: called with interrupts off too. */
 static unsigned flags_cli( void );
 #pragma aux flags_cli = "pushf" "pop ax" "cli" value [ax];
 static void flags_set( unsigned f );
 #pragma aux flags_set = "push ax" "popf" parm [ax];
+
+/* The network card's own interrupt.  The timer alone would answer a frame at
+   the next tick, up to 55 ms late; behind the packet driver's handler (which
+   takes the frame and sends the EOI) the core runs at once.  Hooked when the
+   card's line is known (netisr.asm, rcv_which), by a direct write: this runs
+   where DOS can't be called. */
+static INTVEC  oldNic = 0;
+static uint8_t nicVec = 0;
+static tsr_ctl __far *g_tc = 0;
+
+static void __interrupt __far nic_isr( void )
+{
+  call_vec( &oldNic );                           /* the packet driver: frame taken, EOI sent */
+  if ( !g_core_busy ) {
+    g_core_busy = 1;
+    g_fn = core_service;
+    pump_priv( );
+  }
+}
+
+static void nic_ctl_fill( void )
+{
+  if ( !g_tc ) return;
+  g_tc->nicVec = nicVec;
+  g_tc->isrNic = (TSRVEC)nic_isr;
+  g_tc->oldNic = oldNic;
+}
+
+void core_nic_hook( uint8_t irq )
+{
+  INTVEC __far *v;
+  unsigned f;
+  if ( nicVec || irq < 3 || irq > 15 ) return;
+  v = (INTVEC __far *)MK_FP( 0, 4 * ( ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 ) ) );
+  f = flags_cli( );
+  oldNic = *v;
+  if ( oldNic ) {                                /* (no handler there: not the card's line after all) */
+    nicVec = ( irq < 8 ) ? ( 0x08 + irq ) : ( 0x70 + irq - 8 );
+    *v = (INTVEC)nic_isr;
+    nic_ctl_fill( );
+  }
+  flags_set( f );
+}
+
+void timer_ctl_fill( tsr_ctl __far *c )
+{
+  c->isr08 = (TSRVEC)timer_isr;
+  c->old08 = oldInt08;
+  g_tc = c;
+  nic_ctl_fill( );
+}
+
 
 uint32_t core_ticks( void )
 {
