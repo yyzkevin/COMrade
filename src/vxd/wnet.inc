@@ -86,7 +86,7 @@ WL_REST         equ     7               ; until wl_until, then again
 WL_NAMEW        equ     8               ; the name is being looked up: the answer is awaited
 WL_NAMEC        equ     9               ; ... the name server is being connected to
 
-WS_N            equ     15
+WS_N            equ     14
 WS_Startup      equ     0
 WS_socket       equ     1
 WS_ioctl        equ     2
@@ -101,7 +101,6 @@ WS_close        equ     10
 WS_error        equ     11
 WS_setopt       equ     12
 WS_sockname     equ     13
-WS_getopt       equ     14
 
 ws      macro   fn
         mov     eax, fn
@@ -119,7 +118,7 @@ apushw  macro   var
 ;----------------------------------------------------------------------
 _LDATA  segment
 
-ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 6, 7
+ws_ord          dw      115, 23, 12, 2, 13, 1, 4, 5, 16, 19, 3, 111, 21, 6
 ws_dll          db      'WINSOCK.DLL', 0
 rg_tcp          db      'System\CurrentControlSet\Services\VxD\MSTCP', 0
 rg_ns           db      'NameServer', 0
@@ -1219,9 +1218,7 @@ st_sock:
         jne     st_s0
         mov     byte ptr wl_st, WL_NAME_ST
         ret
-st_s0:  mov     eax, 950
-        call    wl_err
-        apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
+st_s0:  apush   2                               ; socket(AF_INET, SOCK_STREAM, 0)
         apush   1
         apush   0
         ws      WS_socket
@@ -1273,8 +1270,6 @@ st_s9:  ws      WS_error
         call    wl_pause
         ret
 st_out: mov     wl_c, esi
-        mov     eax, 951
-        call    wl_err
         mov     eax, wl_peer
         call    wl_setaddr
         apush   wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
@@ -1282,10 +1277,6 @@ st_out: mov     wl_c, esi
         apush   WL_ADDR
         apush   16
         ws      WS_connect
-        push    eax
-        mov     eax, 952
-        call    wl_err
-        pop     eax
         or      ax, ax
         jz      st_o2
         ws      WS_error
@@ -1296,7 +1287,7 @@ st_out: mov     wl_c, esi
         call    wl_drop
         ret
 st_o1:  VxDcall VMM_Get_System_Time
-        add     eax, 20000
+        add     eax, 10000
         mov     wl_until, eax
         mov     byte ptr wl_st, WL_DIAL
         mov     al, WNS_DIAL
@@ -1312,26 +1303,21 @@ st_listen:
 
 ; --- connecting: is it there, or refused?
 st_dial:
-        mov     edi, wl_lin                     ; (not select: it is one of the calls that may wait, and
-        mov     dword ptr [edi+WL_ONE], 16      ; Windows Sockets then lets other programs run meanwhile)
+        ; Not select: it is one of the calls that may wait, Windows Sockets
+        ; then lets other programs run, and that stopped Windows.  Nor
+        ; getsockopt's SO_ERROR for a connection refused: asked of a refused
+        ; socket it ended Windows.  So: connected once it has a peer; given
+        ; up after ten seconds.
+        mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 16
         apush   wl_c                            ; getpeername(c, &address, &16): there is one once connected
         apushw  wl_sel
         apush   WL_WSET
         apushw  wl_sel
         apush   WL_ONE
-        push    eax
-        mov     eax, 953
-        call    wl_err
-        pop     eax
         ws      WS_peername
-        push    eax
-        mov     eax, 954
-        call    wl_err
-        pop     eax
         or      ax, ax
         jz      st_d1
-        mov     eax, 957
-        call    wl_err
 st_dw:  VxDcall VMM_Get_System_Time
         sub     eax, wl_until
         js      st_d0
@@ -1339,10 +1325,7 @@ st_dw:  VxDcall VMM_Get_System_Time
 st_d0:  ret
 st_d1:  call    wl_isup
         ret
-st_d9:  mov     eax, 956
-        call    wl_err
-        mov     wl_upat, 0
-        VxDcall VMM_Get_System_Time
+st_d9:  VxDcall VMM_Get_System_Time
         sub     eax, 20000                      ; (so that the rest is the short one)
         mov     wl_upat, eax
         call    wl_drop
