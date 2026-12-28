@@ -245,14 +245,14 @@ wl_tick proc near
         call    wl_ask
         mov     eax, 20
         cmp     byte ptr wl_st, WL_UP
-        je      wt_1
+        je      wlt_1
         mov     eax, 100
         cmp     byte ptr wl_st, WL_LISTEN
-        je      wt_1
+        je      wlt_1
         cmp     byte ptr wl_st, WL_DIAL
-        je      wt_1
+        je      wlt_1
         mov     eax, 500
-wt_1:   call    wl_arm
+wlt_1:   call    wl_arm
 wt_ret: ret
 wl_tick endp
 
@@ -486,7 +486,7 @@ wm_no:  stc
 wl_mem  endp
 
 ; Try again in EAX ms.
-wl_rest proc near
+wl_pause proc near
         push    eax
         VxDcall VMM_Get_System_Time
         pop     ecx
@@ -494,7 +494,7 @@ wl_rest proc near
         mov     wl_until, eax
         mov     byte ptr wl_st, WL_REST
         ret
-wl_rest endp
+wl_pause endp
 
 ; ESI = a socket: its calls are to come back at once.
 wl_nowait proc near
@@ -510,7 +510,7 @@ wl_nowait proc near
 wl_nowait endp
 
 ; The address at WL_ADDR: EAX = the four bytes, the port is ours.
-wl_addr proc near
+wl_setaddr proc near
         mov     edi, wl_lin
         mov     word ptr [edi+WL_ADDR], 2
         mov     [edi+WL_ADDR+4], eax
@@ -521,7 +521,7 @@ wl_addr proc near
         mov     [edi+WL_ADDR+8], eax
         mov     [edi+WL_ADDR+12], eax
         ret
-wl_addr endp
+wl_setaddr endp
 
 ; The connection is there (wl_c).
 wl_isup proc near
@@ -619,7 +619,7 @@ wd_2:   mov     al, WNS_DIAL
         mov     eax, 5000
         ja      wd_3
         mov     eax, 30000
-wd_3:   call    wl_rest
+wd_3:   call    wl_pause
         ret
 wl_drop endp
 
@@ -721,13 +721,13 @@ st_l6:  call    wl_note
         ret
 st_later:
         mov     eax, 2000
-        call    wl_rest
+        call    wl_pause
         ret
 st_nosock:                                      ; no TCP/IP in this Windows (yet): look again now and then
         mov     al, WNS_NOSOCK
         call    wl_note
         mov     eax, 30000
-        call    wl_rest
+        call    wl_pause
         ret
 
 ; --- the peer's name
@@ -769,7 +769,7 @@ st_n9:  ws      WS_error
         mov     al, WNS_NONAME
         call    wl_note
         mov     eax, 30000
-        call    wl_rest
+        call    wl_pause
         ret
 
 ; --- a socket: to listen on, or to connect with
@@ -790,7 +790,7 @@ st_s0:  wpushi  2                               ; socket(AF_INET, SOCK_STREAM, 0
         ws      WS_error
         call    wl_err
         mov     eax, 5000
-        call    wl_rest
+        call    wl_pause
         ret
 st_s1:  push    esi
         call    wl_nowait
@@ -808,7 +808,7 @@ st_s1:  push    esi
         wpushi  2
         ws      WS_setopt
         xor     eax, eax
-        call    wl_addr
+        call    wl_setaddr
         wpushi  wl_s                            ; bind(s, &address, 16)
         wpushw  wl_sel
         wpushi  WL_ADDR
@@ -831,11 +831,11 @@ st_s9:  ws      WS_error
         ws      WS_close
         mov     wl_s, 0FFFFh
         mov     eax, 5000
-        call    wl_rest
+        call    wl_pause
         ret
 st_out: mov     wl_c, esi
         mov     eax, wl_peer
-        call    wl_addr
+        call    wl_setaddr
         wpushi  wl_c                            ; connect(c, &address, 16): "would wait" is the usual answer
         wpushw  wl_sel
         wpushi  WL_ADDR
@@ -953,10 +953,10 @@ wl_accept proc near
         push    esi
         mov     eax, wl_c
         cmp     eax, 0FFFFh
-        je      wc_1
+        je      wla_1
         wpushi  eax
         ws      WS_close
-wc_1:   pop     esi
+wla_1:   pop     esi
         mov     wl_c, esi
         call    wl_isup
 wc_ret: ret
@@ -1015,21 +1015,21 @@ far2lin proc near
         push    esi
         movzx   esi, ax
         shr     eax, 16
-        jz      fl_no
+        jz      f2l_no
         push    0
         push    eax
         push    sys_vm
         VxDcall VMM_SelectorMapFlat
         add     esp, 12
         cmp     eax, -1
-        je      fl_no
+        je      f2l_no
         add     eax, esi
         pop     esi
         pop     edx
         pop     ecx
         clc
         ret
-fl_no:  pop     esi
+f2l_no:  pop     esi
         pop     edx
         pop     ecx
         stc
