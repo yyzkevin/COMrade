@@ -314,7 +314,7 @@ WIN_INFO's flag 10h is clear).
   comrade/memfind.py): the memory itself never crosses the link. One search at a time; it runs in slices from a
   time-out (256 pages that are there, or 32768 that are not, or 12 ms, then 2 ms to Windows), so the machine goes on
   meanwhile, and it holds the places it finds until they are fetched. First byte:
-  - `0 | flags:1 (0) | start:4 | length:4 (0: to the end of the address space) | places:1 (0: 64) | pages a slice:2
+  - `0 | flags:1 (bit 0: every address a page shows at) | start:4 | length:4 (0: to the end of the address space) | places:1 (0: 64) | pages a slice:2
     (0: 256) | kind:1 | ...` begin. → `status:1` (BUSY while one runs; BAD_ARGS for a pattern it cannot take).
     - kind 1, bytes under a mask: `n:1 (1..128) | pattern[n] | mask[n]`: a place matches where `(memory AND mask) =
       pattern` for each byte. Mask FF is the exact byte, 00 any byte, DF either case of a letter (the pattern's byte in
@@ -326,8 +326,8 @@ WIN_INFO's flag 10h is clear).
       to go back to; beyond that the place is "no" and counted (gave up). A step it does not know, or one outside the
       program, is "no".
   - `1` how it stands. → `status:1 | state:1 | kind:1 | next:4 | last:4 | held:1 | found:4 | pages passed:4 | pages
-    looked through:4 | gave up:4 | ms:4 | slices:4`. state: 0 none, 1 running, 2 done, 3 stopped, 4 full (it holds as
-    many places as were asked for: fetch them and send `4`). `ms` is the time spent searching, without the waits.
+    looked through:4 | gave up:4 | ms:4 | slices:4 | pages seen before:4` (40 bytes). state: 0 none, 1 running, 2 done, 3 stopped, 4 full (it holds as
+    many places as were asked for: fetch them and send `4`). `ms` is the time from its start to now or to its end, less the time it stood full.
   - `2` stop. → `status:1`.
   - `3 | from:1` the places held, from that one, as many as fit the answer. → `status:1 | count:1 | count x (address:4
     | length:2 | before:1 | n:1 | bytes[32])`: `n` bytes of memory beginning `before` bytes ahead of the place (up to
@@ -339,7 +339,12 @@ WIN_INFO's flag 10h is clear).
   - What is searched: pages that are there (present in the page tables) and nothing else; nothing is touched to find
     out, so no fault and nothing read back from the swap file. A place must lie within its page and the next. The
     first megabyte and the HMA are the system VM's (as MEM_READ has them); that same memory seen again at the system
-    VM's high address is left out, as are the device's own buffers and the request, which hold the pattern. On
+    VM's high address is left out. Windows shows the same page of memory at more than one address (3.1 shows nearly
+    all of it two or three times), so each page of memory is looked through once, at the lowest address in the range
+    that shows it, and the others are counted (pages seen before); flag bit 0 has every address looked through. The
+    table for this covers the first 512 MB of memory. The pages that hold the device's own buffers and COMRADE's
+    resident part (the pattern, earlier places and the link's packets are in them) are left out by the page of
+    memory, at whatever address they show. On
     Windows 95 the addresses 00400000-7FFFFFFF are the memory of whichever 32-bit program runs when a slice runs.
   - An older COMRADE.EXE answers ERROR with BAD_ARGS; so does the agent on Windows NT.
 

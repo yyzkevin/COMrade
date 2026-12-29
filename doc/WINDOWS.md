@@ -269,6 +269,11 @@ packet driver's link (the card is COMRADE's), a second link while one is there, 
   moment is looked through; what is not mapped is passed over a table at a time. Memory that Windows has paged out
   to disk is **not** searched (the device never touches a page that is not present, so it cannot fault or make
   Windows read the swap file).
+- **Each page once**: Windows shows the same memory at several addresses (on 3.1 a program's text shows at its
+  place in the first megabyte or the heap, and again twice further up). The device looks through each page of
+  memory once, at the lowest address that shows it, so a string that is there once is found once.
+  `Windows.mem_find(every_view=True)` (`probe.py find text,a`) gives every address instead. COMRADE's own memory
+  (the device's buffers and the resident part, where the pattern itself and the link's packets are) is left out.
 - **While it runs** Windows goes on: the search works in slices of at most 1 MB or 12 ms from a time-out. It holds
   up to 64 places at a time; the bridge fetches them and has it go on.
 - **Whose a place is**: each place comes with the bytes around it, and for the first few the segment of the system
