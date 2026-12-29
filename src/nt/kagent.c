@@ -902,19 +902,19 @@ static ULONG param( HANDLE h, PCWSTR name, ULONG deflt )
   return *(PULONG)v->Data;
 }
 
-/* Is Windows' own serial driver there already?  Then this driver was not loaded at boot and the port is not its to take. */
-static BOOLEAN serial_is_loaded( void )
+/* Was this driver loaded at boot, or later, on demand?  Later, Windows' own serial driver has the port
+   and it is not this driver's to take.  The sign: the SOFTWARE part of the registry, which Windows only
+   brings in well after every boot driver has started. */
+static BOOLEAN loaded_late( void )
 {
-  static const PCWSTR names[] = { L"\\Device\\Serial0", L"\\Device\\Serial1" };
-  ULONG i;
-  for ( i = 0; i < 2; i++ ) {
-    UNICODE_STRING u;
-    PFILE_OBJECT   fo;
-    PDEVICE_OBJECT dev;
-    RtlInitUnicodeString( &u, names[i] );
-    if ( NT_SUCCESS( IoGetDeviceObjectPointer( &u, FILE_READ_ATTRIBUTES, &fo, &dev ) ) ) { ObDereferenceObject( fo ); return TRUE; }
-  }
-  return FALSE;
+  UNICODE_STRING    u;
+  OBJECT_ATTRIBUTES oa;
+  HANDLE            h;
+  RtlInitUnicodeString( &u, L"\\Registry\\Machine\\SOFTWARE" );
+  InitializeObjectAttributes( &oa, &u, OBJ_CASE_INSENSITIVE, NULL, NULL );
+  if ( !NT_SUCCESS( ZwOpenKey( &h, KEY_QUERY_VALUE, &oa ) ) ) return FALSE;
+  ZwClose( h );
+  return TRUE;
 }
 
 VOID k_start( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
@@ -951,7 +951,7 @@ VOID k_start( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
   ZwClose( h );
   if ( !cfg_port || cfg_port > 0xFFF8 ) return;                  /* no serial port asked for */
   if ( KdComPortInUse == (PUCHAR)cfg_port ) return;             /* the kernel debugger has it */
-  if ( serial_is_loaded( ) ) return;                            /* not loaded at boot: Windows has the port */
+  if ( loaded_late( ) ) return;                                 /* not loaded at boot: Windows has the port */
   if ( !uart_init( ) ) return;
 
   /* Taken, the way the kernel debugger's port is: Windows' serial driver passes it over. */

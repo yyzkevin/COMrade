@@ -121,7 +121,8 @@ static int kserial_open( void )
   DWORD inf[ 4 ], got = 0;
   if ( g_drv == INVALID_HANDLE_VALUE || cfg_com < 1 || cfg_com > 4 ) return 0;
   memset( inf, 0, sizeof( inf ) );
-  if ( !drv_ioctl( IOCTL_COMRADNT_SER_INFO, NULL, 0, inf, sizeof( inf ), &got ) || got != sizeof( inf ) ) return 0;
+  rq.addr = 0; rq.len = 0; rq.value = 0;
+  if ( !drv_ioctl( IOCTL_COMRADNT_SER_INFO, &rq, sizeof( rq ), inf, sizeof( inf ), &got ) || got != sizeof( inf ) ) return 0;
   if ( !( inf[3] & 1 ) || inf[0] != ports[ cfg_com - 1 ] ) return 0;
   rq.addr = 1; rq.len = 0; rq.value = 0;
   if ( !drv_ioctl( IOCTL_COMRADNT_SER_ATTACH, &rq, sizeof( rq ), NULL, 0, &got ) ) return 0;
