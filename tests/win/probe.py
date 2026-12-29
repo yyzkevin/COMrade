@@ -114,7 +114,8 @@ async def main(argv):
                 clk = __import__("time").monotonic
                 t0 = clk()
                 r = await w.mem_find(pat, kinds[0], start, length, "i" in kinds, "w" in kinds, max_matches=mx,
-                                     timeout_s=float(os.environ.get("FIND_TIMEOUT", "120")), every_view="a" in kinds)
+                                     timeout_s=float(os.environ.get("FIND_TIMEOUT", "120")), every_view="a" in kinds,
+                                     whose=int(os.environ.get("FIND_SHOW", "12")))
                 st = r["state"]
                 print(f"find: {len(r['matches'])} places, {r['stopped']}, {clk() - t0:.2f} s; device "
                       f"{st.get('ms')} ms in {st.get('slices')} slices, {st.get('pages')} pages passed, "

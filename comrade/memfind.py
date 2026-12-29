@@ -511,7 +511,7 @@ def unpack_state(p: bytes) -> dict:
     st, kind, cur, last, held, total, pages, there, gave, ms, ticks = struct.unpack_from("<BBIIBIIIIII", p, 1)
     return {"state": STATES.get(st, str(st)), "state_code": st, "kind": kind, "next": cur, "last": last, "held": held,
             "found": total, "pages": pages, "pages_there": there, "gave_up": gave, "ms": ms, "slices": ticks,
-            "pages_seen_before": struct.unpack_from("<I", p, 37)[0] if len(p) >= 41 else 0}
+            "pages_seen_before": struct.unpack_from("<I", p, 36)[0] if len(p) >= 40 else 0}
 
 
 def unpack_hits(p: bytes) -> list:

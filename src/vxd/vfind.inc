@@ -58,7 +58,7 @@ FJ_TICK_MS      equ 2               ; between slices
 FJ_BUDGET_MS    equ 12              ; a slice ends early after this long
 FJ_BATCH        equ 1024            ; page-table entries fetched at a time
 FJ_SEENFRAMES   equ 20000h          ; pages of the machine's own memory told apart (512 MB)
-FJ_XMAX         equ 40              ; pages of the resident part left out
+FJ_XMAX         equ 64              ; pages left out, whole or in part
 
 _LDATA  segment dword public use32 'CODE'
 
@@ -86,6 +86,7 @@ fj_seen         dd      0                   ; -> a bit for each page of memory l
 fj_dups         dd      0                   ; pages passed because they were seen at another address
 fj_claim        dd      -1                  ; the page (as asked for) whose bit this search set last
 fj_xn           dd      0
+fj_xdone        dd      0
 fj_plen         dd      0
 fj_proglen      dd      0
 fj_p            dd      0                   ; the page in hand, as asked for
@@ -739,7 +740,16 @@ xb_2:   push    eax
         inc     fj_xn
 xb_3:   mov     eax, edi
         jmp     xb_1
-xb_end: popad
+xb_end: ; --- and this device's own buffers, which show at a second address too
+        mov     eax, offset fj_lo
+        mov     edx, offset fj_hi
+        xor     ebx, ebx
+        cmp     ebx, fj_xdone
+        jne     xb_out
+        inc     fj_xdone
+        jmp     xb_1
+xb_out: mov     fj_xdone, 0
+        popad
         ret
 fj_xbuild endp
 
