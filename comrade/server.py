@@ -852,8 +852,9 @@ async def status(machine: MachineArg = None) -> dict:
                       ": Windows is still starting, or its COMRADE service isn't running") +
                       ". What works: nt_status, nt_drivers, nt_registry, nt_hold, mem_read / mem_write, io_in / "
                       "io_out, file_read / file_write (a path, or \\SystemRoot\\...), reboot.")
-    if getattr(cm, "nt_stop", None):
-        st["last_stop"] = {"text": cm.nt_stop.get("text"), "seconds_ago": round(time.time() - cm.nt_stop.get("at", 0))}
+    last = getattr(cm, "nt_stop", None) if st.get("connected") else None    # (a machine with only a screen has no link to ask)
+    if last:
+        st["last_stop"] = {"text": last.get("text"), "seconds_ago": round(time.time() - last.get("at", 0))}
     if st["connected"]:
         try:
             st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
