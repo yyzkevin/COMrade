@@ -81,6 +81,7 @@ static KEVENT     s_wake;                   /* bytes came in (the service's) */
 static KMUTEX     k_mutex;                  /* one request at a time */
 static volatile BOOLEAN s_attached = FALSE;
 static BOOLEAN    k_stopped = FALSE, k_held = FALSE, k_release = FALSE, k_thread_on = FALSE;
+static volatile BOOLEAN k_down = FALSE;     /* Windows is shutting down: nothing of its own is asked of it any more */
 static ULONG      k_tick0 = 0, k_inc = 100000;
 static ULONG      k_major = 0, k_minor = 0, k_build = 0;
 static ULONG      k_stop[ 5 ];
@@ -339,7 +340,7 @@ static void mods_refresh( void )
 
   ZwQuerySystemInformation( 11, &need, 0, &need );            /* how much it takes */
   if ( !need || need > 0x40000 ) need = 0x10000;
-  buf = (PUCHAR)ExAllocatePool( PagedPool, need + 4096 );
+  buf = (PUCHAR)ExAllocatePool( NonPagedPool, need + 4096 );     /* (never paged: nothing here may wait for the disk) */
   if ( !buf ) return;
   if ( NT_SUCCESS( ZwQuerySystemInformation( 11, buf, need + 4096, &need ) ) ) {
     n = *(PULONG)buf;
@@ -610,12 +611,13 @@ static ULONG k_reg( const UCHAR *p, ULONG plen, UCHAR *out )
 /* NT_INFO -> [status][flags][major][minor][build:2][up ms:4][modules:2][port:2][irq][baud:4]
               [stop code:4][its four parameters:16][bytes lost:4][hold s:2]
    flags: 1 the service has the line, 2 the line has its interrupt, 4 Windows has stopped,
-          8 held at its start, 16 the driver has the serial port */
+          8 held at its start, 16 the driver has the serial port, 32 Windows is shutting down */
 static ULONG k_info( UCHAR *out )
 {
   ULONG i;
   out[0] = ST_OK;
-  out[1] = (UCHAR)( ( s_attached ? 1 : 0 ) | ( u_irqmode ? 2 : 0 ) | ( k_stopped ? 4 : 0 ) | ( k_held ? 8 : 0 ) | ( u_on ? 16 : 0 ) );
+  out[1] = (UCHAR)( ( s_attached ? 1 : 0 ) | ( u_irqmode ? 2 : 0 ) | ( k_stopped ? 4 : 0 ) | ( k_held ? 8 : 0 ) | ( u_on ? 16 : 0 )
+                    | ( k_down ? 32 : 0 ) );
   out[2] = (UCHAR)k_major; out[3] = (UCHAR)k_minor; wr16( out + 4, k_build );
   wr32( out + 6, uptime_ms( ) ); wr16( out + 10, mods_n );
   wr16( out + 12, cfg_port ); out[14] = (UCHAR)cfg_irq; wr32( out + 15, cfg_baud );
@@ -628,7 +630,7 @@ static ULONG k_info( UCHAR *out )
 static ULONG k_mods( const UCHAR *p, ULONG plen, UCHAR *out, int mode )
 {
   ULONG from = plen >= 2 ? rd16( p ) : 0, o = 4, cnt = 0, i, k;
-  if ( mode != MODE_STOP ) mods_refresh( );
+  if ( mode != MODE_STOP && !k_down ) mods_refresh( );
   out[0] = ST_OK; out[3] = 0;
   for ( i = from; i < mods_n; i++ ) {
     for ( k = 0; mods[i].name[k]; k++ ) ;
@@ -709,16 +711,16 @@ ULONG k_handle( UCHAR op, const UCHAR *p, ULONG plen, UCHAR *out, UCHAR *rop, in
       return 22;
 
     case OP_FILE_READ:
-      if ( mode == MODE_STOP ) { *rop = OP_FILE_DATA; fill( out, 0, 11 ); out[0] = ST_ACCESS; return 11; }
+      if ( mode == MODE_STOP || k_down ) { *rop = OP_FILE_DATA; fill( out, 0, 11 ); out[0] = ST_ACCESS; return 11; }
       *rop = OP_FILE_DATA;
       { ULONG n = k_file_read( p, plen, out ); if ( !n ) break; return n; }
     case OP_FILE_WRITE:
       *rop = OP_FILE_WROK;
-      if ( mode == MODE_STOP ) { fill( out, 0, 5 ); out[0] = ST_ACCESS; return 5; }
+      if ( mode == MODE_STOP || k_down ) { fill( out, 0, 5 ); out[0] = ST_ACCESS; return 5; }
       { ULONG n = k_file_write( p, plen, out ); if ( !n ) break; return n; }
     case OP_FILE_HASH:
       *rop = OP_FILE_HASH_OK;
-      if ( mode == MODE_STOP ) { fill( out, 0, 9 ); out[0] = ST_ACCESS; return 9; }
+      if ( mode == MODE_STOP || k_down ) { fill( out, 0, 9 ); out[0] = ST_ACCESS; return 9; }
       { ULONG n = k_file_hash( p, plen, out ); if ( !n ) break; return n; }
 
     case OP_NT_INFO:
@@ -726,7 +728,7 @@ ULONG k_handle( UCHAR op, const UCHAR *p, ULONG plen, UCHAR *out, UCHAR *rop, in
     case OP_NT_MODS:
       return k_mods( p, plen, out, mode );
     case OP_NT_REG:
-      if ( mode == MODE_STOP ) { out[0] = ST_ACCESS; return 1; }
+      if ( mode == MODE_STOP || k_down ) { out[0] = ST_ACCESS; return 1; }
       return k_reg( p, plen, out );
     case OP_NT_HOLD:                             /* [0] how it stands, [1] hold (at the start), [2] let Windows go on,
                                                     [3][seconds:2] how long a stop waits for the host -> [status][held][stopped] */
@@ -809,7 +811,7 @@ static VOID NTAPI k_thread( PVOID ctx )
       b = rx[ rx_t ]; rx_t = ( rx_t + 1 ) & RMASK;
       k_byte( b, MODE_THREAD );
     }
-    if ( ( ++n & 7 ) == 0 && ( !mods_n || TICKS - mods_at > 300 ) ) {        /* now and then: what is loaded, for a stop */
+    if ( !k_down && ( ++n & 7 ) == 0 && ( !mods_n || TICKS - mods_at > 300 ) ) {   /* now and then: what is loaded, for a stop */
       KeWaitForSingleObject( &k_mutex, Executive, KernelMode, FALSE, NULL );
       mods_refresh( );
       KeReleaseMutex( &k_mutex, FALSE );
@@ -876,6 +878,12 @@ VOID k_serial_wait( ULONG ms )
   t.LowPart = (ULONG)( -(LONG)( ms * 10000 ) ); t.HighPart = -1;       /* (relative: negative, in 100 ns) */
   KeWaitForSingleObject( &s_wake, Executive, KernelMode, FALSE, &t );
 }
+
+/* Windows is shutting down (driver.c is told so before the registry and the disks are put away).  From
+   here on the driver asks Windows for nothing that could wait on them: no files, no registry, no new
+   list of modules.  Left to go on asking, its thread could be waiting for a page that never comes while
+   holding what the shutdown itself needs next - and Windows would never finish shutting down. */
+VOID k_shutdown( VOID ) { k_down = TRUE; }
 
 VOID k_lock( VOID )   { KeWaitForSingleObject( &k_mutex, Executive, KernelMode, FALSE, NULL ); }
 VOID k_unlock( VOID ) { KeReleaseMutex( &k_mutex, FALSE ); }

@@ -414,7 +414,8 @@ and passes these four down to the driver; when it lets go or ends, the driver gr
 - **NT_INFO** (0x31) → `status:1 | flags:1 | major:1 | minor:1 | build:2 | up_ms:4 | modules:2 | port:2 | irq:1 |
   baud:4 | stop_code:4 | 4 x param:4 | bytes_lost:4 | stop_wait_s:2` (45 bytes). flags: 1 the service has the line, 2
   the line is run by its interrupt (else polled each clock tick), 4 Windows has stopped, 8 it is held at the
-  driver's start, 16 the driver has the serial port (it was loaded at boot). `up_ms`: since the driver started.
+  driver's start, 16 the driver has the serial port (it was loaded at boot), 32 Windows is shutting down (files and
+  the registry then say `ACCESS`, and the list of modules is as it was). `up_ms`: since the driver started.
   `bytes_lost`: received bytes the driver had no room for.
 - **NT_MODS** (0x32) `from:2` → `status:1 | count:2 | more:1 | count x (base:4 | size:4 | len:1 | name)`: what the
   kernel has loaded (itself, the HAL, every driver), in its order, from the `from`-th. Inside a stop: as it was

@@ -19,6 +19,7 @@ VOID    k_serial_wait( ULONG ms );
 ULONG   k_serial_read( UCHAR *out, ULONG cap );
 VOID    k_serial_write( const UCHAR *p, ULONG n );
 ULONG   k_handle( UCHAR op, const UCHAR *p, ULONG plen, UCHAR *out, UCHAR *rop, int mode );
+VOID    k_shutdown( VOID );                  /* Windows is shutting down */
 VOID    k_lock( VOID );
 VOID    k_unlock( VOID );
 

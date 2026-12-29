@@ -906,6 +906,7 @@ async def nt_status(machine: MachineArg = None) -> dict:
     info = protocol.unpack_nt_info(await _nt_ask(cm, protocol.Op.NT_INFO))
     out = {"answering": ("kernel driver, Windows STOPPED" if info["stopped"] else
                          "kernel driver, Windows HELD at its start" if info["held"] else
+                         "kernel driver, Windows is shutting down" if info.get("shutting_down") and win.get("mode") == "nt-kernel" else
                          "kernel driver" if win.get("mode") == "nt-kernel" else "service"),
            "windows": info["version"], "build": info["build"], "up_s": round(info["up_ms"] / 1000.0, 1),
            "modules_loaded": info["modules"], "driver_has_serial": info["driver_has_serial"],

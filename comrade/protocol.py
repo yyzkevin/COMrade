@@ -912,7 +912,8 @@ def unpack_nt_info(p: bytes) -> dict:
     flags, major, minor, build, up, nmod, port, irq, baud = struct.unpack_from("<BBBHIHHBI", p, 1)
     code, p1, p2, p3, p4, lost, wait = struct.unpack_from("<IIIIIIH", p, 19)
     out = {"service_attached": bool(flags & 1), "serial_by_interrupt": bool(flags & 2), "stopped": bool(flags & 4),
-           "held": bool(flags & 8), "driver_has_serial": bool(flags & 16), "version": f"{major}.{minor:02d}",
+           "held": bool(flags & 8), "driver_has_serial": bool(flags & 16), "shutting_down": bool(flags & 32),
+           "version": f"{major}.{minor:02d}",
            "build": build, "up_ms": up, "modules": nmod, "port": port, "irq": irq, "baud": baud,
            "bytes_lost": lost, "stop_wait_s": wait}
     if flags & 4:

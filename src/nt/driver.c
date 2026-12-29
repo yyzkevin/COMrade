@@ -102,6 +102,13 @@ static NTSTATUS NTAPI dispatch_open_close( PDEVICE_OBJECT dev, PIRP irp )
   return done( irp, STATUS_SUCCESS, 0 );
 }
 
+static NTSTATUS NTAPI dispatch_shutdown( PDEVICE_OBJECT dev, PIRP irp )
+{
+  (void)dev;
+  k_shutdown( );
+  return done( irp, STATUS_SUCCESS, 0 );
+}
+
 static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
 {
   PIO_STACK_LOCATION sp   = IoGetCurrentIrpStackLocation( irp );
@@ -240,7 +247,7 @@ static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
 static VOID NTAPI unload( PDRIVER_OBJECT drv )
 {
   IoDeleteSymbolicLink( &g_dos );
-  if ( drv->DeviceObject ) IoDeleteDevice( drv->DeviceObject );
+  if ( drv->DeviceObject ) { IoUnregisterShutdownNotification( drv->DeviceObject ); IoDeleteDevice( drv->DeviceObject ); }
 }
 
 NTSTATUS NTAPI DriverEntry( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
@@ -261,6 +268,8 @@ NTSTATUS NTAPI DriverEntry( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
   drv->MajorFunction[ IRP_MJ_CREATE ]         = dispatch_open_close;
   drv->MajorFunction[ IRP_MJ_CLOSE ]          = dispatch_open_close;
   drv->MajorFunction[ IRP_MJ_DEVICE_CONTROL ] = dispatch_control;
+  drv->MajorFunction[ IRP_MJ_SHUTDOWN ]       = dispatch_shutdown;
+  IoRegisterShutdownNotification( dev );
 
   /* The serial line and the protocol in the kernel, if the driver's settings ask for a port and it was
      loaded early enough to have it (kagent.c).  A driver that has the line stays: it can't be unloaded. */
