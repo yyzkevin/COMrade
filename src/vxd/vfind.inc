@@ -79,6 +79,7 @@ fj_gaveup       dd      0
 fj_ms           dd      0                   ; time spent, without the waits for a fetch
 fj_t0           dd      0
 fj_ticks        dd      0
+fj_rxn          dd      0                   ; slices given up in a row for bytes waiting in the port
 fj_tm           dd      0
 fj_req_lo       dd      0                   ; in the page in hand: not from here
 fj_req_hi       dd      0                   ;   to here (the resident part's own memory)
@@ -573,7 +574,11 @@ fj_tick proc near
         cmp     fj_state, FJ_RUN
         jne     ft_end
         call    fj_rxwait                       ; bytes still waiting from before: nothing this time,
-        jc      ft_yield                        ;   the resident part first
+        jnc     ft_go                           ;   the resident part first (but not for ever: a port
+        inc     fj_rxn                          ;   nobody empties must not stop the search)
+        cmp     fj_rxn, 250
+        jb      ft_yield
+ft_go:  mov     fj_rxn, 0
         inc     fj_ticks
         mov     fj_pcount, 0                    ; the page tables are read afresh in each slice: between two,
                                                 ; Windows runs, and a page that was there may be gone (a picture
