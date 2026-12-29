@@ -65,6 +65,15 @@ async def main():
     check("WIN_INFO says it lists windows", info["windows_list"], info)
     await w.triggers_disarm()
     await strokes("esc", "esc")
+    for _ in range(6):                                           # a Notepad left open by an earlier run: close it
+        old = next((t for t in await w.windows() if t["visible"] and t["cls"] == "Notepad"), None)
+        if old is None:
+            break
+        await w.click(old["x"] + old["w"] // 2, old["y"] + 12)
+        await asyncio.sleep(0.5)
+        await strokes("alt f4", pause=1.0)
+        if any(t["visible"] and t["cls"] == "#32770" and t["title"] == "Notepad" for t in await w.windows()):
+            await strokes("n", pause=1.0)
 
     # 1. the top-level windows
     tops = await w.windows()
