@@ -54,7 +54,7 @@ async def main(argv):
     cm = ConnectionManager(op_timeout=15.0)
     await cm.start(open_stream)
     w = windows.Windows(cm)
-    armed_at = __import__("time").monotonic()
+    armed_at = time.monotonic()
     try:
         while cmds:
             c = cmds.pop(0)
@@ -191,7 +191,7 @@ async def main(argv):
                 r = await w.triggers_arm(n, kind, cond, steps, repeat="repeat" in kw, times=int(kw.get("repeat", 0)),
                                          poll_ms=int(kw.get("poll", 0)), gap_ms=int(kw.get("gap", 0)),
                                          limit_s=kw.get("limit", 600.0))
-                armed_at = __import__("time").monotonic()
+                armed_at = time.monotonic()
                 print("warm:", r)
             elif c == "wlist":
                 r = await w.triggers_list()
@@ -206,7 +206,6 @@ async def main(argv):
                 await w.triggers_silence(int(cmds.pop(0)))
                 print("wsilence: set")
             elif c == "wevents":
-                import time
                 end = time.monotonic() + float(cmds.pop(0))
                 while time.monotonic() < end:
                     for ev in await w.trigger_events(min(0.5, max(0.0, end - time.monotonic()))):
@@ -217,7 +216,6 @@ async def main(argv):
                 await w.disarm()
                 print("disarm: done")
             elif c == "events":
-                import time
                 end = time.monotonic() + float(cmds.pop(0))
                 while time.monotonic() < end:
                     try:
