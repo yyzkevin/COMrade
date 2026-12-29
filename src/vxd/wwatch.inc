@@ -95,6 +95,8 @@ wr_count        dd      0
 wr_hash         dd      0
 wr_cost         dd      0               ; ms the last look at the screen took (for WIN_WATCH [1])
 wr_looks        dd      0
+tsr_in          db      0               ; ev_tsr (wui.inc) is in the resident part right now
+                align   4
 ww_rest         dd      0               ; no look at the screen before then: Windows gets two parts in three
 wr_pal          db      1024 dup (0)
 wr_bits         db      0
@@ -546,6 +548,8 @@ wt2_n2: add     esi, W_SIZE
         call    sys_event
 wt2_4:  call    ww_rep_any                      ; something to tell: offered, and again
         jz      wt2_5
+        cmp     tsr_in, 0                       ; (not while the resident part is at the one before)
+        jne     wt2_5
         mov     eax, ww_now
         sub     eax, ww_offer
         cmp     eax, 50
@@ -1319,6 +1323,7 @@ wq_2:   cmp     ww_fast, 0
         VxDcall VTD_End_Min_Int_Period
 wq_3:   mov     ww_due, 0
         mov     wa_busy, 0
+        mov     tsr_in, 0
         popad
         ret
 ww_exit endp

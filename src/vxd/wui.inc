@@ -1420,7 +1420,9 @@ ev_make endp
 ; asks back for the event (do_event) and sends it; if not it returns at
 ; once, and tm_proc comes here again.  EBX = the VM, EBP = its registers.
 ev_tsr proc near
-        mov     ev_dbg, 1
+        cmp     byte ptr tsr_in, 0              ; one at a time: while the resident part runs, the next
+        jne     et_ret                          ; event of ours can come up inside it (and so on, deeper
+        mov     ev_dbg, 1                       ; each time, until the stack is gone)
         cmp     ev_pending, 0
         jne     et_go
         call    ww_rep_any                      ; (wwatch.inc) or a watch has something to tell
@@ -1439,6 +1441,7 @@ et_go:
         mov     ev_dbg, 3
         sub     esp, CR_SIZE
         mov     edi, esp
+        mov     byte ptr tsr_in, 1
         VxDcall VMM_Save_Client_State
         VxDcall VMM_Begin_Nest_V86_Exec
         mov     esi, blk_lin
@@ -1452,6 +1455,7 @@ et_go:
         mov     esi, esp
         VxDcall VMM_Restore_Client_State
         add     esp, CR_SIZE
+        mov     byte ptr tsr_in, 0
 et_ret: ret
 ev_tsr endp
 
