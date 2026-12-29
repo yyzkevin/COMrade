@@ -713,7 +713,15 @@ ft_absent:
         call    fj_nextpg
         jc      ft_done
         dec     fj_holes
+        jz      ft_yield
+        test    fj_holes, 0FFh                  ; (a long run of pages that aren't there takes its time too)
         jnz     ft_page
+        call    fj_rxwait
+        jc      ft_yield
+        VxDcall VMM_Get_System_Time
+        sub     eax, fj_tick0
+        cmp     eax, FJ_BUDGET_MS
+        jb      ft_page
 ft_yield:
         call    fj_arm
         jmp     ft_end
