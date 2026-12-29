@@ -24,6 +24,7 @@
 
 #include <ntddk.h>
 #include "comradnt.h"
+#include "kdrv.h"
 
 #define PAGE  0x1000UL
 
@@ -46,7 +47,7 @@ static NTSTATUS done( PIRP irp, NTSTATUS st, ULONG info )
 }
 
 /* Copy to or from physical memory, a mapping at a time. */
-static NTSTATUS phys_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
+NTSTATUS k_phys_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
 {
   PHYSICAL_ADDRESS pa;
   PVOID            va;
@@ -66,7 +67,7 @@ static NTSTATUS phys_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
 /* Copy to or from a linear address, page by page through the page's physical
    address.  Every page is checked before anything is copied, so a refused
    request has changed nothing. */
-static NTSTATUS virt_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
+NTSTATUS k_virt_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
 {
   ULONG a, end;
 
@@ -86,7 +87,7 @@ static NTSTATUS virt_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
     if ( !MmIsAddressValid( (PVOID)addr ) ) return STATUS_ACCESS_VIOLATION;
     pa.QuadPart = ( (PHYS_OF)MmGetPhysicalAddress )( (PVOID)addr );
     if ( pa.HighPart || !pa.LowPart ) return STATUS_ACCESS_VIOLATION;
-    st = phys_copy( pa.LowPart, buf, n, write );
+    st = k_phys_copy( pa.LowPart, buf, n, write );
     if ( !NT_SUCCESS( st ) ) return st;
     addr += n; buf += n; len -= n;
   }
@@ -96,6 +97,8 @@ static NTSTATUS virt_copy( ULONG addr, PUCHAR buf, ULONG len, BOOLEAN write )
 static NTSTATUS NTAPI dispatch_open_close( PDEVICE_OBJECT dev, PIRP irp )
 {
   (void)dev;
+  /* The last handle closed (the service ended, however it ended): the line is the driver's again. */
+  if ( IoGetCurrentIrpStackLocation( irp )->MajorFunction != IRP_MJ_CREATE ) k_attach( FALSE );
   return done( irp, STATUS_SUCCESS, 0 );
 }
 
@@ -123,8 +126,8 @@ static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
     case IOCTL_COMRADNT_PHYS_READ:
     case IOCTL_COMRADNT_VIRT_READ:
       if ( rq.len > COMRADNT_MAX || out < rq.len ) return done( irp, STATUS_BUFFER_TOO_SMALL, 0 );
-      st = ( code == IOCTL_COMRADNT_PHYS_READ ) ? phys_copy( rq.addr, buf, rq.len, FALSE )
-                                                : virt_copy( rq.addr, buf, rq.len, FALSE );
+      st = ( code == IOCTL_COMRADNT_PHYS_READ ) ? k_phys_copy( rq.addr, buf, rq.len, FALSE )
+                                                : k_virt_copy( rq.addr, buf, rq.len, FALSE );
       return done( irp, st, NT_SUCCESS( st ) ? rq.len : 0 );
 
     case IOCTL_COMRADNT_PHYS_WRITE:
@@ -132,8 +135,8 @@ static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
       if ( rq.len > COMRADNT_MAX || in < sizeof( COMRADNT_REQ ) + rq.len )
         return done( irp, STATUS_INVALID_PARAMETER, 0 );
       st = ( code == IOCTL_COMRADNT_PHYS_WRITE )
-             ? phys_copy( rq.addr, buf + sizeof( COMRADNT_REQ ), rq.len, TRUE )
-             : virt_copy( rq.addr, buf + sizeof( COMRADNT_REQ ), rq.len, TRUE );
+             ? k_phys_copy( rq.addr, buf + sizeof( COMRADNT_REQ ), rq.len, TRUE )
+             : k_virt_copy( rq.addr, buf + sizeof( COMRADNT_REQ ), rq.len, TRUE );
       return done( irp, st, 0 );
 
     case IOCTL_COMRADNT_VIRT_FRAMES: {
@@ -172,6 +175,46 @@ static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
       return done( irp, STATUS_SUCCESS, PAGE );
     }
 
+    case IOCTL_COMRADNT_SER_INFO:
+      if ( out < 4 * sizeof( ULONG ) ) return done( irp, STATUS_BUFFER_TOO_SMALL, 0 );
+      k_serial_info( (PULONG)buf );
+      return done( irp, STATUS_SUCCESS, 4 * sizeof( ULONG ) );
+
+    case IOCTL_COMRADNT_SER_ATTACH:
+      if ( !k_serial_on( ) ) return done( irp, STATUS_DEVICE_NOT_READY, 0 );
+      k_attach( (BOOLEAN)( rq.addr != 0 ) );
+      return done( irp, STATUS_SUCCESS, 0 );
+
+    case IOCTL_COMRADNT_SER_READ: {
+      ULONG n;
+      if ( !k_serial_on( ) ) return done( irp, STATUS_DEVICE_NOT_READY, 0 );
+      if ( rq.len > out ) rq.len = out;
+      k_serial_wait( rq.value > 2000 ? 2000 : rq.value );
+      n = k_serial_read( buf, rq.len );
+      return done( irp, STATUS_SUCCESS, n );
+    }
+
+    case IOCTL_COMRADNT_SER_WRITE:
+      if ( !k_serial_on( ) ) return done( irp, STATUS_DEVICE_NOT_READY, 0 );
+      if ( in < sizeof( COMRADNT_REQ ) + rq.len ) return done( irp, STATUS_INVALID_PARAMETER, 0 );
+      k_serial_write( buf + sizeof( COMRADNT_REQ ), rq.len );
+      return done( irp, STATUS_SUCCESS, 0 );
+
+    case IOCTL_COMRADNT_REQUEST: {
+      static UCHAR rin[ 8192 ], rout[ COMRADNT_ANSWER_MAX ];
+      UCHAR rop = 0;
+      ULONG n;
+      if ( rq.len > sizeof( rin ) || in < sizeof( COMRADNT_REQ ) + rq.len || out < COMRADNT_ANSWER_MAX )
+        return done( irp, STATUS_INVALID_PARAMETER, 0 );
+      k_lock( );
+      RtlCopyMemory( rin, buf + sizeof( COMRADNT_REQ ), rq.len );
+      n = k_handle( (UCHAR)rq.addr, rin, rq.len, rout + 1, &rop, 0 );
+      rout[0] = rop;
+      RtlCopyMemory( buf, rout, n + 1 );
+      k_unlock( );
+      return done( irp, STATUS_SUCCESS, n + 1 );
+    }
+
     case IOCTL_COMRADNT_PORT_IN: {
       ULONG v;
       if ( out < sizeof( ULONG ) || rq.addr > 0xFFFF ) return done( irp, STATUS_INVALID_PARAMETER, 0 );
@@ -205,7 +248,6 @@ NTSTATUS NTAPI DriverEntry( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
   PDEVICE_OBJECT dev;
   NTSTATUS       st;
 
-  (void)reg;
   RtlInitUnicodeString( &g_nt,  COMRADNT_DEVICE_NT );
   RtlInitUnicodeString( &g_dos, COMRADNT_DEVICE_DOS );
 
@@ -219,6 +261,10 @@ NTSTATUS NTAPI DriverEntry( PDRIVER_OBJECT drv, PUNICODE_STRING reg )
   drv->MajorFunction[ IRP_MJ_CREATE ]         = dispatch_open_close;
   drv->MajorFunction[ IRP_MJ_CLOSE ]          = dispatch_open_close;
   drv->MajorFunction[ IRP_MJ_DEVICE_CONTROL ] = dispatch_control;
-  drv->DriverUnload = unload;
+
+  /* The serial line and the protocol in the kernel, if the driver's settings ask for a port and it was
+     loaded early enough to have it (kagent.c).  A driver that has the line stays: it can't be unloaded. */
+  k_start( drv, reg );
+  drv->DriverUnload = k_serial_on( ) ? NULL : unload;
   return STATUS_SUCCESS;
 }

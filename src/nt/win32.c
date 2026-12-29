@@ -52,6 +52,7 @@ static char     cfg_host[ 128 ] = "";           /* /connect */
 static unsigned cfg_port = 0;
 static char     cfg_id[ 16 ] = "";              /* /ID: the pairing code */
 static int      cfg_nodriver = 0;
+static int      cfg_noboot = 0;                 /* /noboot: the driver is not loaded at boot and doesn't take the serial port */
 
 static void say( const char *fmt, ... );
 
@@ -103,6 +104,90 @@ static int serial_open( void )
   g_com_rd.hEvent = CreateEvent( NULL, TRUE, FALSE, NULL );
   g_com_wr.hEvent = CreateEvent( NULL, TRUE, FALSE, NULL );
   return 1;
+}
+
+static HANDLE g_drv;                             /* the driver, opened further down */
+static BOOL   drv_ioctl( DWORD code, void *in, DWORD inlen, void *out, DWORD outlen, DWORD *got );
+
+/* ---- the serial line kept by the driver (kagent.c): loaded at boot it took the port itself, and
+   answers on it alone until this service attaches.  Then the line is read and written through it. ---- */
+
+static int g_kser = 0;
+
+static int kserial_open( void )
+{
+  static const unsigned ports[] = { 0x3F8, 0x2F8, 0x3E8, 0x2E8 };
+  COMRADNT_REQ rq;
+  DWORD inf[ 4 ], got = 0;
+  if ( g_drv == INVALID_HANDLE_VALUE || cfg_com < 1 || cfg_com > 4 ) return 0;
+  memset( inf, 0, sizeof( inf ) );
+  if ( !drv_ioctl( IOCTL_COMRADNT_SER_INFO, NULL, 0, inf, sizeof( inf ), &got ) || got != sizeof( inf ) ) return 0;
+  if ( !( inf[3] & 1 ) || inf[0] != ports[ cfg_com - 1 ] ) return 0;
+  rq.addr = 1; rq.len = 0; rq.value = 0;
+  if ( !drv_ioctl( IOCTL_COMRADNT_SER_ATTACH, &rq, sizeof( rq ), NULL, 0, &got ) ) return 0;
+  g_kser = 1;
+  return 1;
+}
+
+static void kserial_close( void )
+{
+  COMRADNT_REQ rq;
+  DWORD got;
+  if ( !g_kser || g_drv == INVALID_HANDLE_VALUE ) return;
+  rq.addr = 0; rq.len = 0; rq.value = 0;
+  drv_ioctl( IOCTL_COMRADNT_SER_ATTACH, &rq, sizeof( rq ), NULL, 0, &got );
+  g_kser = 0;
+}
+
+static DWORD WINAPI kserial_thread( LPVOID arg )
+{
+  static uint8_t buf[ 4096 ];
+  (void)arg;
+  EnterCriticalSection( &g_lock );
+  core_hello( LINK_SERIAL );
+  LeaveCriticalSection( &g_lock );
+  while ( WaitForSingleObject( g_stop, 0 ) != WAIT_OBJECT_0 ) {
+    COMRADNT_REQ rq;
+    DWORD n = 0;
+    rq.addr = 0; rq.len = sizeof( buf ); rq.value = 250;
+    if ( !drv_ioctl( IOCTL_COMRADNT_SER_READ, &rq, sizeof( rq ), buf, sizeof( buf ), &n ) ) { Sleep( 250 ); continue; }
+    if ( n ) {
+      EnterCriticalSection( &g_lock );
+      core_feed( LINK_SERIAL, buf, n );
+      LeaveCriticalSection( &g_lock );
+    }
+  }
+  return 0;
+}
+
+static void kserial_tx( const uint8_t *p, unsigned n )
+{
+  static uint8_t buf[ sizeof( COMRADNT_REQ ) + 4096 ];
+  COMRADNT_REQ *rq = (COMRADNT_REQ *)buf;
+  DWORD got;
+  while ( n ) {
+    unsigned k = n > 4096 ? 4096 : n;
+    rq->addr = 0; rq->len = k; rq->value = 0;
+    memcpy( buf + sizeof( COMRADNT_REQ ), p, k );
+    if ( !drv_ioctl( IOCTL_COMRADNT_SER_WRITE, buf, sizeof( COMRADNT_REQ ) + k, NULL, 0, &got ) ) return;
+    p += k; n -= k;
+  }
+}
+
+/* The requests the driver answers itself (NT_INFO, NT_MODS, NT_REG, NT_HOLD), passed down. */
+uint8_t os_kernel( uint8_t op, const uint8_t *p, unsigned plen, uint8_t *out, unsigned *outlen, uint8_t *rop )
+{
+  static uint8_t in[ sizeof( COMRADNT_REQ ) + 8192 ], ans[ COMRADNT_ANSWER_MAX ];
+  COMRADNT_REQ *rq = (COMRADNT_REQ *)in;
+  DWORD got = 0;
+  if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
+  if ( plen > 8192 ) return ST_BAD_ARGS;
+  rq->addr = op; rq->len = plen; rq->value = 0;
+  memcpy( in + sizeof( COMRADNT_REQ ), p, plen );
+  if ( !drv_ioctl( IOCTL_COMRADNT_REQUEST, in, sizeof( COMRADNT_REQ ) + plen, ans, sizeof( ans ), &got ) || got < 1 ) return ST_OTHER;
+  *rop = ans[0]; *outlen = got - 1;
+  memcpy( out, ans + 1, got - 1 );
+  return ST_OK;
 }
 
 static DWORD WINAPI serial_thread( LPVOID arg )
@@ -403,6 +488,8 @@ void os_link_tx( int link, const uint8_t *p, unsigned n )
       if ( k <= 0 ) return;
       p += k; n -= (unsigned)k;
     }
+  } else if ( g_kser ) {
+    kserial_tx( p, n );
   } else if ( g_com != INVALID_HANDLE_VALUE ) {
     serial_tx( p, n );
   }
@@ -457,7 +544,24 @@ static void exe_dir( char *out, unsigned cap )
 
 static HANDLE driver_open_dev( void )
 {
-  return CreateFileA( COMRADNT_DEVICE_WIN32, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL );
+  return CreateFileA( COMRADNT_DEVICE_WIN32, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL );
+}
+
+/* One request of the driver.  The handle is overlapped: each thread's request is its own, so the
+   serial thread's read, which waits in the driver for bytes, holds nobody else's up. */
+static DWORD g_tls_ev = 0xFFFFFFFFUL;
+
+static BOOL drv_ioctl( DWORD code, void *in, DWORD inlen, void *out, DWORD outlen, DWORD *got )
+{
+  OVERLAPPED ov;
+  HANDLE ev = (HANDLE)TlsGetValue( g_tls_ev );
+  if ( !ev ) { ev = CreateEvent( NULL, TRUE, FALSE, NULL ); TlsSetValue( g_tls_ev, (LPVOID)ev ); }
+  memset( &ov, 0, sizeof( ov ) );
+  ov.hEvent = ev;
+  *got = 0;
+  if ( DeviceIoControl( g_drv, code, in, inlen, out, outlen, got, &ov ) ) return TRUE;
+  if ( GetLastError( ) != ERROR_IO_PENDING ) return FALSE;
+  return GetOverlappedResult( g_drv, &ov, got, TRUE );
 }
 
 /* Open COMRADNT.SYS, having the service control manager load it first if it
@@ -492,7 +596,7 @@ static void driver_open( void )
     g_drv = driver_open_dev( );
   }
   if ( g_drv == INVALID_HANDLE_VALUE ) { say( "the driver: not there; memory and ports are refused" ); return; }
-  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_VERSION, NULL, 0, &ver, sizeof( ver ), &got, NULL ) || ver != COMRADNT_VERSION ) {
+  if ( !drv_ioctl( IOCTL_COMRADNT_VERSION, NULL, 0, &ver, sizeof( ver ), &got ) || ver != COMRADNT_VERSION ) {
     /* An older driver is still loaded (the files were renewed while it ran):
        have it unloaded and the one on the disk loaded. */
     CloseHandle( g_drv ); g_drv = INVALID_HANDLE_VALUE;
@@ -510,7 +614,7 @@ static void driver_open( void )
     g_drv = driver_open_dev( );
     got = 0;
     if ( g_drv == INVALID_HANDLE_VALUE
-         || !DeviceIoControl( g_drv, IOCTL_COMRADNT_VERSION, NULL, 0, &got, sizeof( got ), &scratch, NULL ) || got != COMRADNT_VERSION ) {
+         || !drv_ioctl( IOCTL_COMRADNT_VERSION, NULL, 0, &got, sizeof( got ), &scratch ) || got != COMRADNT_VERSION ) {
       say( "the driver: version %lu, this program wants %d", ver, COMRADNT_VERSION );
       if ( g_drv != INVALID_HANDLE_VALUE ) CloseHandle( g_drv );
       g_drv = INVALID_HANDLE_VALUE;
@@ -526,7 +630,7 @@ static uint8_t drv_read( DWORD code, uint32_t addr, unsigned len, uint8_t *out )
   if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
   if ( len > COMRADNT_MAX ) return ST_BAD_ARGS;
   rq->addr = addr; rq->len = len; rq->value = 0;
-  if ( !DeviceIoControl( g_drv, code, buf, sizeof( COMRADNT_REQ ), buf, sizeof( buf ), &got, NULL ) || got != len )
+  if ( !drv_ioctl( code, buf, sizeof( COMRADNT_REQ ), buf, sizeof( buf ), &got ) || got != len )
     return ST_NOT_FOUND;                          /* no memory at that address */
   memcpy( out, buf, len );
   return ST_OK;
@@ -541,7 +645,7 @@ static uint8_t drv_write( DWORD code, uint32_t addr, unsigned len, const uint8_t
   if ( len > COMRADNT_MAX ) return ST_BAD_ARGS;
   rq->addr = addr; rq->len = len; rq->value = 0;
   memcpy( buf + sizeof( COMRADNT_REQ ), data, len );
-  if ( !DeviceIoControl( g_drv, code, buf, sizeof( COMRADNT_REQ ) + len, NULL, 0, &got, NULL ) ) return ST_NOT_FOUND;
+  if ( !drv_ioctl( code, buf, sizeof( COMRADNT_REQ ) + len, NULL, 0, &got ) ) return ST_NOT_FOUND;
   return ST_OK;
 }
 
@@ -567,7 +671,7 @@ uint8_t os_frames( uint32_t addr, unsigned pages, uint32_t *frames )
     if ( !ram || ms.dwTotalPhys > 0xFFC00000UL ) ram = 0x100000UL;
   }
   rq.addr = addr; rq.len = pages; rq.value = ram;
-  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_VIRT_FRAMES, &rq, sizeof( rq ), frames, pages * sizeof( uint32_t ), &got, NULL )
+  if ( !drv_ioctl( IOCTL_COMRADNT_VIRT_FRAMES, &rq, sizeof( rq ), frames, pages * sizeof( uint32_t ), &got )
        || got != pages * sizeof( uint32_t ) ) return ST_ACCESS;
   return ST_OK;
 }
@@ -578,7 +682,7 @@ uint8_t os_frame_read( uint32_t frame, uint8_t *page )
   DWORD got = 0;
   if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
   rq.addr = frame; rq.len = 4096; rq.value = 0;
-  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_FRAME_READ, &rq, sizeof( rq ), page, 4096, &got, NULL ) || got != 4096 )
+  if ( !drv_ioctl( IOCTL_COMRADNT_FRAME_READ, &rq, sizeof( rq ), page, 4096, &got ) || got != 4096 )
     return ST_NOT_FOUND;
   return ST_OK;
 }
@@ -635,7 +739,7 @@ uint8_t os_io_in( unsigned port, unsigned width, uint32_t *value )
   DWORD v = 0, got = 0;
   if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
   rq.addr = port; rq.len = width; rq.value = 0;
-  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_PORT_IN, &rq, sizeof( rq ), &v, sizeof( v ), &got, NULL ) ) return ST_OTHER;
+  if ( !drv_ioctl( IOCTL_COMRADNT_PORT_IN, &rq, sizeof( rq ), &v, sizeof( v ), &got ) ) return ST_OTHER;
   *value = v;
   return ST_OK;
 }
@@ -646,7 +750,7 @@ uint8_t os_io_out( unsigned port, unsigned width, uint32_t value )
   DWORD got = 0;
   if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
   rq.addr = port; rq.len = width; rq.value = value;
-  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_PORT_OUT, &rq, sizeof( rq ), NULL, 0, &got, NULL ) ) return ST_OTHER;
+  if ( !drv_ioctl( IOCTL_COMRADNT_PORT_OUT, &rq, sizeof( rq ), NULL, 0, &got ) ) return ST_OTHER;
   return ST_OK;
 }
 
@@ -655,7 +759,7 @@ uint8_t os_io_out( unsigned port, unsigned width, uint32_t value )
 void os_info( os_info_t *i )
 {
   DWORD v = GetVersion( );
-  i->serial_on = (uint8_t)( g_com != INVALID_HANDLE_VALUE );
+  i->serial_on = (uint8_t)( g_com != INVALID_HANDLE_VALUE || g_kser );
   i->net_on = (uint8_t)( act_mode != 0 );
   i->net_connected = (uint8_t)g_net_up;
   i->net_paired = (uint8_t)g_paired;
@@ -1387,12 +1491,16 @@ static int agent_start( void )
   core_init( );
   g_tick_ev = CreateEvent( NULL, FALSE, FALSE, NULL );
   g_tls_desk = TlsAlloc( );
+  g_tls_ev = TlsAlloc( );
   u32 = GetModuleHandleA( "USER32.DLL" );
   if ( u32 ) g_sendinput = (SENDINPUT)GetProcAddress( u32, "SendInput" );
   WSAStartup( 0x0101, &wsa );
   driver_open( );
   shell_start( );
-  if ( cfg_com && serial_open( ) ) {
+  if ( cfg_com && kserial_open( ) ) {            /* the driver has the port (it was loaded at boot) */
+    CloseHandle( CreateThread( NULL, 0, kserial_thread, NULL, 0, &tid ) );
+    links++;
+  } else if ( cfg_com && serial_open( ) ) {
     CloseHandle( CreateThread( NULL, 0, serial_thread, NULL, 0, &tid ) );
     links++;
   }
@@ -1410,6 +1518,7 @@ static int agent_start( void )
 static void agent_stop( void )
 {
   shell_stop( 0 );
+  kserial_close( );                              /* the line is the driver's again: it answers until the next start */
   if ( g_drv != INVALID_HANDLE_VALUE ) { CloseHandle( g_drv ); g_drv = INVALID_HANDLE_VALUE; }
 }
 
@@ -1467,6 +1576,144 @@ static void stop_and_wait( SC_HANDLE svc )
   }
 }
 
+/* ---- the driver as a boot driver ----
+
+   With a serial link the driver is set to be loaded at boot (by the loader, with the kernel) and to
+   take the port itself: it then answers from the first moments of Windows' start, and in a stop.
+   A boot driver that can't be loaded can keep Windows from starting, so before it is made one its
+   imports are looked up in this Windows' own kernel and HAL: a name that isn't there, and it stays
+   a driver loaded on demand, as before. */
+
+static BYTE *whole_file( const char *path, DWORD *size )
+{
+  HANDLE h = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+  BYTE  *d;
+  DWORD  n = 0;
+  if ( h == INVALID_HANDLE_VALUE ) return NULL;
+  *size = GetFileSize( h, NULL );
+  d = (BYTE *)malloc( *size + 16 );
+  if ( d && ( !ReadFile( h, d, *size, &n, NULL ) || n != *size ) ) { free( d ); d = NULL; }
+  CloseHandle( h );
+  return d;
+}
+
+static DWORD pe_off( const BYTE *d, DWORD size, DWORD rva )
+{
+  DWORD pe = *(DWORD *)( d + 0x3C ), n = *(WORD *)( d + pe + 6 ), first = pe + 24 + *(WORD *)( d + pe + 20 ), i;
+  for ( i = 0; i < n; i++ ) {
+    const DWORD *sec = (const DWORD *)( d + first + i * 40 + 8 );      /* virtual size, rva, raw size, raw offset */
+    DWORD len = sec[0] > sec[2] ? sec[0] : sec[2];
+    if ( rva >= sec[1] && rva < sec[1] + len ) { rva = rva - sec[1] + sec[3]; break; }
+  }
+  return rva < size ? rva : 0;
+}
+
+static int pe_exports( const BYTE *d, DWORD size, const char *name )
+{
+  DWORD pe = *(DWORD *)( d + 0x3C ), e = pe_off( d, size, *(DWORD *)( d + pe + 24 + 96 ) ), n, names, i;
+  if ( !e ) return 0;
+  n = *(DWORD *)( d + e + 24 ); names = pe_off( d, size, *(DWORD *)( d + e + 32 ) );
+  for ( i = 0; i < n; i++ )
+    if ( !strcmp( (const char *)d + pe_off( d, size, *(DWORD *)( d + names + 4 * i ) ), name ) ) return 1;
+  return 0;
+}
+
+/* Every name the driver imports: is it exported?  -> 1 yes; else `gone` says the first that isn't. */
+static int imports_there( const char *sys, char *gone )
+{
+  char  dir[ MAX_PATH ], path[ MAX_PATH + 32 ];
+  DWORD ds = 0, ks = 0, hs = 0, pe, i, ok = 1;
+  BYTE *d, *k, *h;
+  GetSystemDirectoryA( dir, MAX_PATH );
+  d = whole_file( sys, &ds );
+  sprintf( path, "%s\\ntoskrnl.exe", dir ); k = whole_file( path, &ks );
+  sprintf( path, "%s\\hal.dll", dir ); h = whole_file( path, &hs );
+  strcpy( gone, "the driver, the kernel or the HAL can't be read" );
+  if ( !d || !k || !h || ds < 0x200 ) ok = 0;
+  if ( ok ) {
+    pe = *(DWORD *)( d + 0x3C );
+    i = pe_off( d, ds, *(DWORD *)( d + pe + 24 + 104 ) );
+    for ( ; ok && i && *(DWORD *)( d + i + 12 ); i += 20 ) {
+      const char *dll = (const char *)d + pe_off( d, ds, *(DWORD *)( d + i + 12 ) );
+      DWORD t = pe_off( d, ds, *(DWORD *)( d + i ) ? *(DWORD *)( d + i ) : *(DWORD *)( d + i + 16 ) );
+      int   kern = !stricmp( dll, "ntoskrnl.exe" );
+      if ( !kern && stricmp( dll, "hal.dll" ) ) { sprintf( gone, "%.40s", dll ); ok = 0; break; }
+      for ( ; t && *(DWORD *)( d + t ); t += 4 ) {
+        const char *nm = (const char *)d + pe_off( d, ds, *(DWORD *)( d + t ) ) + 2;
+        if ( !( kern ? pe_exports( k, ks, nm ) : pe_exports( h, hs, nm ) ) ) { sprintf( gone, "%.20s: %.60s", dll, nm ); ok = 0; break; }
+      }
+    }
+  }
+  if ( d ) free( d );
+  if ( k ) free( k );
+  if ( h ) free( h );
+  return (int)ok;
+}
+
+static void set_dword( HKEY k, const char *name, DWORD v )
+{
+  RegSetValueExA( k, name, 0, REG_DWORD, (const BYTE *)&v, sizeof( v ) );
+}
+
+/* Register the driver: at boot with the serial port (boot), or on demand.  Says what it did. */
+static void driver_install( SC_HANDLE scm, int boot )
+{
+  static const unsigned ports[] = { 0x3F8, 0x2F8, 0x3E8, 0x2E8 }, irqs[] = { 4, 3, 4, 3 };
+  static char group[ 8192 ];
+  char src[ MAX_PATH + 16 ], dst[ MAX_PATH + 40 ], gone[ 128 ], key[ 160 ];
+  const char *bin;
+  SC_HANDLE svc;
+  HKEY  k;
+  DWORD n, type;
+
+  exe_dir( src, MAX_PATH );
+  strcat( src, "COMRADNT.SYS" );
+  if ( GetFileAttributesA( src ) == 0xFFFFFFFFUL ) { printf( "COMRADNT.SYS isn't beside this program: no driver (memory and ports are refused).\n" ); return; }
+  if ( boot && !imports_there( src, gone ) ) {
+    printf( "The driver stays loaded on demand: this Windows lacks something it needs at boot (%s).\n", gone );
+    boot = 0;
+  }
+  group[0] = 0;
+  if ( boot ) {
+    /* into Windows' own drivers directory (the loader reads boot drivers from under the system root),
+       and into the first group of drivers that the loader starts */
+    GetSystemDirectoryA( dst, MAX_PATH );
+    strcat( dst, "\\drivers\\COMRADNT.SYS" );
+    if ( !CopyFileA( src, dst, FALSE ) ) {
+      printf( "The driver can't be copied to %s (error %lu): it stays loaded on demand.\n", dst, GetLastError( ) );
+      boot = 0;
+    }
+    if ( RegOpenKeyExA( HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\ServiceGroupOrder", 0, KEY_READ, &k ) == ERROR_SUCCESS ) {
+      n = sizeof( group ) - 2;
+      memset( group, 0, sizeof( group ) );
+      if ( RegQueryValueExA( k, "List", NULL, &type, (BYTE *)group, &n ) != ERROR_SUCCESS ) group[0] = 0;
+      if ( strlen( group ) > 100 ) group[0] = 0;  /* (the first string of the list is the group) */
+      RegCloseKey( k );
+    }
+  }
+  bin = boot ? "System32\\Drivers\\COMRADNT.SYS" : src;
+  svc = OpenServiceA( scm, COMRADNT_SERVICE, SERVICE_ALL_ACCESS );
+  if ( svc ) {
+    ChangeServiceConfigA( svc, SERVICE_KERNEL_DRIVER, boot ? SERVICE_BOOT_START : SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                          bin, boot && group[0] ? group : "", NULL, NULL, NULL, NULL, NULL );
+  } else {
+    svc = CreateServiceA( scm, COMRADNT_SERVICE, "COMRADE kernel driver", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                          boot ? SERVICE_BOOT_START : SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                          bin, boot && group[0] ? group : NULL, NULL, NULL, NULL, NULL );
+  }
+  if ( !svc ) { printf( "The driver can't be registered (error %lu).\n", GetLastError( ) ); return; }
+  CloseServiceHandle( svc );
+  sprintf( key, "SYSTEM\\CurrentControlSet\\Services\\%s\\Parameters", COMRADNT_SERVICE );
+  if ( RegCreateKeyExA( HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &n ) == ERROR_SUCCESS ) {
+    set_dword( k, "Port", boot ? ports[ cfg_com - 1 ] : 0 );
+    set_dword( k, "Irq", boot ? irqs[ cfg_com - 1 ] : 0 );
+    set_dword( k, "Baud", cfg_baud );
+    RegCloseKey( k );
+  }
+  if ( boot ) printf( "The driver is loaded at boot from now on and keeps COM%d itself: from the next restart it answers\n"
+                      "from the first moments of Windows' start, and when Windows stops.\n", cfg_com );
+}
+
 static int install( const char *args )
 {
   SC_HANDLE scm, svc;
@@ -1487,6 +1734,7 @@ static int install( const char *args )
                           SERVICE_ERROR_NORMAL, bin, NULL, NULL, NULL, NULL, NULL );
   }
   if ( !svc ) { printf( "The service can't be installed (error %lu).\n", GetLastError( ) ); CloseServiceHandle( scm ); return 1; }
+  if ( !cfg_nodriver ) driver_install( scm, cfg_com >= 1 && cfg_com <= 4 && !cfg_noboot );
   if ( !StartServiceA( svc, 0, NULL ) ) printf( "Installed, but it didn't start (error %lu).\n", GetLastError( ) );
   else printf( "COMRADE is installed and running:%s\nIt starts with Windows from now on.\n", args );
   CloseServiceHandle( svc );
@@ -1510,7 +1758,13 @@ static int uninstall( void )
   remove_one( scm, SERVICE_NAME );
   remove_one( scm, COMRADNT_SERVICE );
   CloseServiceHandle( scm );
-  printf( "COMRADE and its driver are removed.\n" );
+  {
+    char dst[ MAX_PATH + 40 ];
+    GetSystemDirectoryA( dst, MAX_PATH );
+    strcat( dst, "\\drivers\\COMRADNT.SYS" );
+    DeleteFileA( dst );
+  }
+  printf( "COMRADE and its driver are removed. (A driver that was loaded at boot keeps the serial port until the next restart.)\n" );
   return 0;
 }
 
@@ -1527,7 +1781,9 @@ static void usage( void )
           "  /listen PORT                wait for the bridge on a TCP port\n"
           "  /connect HOST:PORT          dial the bridge (or a gateway), redialling\n"
           "  /ID code                    with /connect: the pairing code to give first\n\n"
-          "  /nodriver                   don't load COMRADNT.SYS (no memory, no ports)\n" );
+          "  /nodriver                   don't load COMRADNT.SYS (no memory, no ports)\n"
+          "  /noboot                     with /COMn: don't have the driver loaded at boot with the serial port\n"
+          "                              as its own (then nothing answers before the service runs, or in a stop)\n" );
 }
 
 static int is_opt( const char *a, const char *name )
@@ -1560,6 +1816,8 @@ static int parse( int argc, char **argv, int from, char *text )
       cfg_id[k] = 0; i++;
     } else if ( is_opt( a, "NODRIVER" ) ) {
       cfg_nodriver = 1;
+    } else if ( is_opt( a, "NOBOOT" ) ) {
+      cfg_noboot = 1;
     } else {
       printf( "%s: not understood\n\n", a );
       usage( );
@@ -1573,6 +1831,7 @@ static int parse( int argc, char **argv, int from, char *text )
   if ( cfg_host[0] ) sprintf( text + strlen( text ), " /connect %s:%u", cfg_host, cfg_port );
   if ( cfg_id[0] ) sprintf( text + strlen( text ), " /ID %s", cfg_id );
   if ( cfg_nodriver ) strcat( text, " /nodriver" );
+  if ( cfg_noboot ) strcat( text, " /noboot" );
   return 1;
 }
 

@@ -76,6 +76,19 @@
                                     host has been silent that long (0: never).  Each firing: a WIN_EVENT, first byte 2 */
 #define OP_WIN_EVENT    0x2F     /* never sent by the host: the resident part asks the device with it for the
                                     event the device said it has (resident_event) */
+/* Windows NT only (doc/NT.md, doc/PROTOCOL.md): answered by COMRADE's kernel driver there (src/nt/kagent.c),
+   by itself while it is alone on the serial line (before the service runs, and in a stop), through the
+   service otherwise. */
+#define OP_NT_INFO      0x31     /* how the driver stands: the line, the service, a stop and its code */
+#define OP_NT_MODS      0x32     /* [from:2] what the kernel has loaded: base, size, name */
+#define OP_NT_REG       0x33     /* the registry: [0] a value, [1] set one, [2] the n-th key inside, [3] the n-th
+                                    value, [4] delete a value; [key len:2][key]... */
+#define OP_NT_HOLD      0x34     /* [0] how it stands, [1] hold Windows at the driver's start, [2] let it go on
+                                    (from a hold, or from a stop), [3][seconds:2] how long a stop waits */
+#define OP_NT_INFO_OK   0xB1
+#define OP_NT_MODS_OK   0xB2
+#define OP_NT_REG_OK    0xB3
+#define OP_NT_HOLD_OK   0xB4
 /* On Windows NT the agent is a service with a kernel driver (src/nt, doc/NT.md) and answers the
    requests above itself, in the same form (WIN_UI, WIN_TRIG, WIN_WATCH, WIN_NET and WIN_FIND included);
    HELLO's "windows" byte is 3 there. */

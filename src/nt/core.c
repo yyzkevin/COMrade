@@ -633,6 +633,16 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
     case OP_WIN_WATCH:   ww_request( op, reqId, p, plen );     break;
     case OP_WIN_NET:     emit_win_net( reqId, p, plen );       break;
     case OP_WIN_FIND:    wf_request( reqId, p, plen );         break;
+    case OP_NT_INFO:
+    case OP_NT_MODS:
+    case OP_NT_REG:
+    case OP_NT_HOLD: {                   /* the kernel driver's own: it answers them alone, too, before this service runs */
+      unsigned n = 0;
+      uint8_t  rop = 0, st = os_kernel( op, p, plen, PAY, &n, &rop );
+      if ( st != ST_OK ) send_error( reqId, st );
+      else send_payload( rop, reqId, n );
+      break;
+    }
     /* the display's own registers and memory: a DOS box's, on Windows 3.1 and 95.
        NT keeps the display to its driver; the picture is WIN_GRAB's. */
     case OP_WIN_VGA:

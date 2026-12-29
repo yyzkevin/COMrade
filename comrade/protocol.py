@@ -74,6 +74,10 @@ class Op(IntEnum):
     WIN_NET = 0x2C         # the link through Windows' TCP/IP, begun and ended by a command
     WIN_WATCH = 0x30       # watches in the device that act by themselves (doc/TRIGGERS.md)
     WIN_FIND = 0x2D        # a search of memory, done on the machine (memfind.py)
+    NT_INFO = 0x31         # Windows NT: how COMRADE's kernel driver stands (doc/NT.md)
+    NT_MODS = 0x32         # what the kernel has loaded
+    NT_REG = 0x33          # the registry
+    NT_HOLD = 0x34         # hold Windows at the driver's start; let it go on (from a hold, from a stop)
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -105,6 +109,10 @@ class Op(IntEnum):
     WIN_WATCH_OK = 0xB0
     WIN_NET_OK = 0xAC
     WIN_FIND_OK = 0xAD
+    NT_INFO_OK = 0xB1
+    NT_MODS_OK = 0xB2
+    NT_REG_OK = 0xB3
+    NT_HOLD_OK = 0xB4
     WIN_EVENT = 0xAF       # unasked (reqId 0): the device has something to say
 
 
@@ -741,6 +749,9 @@ def unpack_win_event(p: bytes) -> dict:
         return {"kind": "watch", "trigger": n, "result": WATCH_RESULTS.get(what, "unknown"),
                 "watching": WATCH_NAMES.get(kind, str(kind)), "fired": fired, "firings": since, "ms": ms,
                 "steps_done": done, "steps": steps, "detail": detail}
+    if len(p) >= 25 and p[0] == 3:                          # Windows NT stopped (a blue screen): the kernel driver says so
+        code, p1, p2, p3, p4, up = struct.unpack_from("<IIIIII", p, 1)
+        return {"kind": "stop", **stop_words(code, (p1, p2, p3, p4)), "up_ms": up}
     if len(p) < 13 or p[0] != 1:
         return {"kind": "unknown", "raw": bytes(p)}
     result, stage, stages, hwnd, ctl, ms, tl = struct.unpack_from("<BBBHHIB", p, 1)
@@ -860,6 +871,165 @@ def unpack_win_watch_list(p: bytes) -> dict:
                     "steps_done": done, "steps": steps, "fired": fired, "last_ms": last, "armed_ms": armed,
                     "looks": looks, "detail": detail})
     return {"screen_look_ms": cost, "triggers": out}
+
+
+# ---- Windows NT's kernel driver (src/nt/kagent.c): NT_INFO, NT_MODS, NT_REG, NT_HOLD, and a stop's words ----
+
+STOP_NAMES = {
+    0x0A: "IRQL_NOT_LESS_OR_EQUAL", 0x1E: "KMODE_EXCEPTION_NOT_HANDLED", 0x24: "NTFS_FILE_SYSTEM",
+    0x2E: "DATA_BUS_ERROR", 0x3F: "NO_MORE_SYSTEM_PTES", 0x44: "MULTIPLE_IRP_COMPLETE_REQUESTS",
+    0x4E: "PFN_LIST_CORRUPT", 0x50: "PAGE_FAULT_IN_NONPAGED_AREA", 0x51: "REGISTRY_ERROR",
+    0x58: "FTDISK_INTERNAL_ERROR", 0x69: "IO1_INITIALIZATION_FAILED", 0x6B: "PROCESS1_INITIALIZATION_FAILED",
+    0x73: "CONFIG_LIST_FAILED", 0x74: "BAD_SYSTEM_CONFIG_INFO", 0x76: "PROCESS_HAS_LOCKED_PAGES",
+    0x77: "KERNEL_STACK_INPAGE_ERROR", 0x79: "MISMATCHED_HAL", 0x7A: "KERNEL_DATA_INPAGE_ERROR",
+    0x7B: "INACCESSIBLE_BOOT_DEVICE", 0x7F: "UNEXPECTED_KERNEL_MODE_TRAP", 0x80: "NMI_HARDWARE_FAILURE",
+    0x8E: "KERNEL_MODE_EXCEPTION_NOT_HANDLED", 0x9C: "MACHINE_CHECK_EXCEPTION", 0x9F: "DRIVER_POWER_STATE_FAILURE",
+    0xBE: "ATTEMPTED_WRITE_TO_READONLY_MEMORY", 0xC2: "BAD_POOL_CALLER", 0xC4: "DRIVER_VERIFIER_DETECTED_VIOLATION",
+    0xC5: "DRIVER_CORRUPTED_EXPOOL", 0xCE: "DRIVER_UNLOADED_WITHOUT_CANCELLING_PENDING_OPERATIONS",
+    0xD1: "DRIVER_IRQL_NOT_LESS_OR_EQUAL", 0xD8: "DRIVER_USED_EXCESSIVE_PTES", 0xE2: "MANUALLY_INITIATED_CRASH",
+    0xEA: "THREAD_STUCK_IN_DEVICE_DRIVER", 0xED: "UNMOUNTABLE_BOOT_VOLUME", 0xF2: "HARDWARE_INTERRUPT_STORM",
+    0xF4: "CRITICAL_OBJECT_TERMINATION", 0xC000021A: "STATUS_SYSTEM_PROCESS_TERMINATED",
+    0xDEADDEAD: "MANUALLY_INITIATED_CRASH1 (asked for: nt_hold crash_test)",
+    0xC0000218: "STATUS_CANNOT_LOAD_REGISTRY_FILE", 0xC0000221: "STATUS_IMAGE_CHECKSUM_MISMATCH",
+}
+REG_TYPES = {0: "none", 1: "string", 2: "expand_string", 3: "binary", 4: "dword", 7: "multi_string"}
+REG_KINDS = {v: k for k, v in REG_TYPES.items()}
+
+
+def stop_words(code: int, params) -> dict:
+    """A stop (a blue screen) as it is written: *** STOP: 0x0000007B (0x..., 0x..., 0x..., 0x...) NAME."""
+    name = STOP_NAMES.get(code, "")
+    return {"code": code, "params": list(params), "name": name,
+            "text": "*** STOP: 0x%08X (%s)%s" % (code, ", ".join("0x%08X" % v for v in params), " " + name if name else "")}
+
+
+def unpack_nt_info(p: bytes) -> dict:
+    """[status][flags][major][minor][build:2][up ms:4][modules:2][port:2][irq][baud:4][stop code:4][4 x param:4]
+    [bytes lost:4][stop wait s:2]"""
+    _win_status(p, "NT_INFO")
+    if len(p) < 45:
+        raise ProtocolError("NT_INFO: short answer")
+    flags, major, minor, build, up, nmod, port, irq, baud = struct.unpack_from("<BBBHIHHBI", p, 1)
+    code, p1, p2, p3, p4, lost, wait = struct.unpack_from("<IIIIIIH", p, 19)
+    out = {"service_attached": bool(flags & 1), "serial_by_interrupt": bool(flags & 2), "stopped": bool(flags & 4),
+           "held": bool(flags & 8), "driver_has_serial": bool(flags & 16), "version": f"{major}.{minor:02d}",
+           "build": build, "up_ms": up, "modules": nmod, "port": port, "irq": irq, "baud": baud,
+           "bytes_lost": lost, "stop_wait_s": wait}
+    if flags & 4:
+        out["stop"] = stop_words(code, (p1, p2, p3, p4))
+    return out
+
+
+def pack_nt_mods(start: int = 0) -> bytes:
+    return struct.pack("<H", start)
+
+
+def unpack_nt_mods(p: bytes) -> tuple:
+    """-> ([{base, size, name}], more)"""
+    _win_status(p, "NT_MODS")
+    if len(p) < 4:
+        raise ProtocolError("NT_MODS: short answer")
+    count, more = struct.unpack_from("<HB", p, 1)
+    out, o = [], 4
+    for _ in range(count):
+        base, size, n = struct.unpack_from("<IIB", p, o)
+        out.append({"base": base, "size": size, "name": p[o + 9:o + 9 + n].decode("latin-1")})
+        o += 9 + n
+    return out, bool(more)
+
+
+def _reg_key(key: str) -> bytes:
+    k = key.replace("/", "\\").encode("latin-1", "replace")
+    if not k or len(k) > 500:
+        raise ValueError("a registry key is HKLM\\... (or HKU\\...), 500 characters at most")
+    return struct.pack("<H", len(k)) + k
+
+
+def _reg_name(name: str) -> bytes:
+    n = (name or "").encode("latin-1", "replace")
+    if len(n) > 255:
+        raise ValueError("a value's name is 255 characters at most")
+    return bytes([len(n)]) + n
+
+
+def reg_data(kind: str, value) -> tuple:
+    """A value as a tool gives it -> (the registry's type, its bytes). string / expand_string: text; dword: a
+    number; multi_string: a list of texts; binary: bytes or hex."""
+    t = REG_KINDS.get(kind)
+    if t is None:
+        raise ValueError(f"a registry value's kind is one of {', '.join(REG_KINDS)}")
+    if t in (1, 2):
+        return t, (str(value) + "\0").encode("utf-16-le")
+    if t == 4:
+        return t, struct.pack("<I", int(value, 0) if isinstance(value, str) else int(value))
+    if t == 7:
+        return t, ("".join(str(v) + "\0" for v in value) + "\0").encode("utf-16-le")
+    return t, (bytes.fromhex(value) if isinstance(value, str) else bytes(value or b""))
+
+
+def reg_value(type_: int, data: bytes):
+    """The registry's bytes -> what a person reads: a number, a text, a list of texts, hex."""
+    if type_ == 4 and len(data) >= 4:
+        return struct.unpack_from("<I", data)[0]
+    if type_ in (1, 2):
+        return data.decode("utf-16-le", "replace").split("\0")[0]
+    if type_ == 7:
+        return [x for x in data.decode("utf-16-le", "replace").split("\0") if x]
+    return data.hex(" ")
+
+
+def pack_nt_reg_get(key: str, name: str) -> bytes:
+    return b"\x00" + _reg_key(key) + _reg_name(name)
+
+
+def pack_nt_reg_set(key: str, name: str, type_: int, data: bytes, create: bool = False) -> bytes:
+    if len(data) > 3500:
+        raise ValueError("a value set from here is 3500 bytes at most")
+    return (b"\x01" + _reg_key(key) + _reg_name(name) + struct.pack("<IH", type_, len(data)) + data
+            + (b"\x01" if create else b""))
+
+
+def pack_nt_reg_key(key: str, index: int) -> bytes:
+    return b"\x02" + _reg_key(key) + struct.pack("<I", index)
+
+
+def pack_nt_reg_value(key: str, index: int) -> bytes:
+    return b"\x03" + _reg_key(key) + struct.pack("<I", index)
+
+
+def pack_nt_reg_delete(key: str, name: str) -> bytes:
+    return b"\x04" + _reg_key(key) + _reg_name(name)
+
+
+def unpack_nt_reg_get(p: bytes) -> dict:
+    _win_status(p, "NT_REG")
+    type_, n = struct.unpack_from("<IH", p, 1)
+    data = bytes(p[7:7 + n])
+    return {"type": REG_TYPES.get(type_, str(type_)), "value": reg_value(type_, data), "bytes": len(data)}
+
+
+def unpack_nt_reg_key(p: bytes):
+    """-> the key's name, or None past the last."""
+    if p and len(p) == 1 and p[0] == Status.EOF:
+        return None
+    _win_status(p, "NT_REG")
+    return p[2:2 + p[1]].decode("latin-1")
+
+
+def unpack_nt_reg_value(p: bytes):
+    if p and len(p) == 1 and p[0] == Status.EOF:
+        return None
+    _win_status(p, "NT_REG")
+    type_, n = struct.unpack_from("<IB", p, 1)
+    name = p[6:6 + n].decode("latin-1")
+    dl = struct.unpack_from("<H", p, 6 + n)[0]
+    data = bytes(p[8 + n:8 + n + dl])
+    return {"name": name, "type": REG_TYPES.get(type_, str(type_)), "value": reg_value(type_, data)}
+
+
+def unpack_nt_hold(p: bytes) -> dict:
+    _win_status(p, "NT_HOLD")
+    return {"held": bool(p[1]) if len(p) > 1 else False, "stopped": bool(p[2]) if len(p) > 2 else False}
 
 
 # WIN_NET: the network link through Windows' own TCP/IP, begun and ended by a command. For a COMRADE that was
@@ -1058,8 +1228,9 @@ def pack_error(code: int, msg: str = "") -> bytes:
 
 # -------------------------------------------------- DOS -> host payload parsers (host side)
 
-WIN_MODES = ("none", "standard", "enhanced", "nt")      # HELLO's "windows" byte
+WIN_MODES = ("none", "standard", "enhanced", "nt", "nt-kernel")      # HELLO's "windows" byte
 WIN_MODE_NT = 3
+WIN_MODE_NT_KERNEL = 4      # Windows NT, COMRADE's kernel driver alone on the line: before its service runs, or in a stop
 
 
 def unpack_hello(p: bytes):
@@ -1089,6 +1260,12 @@ def unpack_hello(p: bytes):
         mode, vmm = p[off + 11], struct.unpack_from("<H", p, off + 12)[0]
         out["windows"] = {"mode": WIN_MODES[mode] if mode < len(WIN_MODES) else str(mode),
                           "device": bool(vmm), "version": f"{vmm >> 8}.{vmm & 255:02d}" if vmm else None}
+        if mode == WIN_MODE_NT_KERNEL:
+            # The kernel driver alone: no desktop, no shell. Memory, ports, files, the registry, the modules, a
+            # restart (NT_* and the plain requests). One more byte: 1 Windows is held at the driver's start, 2 it
+            # has stopped (a blue screen) and the driver answers from inside the stop.
+            k = p[off + 14] if len(p) > off + 14 else 0
+            out["windows"].update(device=False, kernel=True, held=bool(k & 1), stopped=bool(k & 2))
     return out
 
 

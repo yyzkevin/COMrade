@@ -62,8 +62,10 @@ wlink @"$BUILD/service.lnk"
 
 # ---- the driver ----
 # No C library (-zl), no stack checks (-s): only the kernel's own calls.
-echo "  wcc386 src/nt/driver.c"
-wcc386 -zq -bt=nt -3s -zl -s -ox -we -wx $INC -i="$WATCOM/h/nt/ddk" "$SRC/driver.c" -fo="$BUILD/driver.obj"
+for f in driver kagent; do
+  echo "  wcc386 src/nt/$f.c"
+  wcc386 -zq -bt=nt -3s -zl -s -ox -we -wx $INC -i="$WATCOM/h/nt/ddk" "$SRC/$f.c" -fo="$BUILD/$f.obj"
+done
 echo "  wlink -> dist/COMRADNT.SYS"
 cat > "$BUILD/driver.lnk" <<EOF
 option quiet
@@ -76,8 +78,13 @@ option checksum
 libpath $WATCOM/lib386/nt/ddk
 library ntoskrnl.lib
 library hal.lib
+import 'KdComPortInUse' 'HAL.DLL'.'KdComPortInUse'
+import 'KiBugCheckData' 'NTOSKRNL.EXE'.'KiBugCheckData'
+import '_ZwQuerySystemInformation@16' 'NTOSKRNL.EXE'.'ZwQuerySystemInformation'
+import '_HalReturnToFirmware@4' 'HAL.DLL'.'HalReturnToFirmware'
 name $DIST/COMRADNT.SYS
 file $BUILD/driver.obj
+file $BUILD/kagent.obj
 EOF
 wlink @"$BUILD/driver.lnk"
 # A driver is not a DLL, needs a true checksum, and may call the kernel and

@@ -39,9 +39,10 @@ import functools
 import json
 import logging
 import os
+import struct
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
@@ -844,6 +845,15 @@ async def status(machine: MachineArg = None) -> dict:
             st["note"] = ("this session is PARKED for this machine -- link_toggle takes "
                           "the DOS link when it's free; force=True takes it from the holder")
             return st
+    win = (st.get("dos") or {}).get("windows") or {}
+    if win.get("mode") == "nt-kernel":              # Windows NT: only COMRADE's kernel driver is on the line
+        st["note"] = ("Windows NT's kernel driver alone answers" + (", from inside a STOP (a blue screen)" if win.get("stopped")
+                      else ", with Windows HELD at its start" if win.get("held") else
+                      ": Windows is still starting, or its COMRADE service isn't running") +
+                      ". What works: nt_status, nt_drivers, nt_registry, nt_hold, mem_read / mem_write, io_in / "
+                      "io_out, file_read / file_write (a path, or \\SystemRoot\\...), reboot.")
+    if getattr(cm, "nt_stop", None):
+        st["last_stop"] = {"text": cm.nt_stop.get("text"), "seconds_ago": round(time.time() - cm.nt_stop.get("at", 0))}
     if st["connected"]:
         try:
             st["rtt_ms"] = round(await cm.ping(timeout=5), 1)
@@ -853,6 +863,224 @@ async def status(machine: MachineArg = None) -> dict:
     if m is not None and m.screen is not None:
         st["screen"] = await m.screen.probe()
     return st
+
+
+def _nt(machine) -> ConnectionManager:
+    """The machine's link, if it is a Windows NT one (the service, or its kernel driver alone)."""
+    cm = _cm(machine)
+    mode = ((cm.hello or {}).get("windows") or {}).get("mode")
+    if mode not in ("nt", "nt-kernel"):
+        raise RuntimeError("this is for Windows NT 4 / 2000 / XP with COMRADE's NT agent (COMRADNT): this machine "
+                           f"says it is {mode or 'plain DOS'}")
+    return cm
+
+
+async def _nt_ask(cm, op, payload: bytes = b"", timeout: float | None = None) -> bytes:
+    try:
+        _op, p = await cm.request(op, payload, timeout=timeout)
+    except protocol.DosError as exc:
+        if exc.code == protocol.Status.ACCESS:
+            raise RuntimeError("COMRADE's kernel driver isn't there on this machine (COMRADNT.SYS not loaded, or the "
+                               "service runs with /nodriver)") from exc
+        raise RuntimeError("this machine's COMRADNT is older than this request: copy the new COMRADNT.EXE and "
+                           f"COMRADNT.SYS onto it and install again ({exc})") from exc
+    return p
+
+
+@mcp.tool(name="nt_status",
+          description="Windows NT 4 / 2000 / XP: how COMRADE's kernel driver stands. The driver is loaded at boot, "
+                      "before any disk driver, and keeps the serial line itself: `answering` says who is on the line "
+                      "now: 'service' (Windows is up: every tool works), 'kernel driver' (Windows is still starting, "
+                      "or never gets as far as the service, or the service is stopped: only status, memory, ports, "
+                      "files, nt_drivers, nt_registry, nt_hold and reboot work), or 'kernel driver, Windows STOPPED' "
+                      "(a blue screen: `stop` has the code, its four parameters, its name and the driver the "
+                      "parameters point into; the driver answers from inside the stop: mem_read above 0x80000000, "
+                      "io_in / io_out, nt_drivers, and reboot or nt_hold release). `last_stop` is the last blue "
+                      "screen this bridge was told of, also after the machine restarted. `up_s` is the time since "
+                      "the driver started (seconds into Windows' start).")
+@_box_op()
+async def nt_status(machine: MachineArg = None) -> dict:
+    cm = _nt(machine)
+    hello = await cm.probe()
+    win = hello.get("windows") or {}
+    info = protocol.unpack_nt_info(await _nt_ask(cm, Op.NT_INFO))
+    out = {"answering": ("kernel driver, Windows STOPPED" if info["stopped"] else
+                         "kernel driver, Windows HELD at its start" if info["held"] else
+                         "kernel driver" if win.get("mode") == "nt-kernel" else "service"),
+           "windows": info["version"], "build": info["build"], "up_s": round(info["up_ms"] / 1000.0, 1),
+           "modules_loaded": info["modules"], "driver_has_serial": info["driver_has_serial"],
+           "serial": {"port": f"0x{info['port']:X}", "irq": info["irq"], "baud": info["baud"],
+                      "by_interrupt": info["serial_by_interrupt"], "bytes_lost": info["bytes_lost"]}
+                     if info["driver_has_serial"] else None,
+           "stop_wait_s": info["stop_wait_s"]}
+    if not info["driver_has_serial"]:
+        out["note"] = ("the driver doesn't have the serial port: it wasn't loaded at boot (installed since the last "
+                       "restart, or with /noboot, or without /COMn), so nothing answers before the service runs")
+    stop = info.get("stop") or None
+    if stop:
+        out["stop"] = await _stop_owner(cm, stop)
+    last = getattr(cm, "nt_stop", None)
+    if last:
+        out["last_stop"] = {k: last[k] for k in ("text", "name", "code", "params") if k in last}
+        out["last_stop"]["seconds_ago"] = round(time.time() - last.get("at", time.time()))
+        out["last_stop"]["up_s"] = round(last.get("up_ms", 0) / 1000.0, 1)
+    return out
+
+
+async def _nt_modules(cm) -> list:
+    out, start = [], 0
+    while True:
+        part, more = protocol.unpack_nt_mods(await _nt_ask(cm, Op.NT_MODS, protocol.pack_nt_mods(start)))
+        out += part
+        start += len(part)
+        if not more or not part:
+            return out
+
+
+async def _stop_owner(cm, stop: dict) -> dict:
+    """A stop with the modules its parameters point into (the faulting driver is usually one of them)."""
+    out = dict(stop)
+    try:
+        mods = await _nt_modules(cm)
+    except Exception:                               # noqa: BLE001 -- the stop is told without them
+        return out
+    hits = []
+    for v in stop.get("params", []):
+        for m in mods:
+            if m["base"] <= v < m["base"] + m["size"]:
+                hits.append(f"0x{v:08X} is in {m['name']} (+0x{v - m['base']:X})")
+    if hits:
+        out["points_into"] = hits
+    return out
+
+
+@mcp.tool(name="nt_drivers",
+          description="Windows NT 4 / 2000 / XP: what the kernel has loaded, in the order it loaded it (the kernel, "
+                      "the HAL, then every driver): name, base address, size. During Windows' start the list grows: "
+                      "the last entries are where the start has got to, and a start that hangs or stops shows its "
+                      "last driver here. Works with the kernel driver alone and inside a stop (the list as it was). "
+                      "`find` keeps only names that contain it. To keep a driver from loading next time: "
+                      "nt_registry set HKLM\\SYSTEM\\CurrentControlSet\\Services\\NAME, value Start, dword 4.")
+@_box_op()
+async def nt_drivers(find: Annotated[str, Field(description="Only names containing this")] = "",
+                     machine: MachineArg = None) -> dict:
+    cm = _nt(machine)
+    mods = await _nt_modules(cm)
+    rows = [{"n": i + 1, "name": m["name"], "base": f"0x{m['base']:08X}", "size": f"0x{m['size']:X}"}
+            for i, m in enumerate(mods) if find.lower() in m["name"].lower()]
+    return {"count": len(mods), "drivers": rows}
+
+
+@mcp.tool(name="nt_registry",
+          description="Windows NT 4 / 2000 / XP: read and change the registry through COMRADE's kernel driver, also "
+                      "before Windows is up (the SYSTEM hive is there from the first moment; SOFTWARE and the users' "
+                      "come later). action: 'get' a value; 'list' a key's subkeys and values; 'set' a value (kind: "
+                      "dword, string, expand_string, multi_string, binary as hex; create=true makes the key); "
+                      "'delete' a value. key: HKLM\\SYSTEM\\CurrentControlSet\\Services\\Foo (or HKU\\...). "
+                      "The usual repair: a driver or service that stops Windows is turned off with action='set', "
+                      "name='Start', kind='dword', value=4 (0 boot, 1 system, 2 automatic, 3 on demand, 4 disabled) "
+                      "under its Services key, then reboot. Changing the wrong value here can keep Windows from "
+                      "starting: read before you write, and say what you change.")
+@_box_op()
+async def nt_registry(action: Annotated[Literal["get", "list", "set", "delete"], Field(description="What to do")],
+                      key: Annotated[str, Field(description="The key: HKLM\\... or HKU\\...")],
+                      name: Annotated[str, Field(description="The value's name ('' is the key's default value)")] = "",
+                      kind: Annotated[str, Field(description="set: dword, string, expand_string, multi_string, binary")] = "dword",
+                      value: Annotated[Any, Field(description="set: the number, text, list of texts, or hex")] = None,
+                      create: Annotated[bool, Field(description="set: make the key if it isn't there")] = False,
+                      machine: MachineArg = None) -> dict:
+    cm = _nt(machine)
+    try:
+        if action == "get":
+            p = await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name))
+            return {"key": key, "name": name, **protocol.unpack_nt_reg_get(p)}
+        if action == "delete":
+            protocol._win_status(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_delete(key, name)), "NT_REG")
+            return {"key": key, "name": name, "deleted": True}
+        if action == "set":
+            if value is None:
+                raise ValueError("set needs a value")
+            type_, data = protocol.reg_data(kind, value)
+            before = None
+            try:
+                before = protocol.unpack_nt_reg_get(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
+            except protocol.DosError:
+                pass
+            protocol._win_status(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_set(key, name, type_, data, create)),
+                                 "NT_REG")
+            after = protocol.unpack_nt_reg_get(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
+            return {"key": key, "name": name, "was": before and before["value"], "now": after["value"],
+                    "type": after["type"]}
+        keys, values = [], []
+        for i in range(2000):
+            k = protocol.unpack_nt_reg_key(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_key(key, i)))
+            if k is None:
+                break
+            keys.append(k)
+        for i in range(500):
+            v = protocol.unpack_nt_reg_value(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_value(key, i)))
+            if v is None:
+                break
+            values.append(v)
+        return {"key": key, "keys": keys, "values": values}
+    except protocol.DosError as exc:
+        why = {protocol.Status.NOT_FOUND: "there is no such key or value", protocol.Status.ACCESS: "Windows refused it (or Windows "
+               "has stopped: the registry can't be reached from inside a stop)", protocol.Status.BAD_ARGS: "the key's name "
+               "isn't one (HKLM\\... or HKU\\...)"}.get(exc.code, str(exc))
+        raise RuntimeError(f"nt_registry {action} {key}\\{name}: {why}") from exc
+
+
+@mcp.tool(name="nt_hold",
+          description="Windows NT 4 / 2000 / XP, with COMRADE's kernel driver on the serial line: hold Windows or let "
+                      "it go on. action 'release': from a stop (a blue screen) the driver keeps Windows there while "
+                      "this bridge talks to it; release lets Windows finish (its memory dump, its restart if it is "
+                      "set to restart). From a hold, Windows' start goes on. action 'catch': hold Windows at the very "
+                      "beginning of its NEXT start, before any later driver has run: call reboot first (or have the "
+                      "machine restart), then this; it asks every 100 ms for up to wait_s and comes back when the "
+                      "driver holds. While held: nt_registry (turn the driver that stops Windows off), nt_drivers, "
+                      "files under \\SystemRoot\\..., memory; then nt_hold release. This is how a machine that "
+                      "stops at every start is repaired. action 'stop_wait': how many seconds a stop waits for "
+                      "this bridge's next request before Windows goes on by itself (seconds; default 20). "
+                      "action 'status': held or stopped. action 'crash_test': stop Windows on purpose (a blue "
+                      "screen, code 0xDEADDEAD), to see the stop reported and answered: whatever is open in "
+                      "Windows is lost, so only on a machine where that is fine.")
+@_box_op(patience=200.0)
+async def nt_hold(action: Annotated[Literal["status", "release", "catch", "stop_wait", "crash_test"], Field(description="What to do")] = "status",
+                  wait_s: Annotated[float, Field(description="catch: how long to go on asking")] = 120.0,
+                  seconds: Annotated[int, Field(description="stop_wait: seconds")] = 20,
+                  machine: MachineArg = None) -> dict:
+    cm = _cm(machine)
+    if action == "catch":
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < max(1.0, min(float(wait_s), 180.0)):
+            try:
+                _op, p = await cm.request(Op.NT_HOLD, b"\x01", timeout=0.15, _liveness=True)
+            except (TimeoutError, asyncio.TimeoutError, protocol.DosError, ConnectionError):
+                await asyncio.sleep(0.02)
+                continue
+            st = protocol.unpack_nt_hold(p)
+            if st["held"]:
+                return {"held": True, "after_s": round(time.monotonic() - t0, 1),
+                        "note": "Windows is held at the start of its start. nt_hold release lets it go on."}
+            await asyncio.sleep(0.1)                # Windows is running (not restarted yet, or already past it)
+        return {"held": False, "note": "the machine didn't come by its start in that time (did it restart? is the "
+                                       "driver loaded at boot? nt_status tells)"}
+    cm = _nt(machine)
+    if action == "crash_test":                      # Windows is stopped on purpose: what is open in it is lost
+        cm.drop_events()
+        try:
+            await cm.request(Op.NT_HOLD, b"\x09STOP", timeout=3.0, _liveness=True)
+        except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
+            pass
+        for _ in range(100):
+            if getattr(cm, "nt_stop", None) and time.time() - cm.nt_stop.get("at", 0) < 30:
+                return {"stopped": True, "stop": cm.nt_stop.get("text"),
+                        "note": "Windows is stopped and the driver answers from inside the stop: nt_status, then "
+                                "nt_hold release (Windows goes on to its dump and restart) or reboot."}
+            await asyncio.sleep(0.1)
+        return {"stopped": False, "note": "no stop was told of: is the driver loaded at boot with the serial port (nt_status)?"}
+    payload = {"status": b"\x00", "release": b"\x02"}.get(action) or struct.pack("<BH", 3, max(1, min(int(seconds), 3600)))
+    return protocol.unpack_nt_hold(await _nt_ask(cm, Op.NT_HOLD, payload))
 
 
 @mcp.tool(name="machines_list",

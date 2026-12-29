@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -486,6 +487,90 @@ uint8_t os_net_end( void )
   memset( &g_net, 0, sizeof( g_net ) );
   fprintf( g_log, "net end\n" ); fflush( g_log );
   return 0;
+}
+
+/* ---- the kernel driver's own requests (NT_INFO, NT_MODS, NT_REG, NT_HOLD), as kagent.c answers
+   them: here a made-up machine, enough for the bridge's side to be run.  One registry key,
+   HKLM\SYSTEM\CurrentControlSet\Services\BadDrv, with what is put into it. ---- */
+
+static struct { char name[ 32 ]; uint32_t type; uint8_t data[ 64 ]; unsigned len; int used; } g_vals[ 8 ] = {
+  { "Start", 4, { 1, 0, 0, 0 }, 4, 1 },
+  { "ImagePath", 2, { 'b', 0, 'a', 0, 'd', 0, '.', 0, 's', 0, 'y', 0, 's', 0, 0, 0 }, 16, 1 },
+};
+
+uint8_t os_kernel( uint8_t op, const uint8_t *p, unsigned plen, uint8_t *out, unsigned *outlen, uint8_t *rop )
+{
+  static const char key[] = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BadDrv";
+  static const struct { uint32_t base, size; const char *name; } mods[] = {
+    { 0x80100000u, 0x00120000u, "ntoskrnl.exe" }, { 0x80010000u, 0x0000C000u, "hal.dll" }, { 0xF7400000u, 0x00003000u, "baddrv.sys" } };
+  unsigned i, k, o;
+  *rop = (uint8_t)( op | 0x80 );
+  memset( out, 0, 64 );
+  out[0] = ST_OK;
+  switch ( op ) {
+    case OP_NT_INFO:
+      out[1] = 1 | 2 | 16; out[2] = 5; out[3] = 1; out[4] = 0x28; out[5] = 0x0A;          /* 5.01, build 2600 */
+      out[6] = 0x10; out[7] = 0x27;                                                        /* up 10000 ms */
+      out[10] = 3; out[12] = 0xF8; out[13] = 0x03; out[14] = 4; out[16] = 0xC2; out[17] = 0x01;  /* 3F8, 4, 115200 */
+      out[43] = 20;
+      *outlen = 45;
+      return ST_OK;
+    case OP_NT_MODS:
+      out[1] = 3; o = 4;
+      for ( i = 0; i < 3; i++ ) {
+        k = (unsigned)strlen( mods[i].name );
+        memcpy( out + o, &mods[i].base, 4 ); memcpy( out + o + 4, &mods[i].size, 4 ); out[ o + 8 ] = (uint8_t)k;
+        memcpy( out + o + 9, mods[i].name, k ); o += 9 + k;
+      }
+      *outlen = o;
+      return ST_OK;
+    case OP_NT_HOLD:
+      *outlen = 3;
+      return ST_OK;
+    case OP_NT_REG: {
+      unsigned kl, n;
+      const uint8_t *q;
+      *outlen = 1;
+      if ( plen < 3 || plen < 3 + ( kl = p[1] | ( p[2] << 8 ) ) ) { out[0] = ST_BAD_ARGS; return ST_OK; }
+      if ( kl != sizeof( key ) - 1 || strncasecmp( (const char *)p + 3, key, kl ) ) { out[0] = ST_NOT_FOUND; return ST_OK; }
+      q = p + 3 + kl; n = plen - 3 - kl;
+      if ( p[0] == 2 ) { out[0] = ST_EOF; return ST_OK; }                                   /* no keys inside it */
+      if ( p[0] == 3 ) {
+        unsigned index = q[0] | ( q[1] << 8 ), seen = 0;
+        for ( i = 0; i < 8; i++ ) if ( g_vals[i].used && seen++ == index ) break;
+        if ( i == 8 ) { out[0] = ST_EOF; return ST_OK; }
+        k = (unsigned)strlen( g_vals[i].name );
+        memcpy( out + 1, &g_vals[i].type, 4 ); out[5] = (uint8_t)k; memcpy( out + 6, g_vals[i].name, k );
+        out[ 6 + k ] = (uint8_t)g_vals[i].len; out[ 7 + k ] = 0; memcpy( out + 8 + k, g_vals[i].data, g_vals[i].len );
+        *outlen = 8 + k + g_vals[i].len;
+        return ST_OK;
+      }
+      if ( n < 1 || n < 1u + q[0] || q[0] > 31 ) { out[0] = ST_BAD_ARGS; return ST_OK; }
+      for ( i = 0; i < 8; i++ )
+        if ( g_vals[i].used && strlen( g_vals[i].name ) == q[0] && !strncasecmp( g_vals[i].name, (const char *)q + 1, q[0] ) ) break;
+      if ( p[0] == 0 || p[0] == 4 ) {
+        if ( i == 8 ) { out[0] = ST_NOT_FOUND; return ST_OK; }
+        if ( p[0] == 4 ) { g_vals[i].used = 0; return ST_OK; }
+        memcpy( out + 1, &g_vals[i].type, 4 ); out[5] = (uint8_t)g_vals[i].len; out[6] = 0;
+        memcpy( out + 7, g_vals[i].data, g_vals[i].len );
+        *outlen = 7 + g_vals[i].len;
+        return ST_OK;
+      }
+      if ( p[0] == 1 ) {
+        unsigned nl = q[0], dl;
+        if ( n < 1 + nl + 6 || ( dl = q[ 5 + nl ] | ( q[ 6 + nl ] << 8 ) ) > 64 || n < 1 + nl + 6 + dl ) { out[0] = ST_BAD_ARGS; return ST_OK; }
+        if ( i == 8 ) for ( i = 0; i < 8 && g_vals[i].used; i++ ) ;
+        if ( i == 8 ) { out[0] = ST_OTHER; return ST_OK; }
+        memcpy( g_vals[i].name, q + 1, nl ); g_vals[i].name[ nl ] = 0;
+        memcpy( &g_vals[i].type, q + 1 + nl, 4 ); memcpy( g_vals[i].data, q + 7 + nl, dl );
+        g_vals[i].len = dl; g_vals[i].used = 1;
+        return ST_OK;
+      }
+      out[0] = ST_BAD_ARGS;
+      return ST_OK;
+    }
+  }
+  return ST_BAD_ARGS;
 }
 
 void os_tick_soon( void ) { }

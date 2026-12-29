@@ -535,6 +535,61 @@ async def test_memory_is_searched_on_the_machine(nt):
     assert p == bytes([Status.BAD_ARGS])
 
 
+async def test_the_kernel_drivers_own_requests(nt):
+    """NT_INFO, NT_MODS, NT_REG, NT_HOLD: the service passes them down to the kernel driver; the bridge's tools
+    on top of them (the stand-in plays the driver)."""
+    cm, _root = nt
+    st = await server.nt_status.fn() if hasattr(server.nt_status, "fn") else None
+    info = protocol.unpack_nt_info((await cm.request(Op.NT_INFO))[1])
+    assert info["service_attached"] and info["driver_has_serial"] and not info["stopped"]
+    assert (info["version"], info["build"], info["port"], info["irq"], info["baud"]) == ("5.01", 2600, 0x3F8, 4, 115200)
+    mods, more = protocol.unpack_nt_mods((await cm.request(Op.NT_MODS, protocol.pack_nt_mods()))[1])
+    assert [m["name"] for m in mods] == ["ntoskrnl.exe", "hal.dll", "baddrv.sys"] and not more and mods[0]["base"] == 0x80100000
+    key = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BadDrv"
+    got = protocol.unpack_nt_reg_get((await cm.request(Op.NT_REG, protocol.pack_nt_reg_get(key, "Start")))[1])
+    assert got == {"type": "dword", "value": 1, "bytes": 4}
+    got = protocol.unpack_nt_reg_get((await cm.request(Op.NT_REG, protocol.pack_nt_reg_get(key, "imagepath")))[1])
+    assert got["type"] == "expand_string" and got["value"] == "bad.sys"
+    t, d = protocol.reg_data("dword", 4)
+    assert (await cm.request(Op.NT_REG, protocol.pack_nt_reg_set(key, "Start", t, d)))[1] == b"\x00"
+    t, d = protocol.reg_data("multi_string", ["a", "bc"])
+    await cm.request(Op.NT_REG, protocol.pack_nt_reg_set(key, "Group", t, d))
+    vals = []
+    for i in range(10):
+        v = protocol.unpack_nt_reg_value((await cm.request(Op.NT_REG, protocol.pack_nt_reg_value(key, i)))[1])
+        if v is None:
+            break
+        vals.append((v["name"], v["type"], v["value"]))
+    assert vals == [("Start", "dword", 4), ("ImagePath", "expand_string", "bad.sys"), ("Group", "multi_string", ["a", "bc"])]
+    assert protocol.unpack_nt_reg_key((await cm.request(Op.NT_REG, protocol.pack_nt_reg_key(key, 0)))[1]) is None
+    await cm.request(Op.NT_REG, protocol.pack_nt_reg_delete(key, "Group"))
+    _op, p = await cm.request(Op.NT_REG, protocol.pack_nt_reg_get(key, "Group"))
+    assert p == bytes([Status.NOT_FOUND])
+    _op, p = await cm.request(Op.NT_REG, protocol.pack_nt_reg_get("HKLM\\SOFTWARE\\Nothing", "x"))
+    assert p == bytes([Status.NOT_FOUND])
+    assert protocol.unpack_nt_hold((await cm.request(Op.NT_HOLD, b"\x00"))[1]) == {"held": False, "stopped": False}
+    assert st is None or st
+
+
+def test_a_stop_and_the_kernel_drivers_greeting():
+    """What the kernel driver says by itself: its HELLO (alone on the line, held, stopped) and a stop's event."""
+    import struct
+    name = b"COMRADNT/test"
+    base = struct.pack("<BBBH", 1, 80, 25, 4096) + struct.pack("<H", len(name)) + name
+    tail = bytes([5]) + bytes(8) + bytes(2) + bytes([4]) + struct.pack("<H", 0x0500)
+    h = protocol.unpack_hello(base + tail + b"\x02")
+    assert h["windows"] == {"mode": "nt-kernel", "device": False, "version": "5.00", "kernel": True, "held": False,
+                            "stopped": True}
+    assert h["serial"] and protocol.unpack_hello(base + tail + b"\x01")["windows"]["held"]
+    ev = protocol.unpack_win_event(b"\x03" + struct.pack("<IIIIII", 0x7B, 0xF741B84C, 0xC0000034, 0, 0, 5120))
+    assert ev["kind"] == "stop" and ev["name"] == "INACCESSIBLE_BOOT_DEVICE" and ev["up_ms"] == 5120
+    assert ev["text"] == "*** STOP: 0x0000007B (0xF741B84C, 0xC0000034, 0x00000000, 0x00000000) INACCESSIBLE_BOOT_DEVICE"
+    info = bytes([0, 4 | 16, 4, 0]) + struct.pack("<HIHHBI", 1381, 900, 40, 0x3F8, 4, 115200) + \
+        struct.pack("<IIIIIIH", 0x0A, 1, 2, 3, 0x80123456, 0, 20)
+    got = protocol.unpack_nt_info(info)
+    assert got["stopped"] and got["stop"]["name"] == "IRQL_NOT_LESS_OR_EQUAL" and got["version"] == "4.00"
+
+
 async def test_the_display_itself_is_refused(nt):
     cm, _root = nt
     for op in (Op.WIN_VGA, Op.WIN_DAC, Op.WIN_VMEM):

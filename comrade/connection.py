@@ -164,6 +164,7 @@ class ConnectionManager:
         # What the machine said unasked (reqId 0), other than HELLO: (op, payload), oldest first. Only the
         # last EVENTS_KEPT are kept, so that nobody reading them costs nothing.
         self.events: asyncio.Queue = asyncio.Queue()
+        self.nt_stop: dict | None = None        # Windows NT's last stop (a blue screen), as its kernel driver told it
         # Health (see HEALTH_IDLE above)
         self.health_idle, self.health_wait, self.health_retry = HEALTH_IDLE, HEALTH_WAIT, HEALTH_RETRY
         self._health_task: asyncio.Task | None = None
@@ -437,6 +438,12 @@ class ConnectionManager:
             self.connected.set()
             log.info("HELLO: %s", self.hello)
             return
+        if op == Op.WIN_EVENT and payload[:1] == b"\x03":      # Windows NT stopped (a blue screen): kept, for status
+            ev = protocol.unpack_win_event(payload)
+            if ev.get("kind") == "stop":
+                ev["at"] = time.time()
+                self.nt_stop = ev
+                log.warning("the machine stopped: %s", ev.get("text"))
         while self.events.qsize() >= EVENTS_KEPT:
             self.events.get_nowait()
         self.events.put_nowait((op, payload))

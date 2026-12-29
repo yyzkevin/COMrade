@@ -19,7 +19,7 @@
 #define COMRADNT_DEVICE_WIN32 "\\\\.\\COMRADNT"
 #define COMRADNT_SERVICE      "COMRADNT"          /* the driver's service name */
 
-#define COMRADNT_VERSION      2                   /* 2: VIRT_FRAMES, FRAME_READ */
+#define COMRADNT_VERSION      3                   /* 2: VIRT_FRAMES, FRAME_READ; 3: the serial line, REQUEST */
 #define COMRADNT_MAX          4096u               /* bytes in one memory request */
 
 /* CTL_CODE( FILE_DEVICE_UNKNOWN (22h), function, METHOD_BUFFERED (0),
@@ -41,6 +41,21 @@
 #define IOCTL_COMRADNT_VIRT_FRAMES COMRADNT_CTL( 0x807 )
 #define IOCTL_COMRADNT_FRAME_READ  COMRADNT_CTL( 0x808 )
 #define COMRADNT_FRAMES_MAX        1024u
+
+/* The serial line, when the driver has it (kagent.c: loaded at boot, it took the port itself).
+   SER_INFO -> four ULONGs: the port's address (0: the driver hasn't one), its interrupt, the speed,
+   flags (1 it has the port, 2 by interrupt, 4 the service is attached).
+   SER_ATTACH: addr 1, the service takes the line (the driver stops answering on it); 0, it lets go.
+   SER_READ: len = the most bytes, value = ms to wait for some -> the bytes (none: the time ran out).
+   SER_WRITE: len, bytes. */
+#define IOCTL_COMRADNT_SER_INFO    COMRADNT_CTL( 0x809 )
+#define IOCTL_COMRADNT_SER_ATTACH  COMRADNT_CTL( 0x80A )
+#define IOCTL_COMRADNT_SER_READ    COMRADNT_CTL( 0x80B )
+#define IOCTL_COMRADNT_SER_WRITE   COMRADNT_CTL( 0x80C )
+/* A COMRADE request the driver answers itself (NT_INFO, NT_MODS, NT_REG, NT_HOLD), passed down by the
+   service: addr = its opcode, len = its payload's length, the payload -> [the answer's opcode][its payload]. */
+#define IOCTL_COMRADNT_REQUEST     COMRADNT_CTL( 0x80D )
+#define COMRADNT_ANSWER_MAX        4500u
 
 typedef struct {
   unsigned long addr;

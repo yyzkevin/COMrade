@@ -163,6 +163,10 @@ void     os_net_state( os_net_t *n );
 uint8_t  os_net_begin( int mode, unsigned port, const uint8_t *peer, const char *name, const char *code );
 uint8_t  os_net_end( void );
 
+/* The requests the kernel driver answers itself (NT_INFO, NT_MODS, NT_REG, NT_HOLD): passed down to it.
+   The answer's payload into out (4500 bytes at most), its opcode into *rop.  ACCESS without the driver. */
+uint8_t  os_kernel( uint8_t op, const uint8_t *p, unsigned plen, uint8_t *out, unsigned *outlen, uint8_t *rop );
+
 void     os_reboot( void );
 
 #endif
