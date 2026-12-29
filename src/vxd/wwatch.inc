@@ -95,6 +95,7 @@ wr_count        dd      0
 wr_hash         dd      0
 wr_cost         dd      0               ; ms the last look at the screen took (for WIN_WATCH [1])
 wr_looks        dd      0
+ww_intick       db      0               ; ww_tick is running
 tsr_in          db      0               ; ev_tsr (wui.inc) is in the resident part right now
                 align   4
 ww_rest         dd      0               ; no look at the screen before then: Windows gets two parts in three
@@ -448,6 +449,9 @@ ww_start proc near
         mov     ww_fast, 1
 wst_1:   cmp     ww_timer, 0
         jne     wst_ret
+        cmp     ww_intick, 0                    ; from inside the tick (a watch fired there): the tick
+        jne     wst_ret                         ; sets its own next one.  A second chain of ticks for
+                                                ; each firing brought Windows down within seconds
         mov     eax, 2
         xor     edx, edx
         mov     esi, offset ww_tick
@@ -461,6 +465,7 @@ ww_start endp
 ww_tick proc near
         pushad
         mov     ww_timer, 0
+        mov     ww_intick, 1
         VxDcall VMM_Get_System_Time
         mov     ww_now, eax
         mov     ecx, ww_dead                    ; the host silent for too long: all put away
@@ -568,9 +573,11 @@ wt2_6:  xor     edx, edx
         mov     esi, offset ww_tick
         VxDcall VMM_Set_Global_Time_Out
         mov     ww_timer, esi
+        mov     ww_intick, 0
         popad
         ret
 wt2_end:
+        mov     ww_intick, 0
         cmp     ww_fast, 0
         je      wt2_e1
         mov     ww_fast, 0
@@ -1324,6 +1331,7 @@ wq_2:   cmp     ww_fast, 0
 wq_3:   mov     ww_due, 0
         mov     wa_busy, 0
         mov     tsr_in, 0
+        mov     ww_intick, 0
         popad
         ret
 ww_exit endp
