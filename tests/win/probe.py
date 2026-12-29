@@ -34,6 +34,7 @@ Several commands can follow each other, e.g.:  hello info look /tmp/a.png
 
 import asyncio
 import sys
+import time
 
 sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", ".."))
 
@@ -83,7 +84,6 @@ async def main(argv):
                     open(out, "wb").write(r["png"])
                     print("  ->", out, len(r["png"]), "bytes")
             elif c == "grab":
-                import time
                 out = cmds.pop(0)
                 t0 = time.monotonic()
                 r = await w.picture()
@@ -144,7 +144,6 @@ async def main(argv):
                 else:
                     raise SystemExit("net status | listen PORT | connect HOST:PORT [id=CODE] | stop | resume")
             elif c == "wins":
-                import time
                 t0 = time.monotonic()
                 ws = await w.windows()
                 print(f"wins: {len(ws)} in {time.monotonic() - t0:.2f} s")
@@ -153,7 +152,6 @@ async def main(argv):
                           f"{'A' if x['active'] else '-'} {x['x']:5d},{x['y']:5d} {x['w']:4d}x{x['h']:<4d} "
                           f"{x['cls']!r:22} {x['title']!r}")
             elif c == "ctls":
-                import time
                 h = int(cmds.pop(0), 0)
                 t0 = time.monotonic()
                 cs = await w.controls(h)
@@ -163,7 +161,6 @@ async def main(argv):
                           f"{'E' if x['enabled'] else '-'} {x['x']:5d},{x['y']:5d} {x['w']:4d}x{x['h']:<4d} "
                           f"{x['cls']!r:18} {x['title']!r}")
             elif c in ("wait", "arm"):
-                import time
                 secs, stages = float(cmds.pop(0)), []
                 kinds = {"window": "window", "gone": "window_gone", "control": "control"}
                 while cmds and cmds[0].split(":")[0] in kinds:
