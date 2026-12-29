@@ -72,6 +72,10 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 | **Maintain** | `check_update` | is the box's agent up to date vs the host's copy? | yes | yes | yes | yes |
 |  | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) | yes | from DOS⁹ | from DOS⁹ | its own way⁹ |
 |  | `reboot` | restart the box | yes | yes | yes | yes |
+| **Windows NT** | `nt_status` | who is on the line: the service, or the kernel driver alone (Windows still starting, or stopped: a blue screen with its code, parameters and the driver they point into) — [doc/NT.md](doc/NT.md) | – | – | – | yes |
+|  | `nt_drivers` | what the kernel has loaded, in its order: where Windows' start has got to | – | – | – | yes |
+|  | `nt_registry` | read and change the registry through the kernel driver, also before Windows is up (turn a driver off) | – | – | – | yes |
+|  | `nt_hold` | hold Windows at the very beginning of its start, let it go on from a hold or a stop | – | – | – | yes |
 | **Machines** | `machines_list` | every box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link); each link's health | bridge | bridge | bridge | bridge |
 |  | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT`, `serial:DEVICE[@BAUD]`, a screen like `86box:SOCKET`, or several joined with `+`) or let one go | bridge | bridge | bridge | bridge |
 |  | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port | yes | – | – | – |

@@ -879,7 +879,7 @@ async def _nt_ask(cm, op, payload: bytes = b"", timeout: float | None = None) ->
     try:
         _op, p = await cm.request(op, payload, timeout=timeout)
     except protocol.DosError as exc:
-        if exc.code == protocol.Status.ACCESS:
+        if exc.code == protocol.Status.ACCESS_DENIED:
             raise RuntimeError("COMRADE's kernel driver isn't there on this machine (COMRADNT.SYS not loaded, or the "
                                "service runs with /nodriver)") from exc
         raise RuntimeError("this machine's COMRADNT is older than this request: copy the new COMRADNT.EXE and "
@@ -903,7 +903,7 @@ async def nt_status(machine: MachineArg = None) -> dict:
     cm = _nt(machine)
     hello = await cm.probe()
     win = hello.get("windows") or {}
-    info = protocol.unpack_nt_info(await _nt_ask(cm, Op.NT_INFO))
+    info = protocol.unpack_nt_info(await _nt_ask(cm, protocol.Op.NT_INFO))
     out = {"answering": ("kernel driver, Windows STOPPED" if info["stopped"] else
                          "kernel driver, Windows HELD at its start" if info["held"] else
                          "kernel driver" if win.get("mode") == "nt-kernel" else "service"),
@@ -930,7 +930,7 @@ async def nt_status(machine: MachineArg = None) -> dict:
 async def _nt_modules(cm) -> list:
     out, start = [], 0
     while True:
-        part, more = protocol.unpack_nt_mods(await _nt_ask(cm, Op.NT_MODS, protocol.pack_nt_mods(start)))
+        part, more = protocol.unpack_nt_mods(await _nt_ask(cm, protocol.Op.NT_MODS, protocol.pack_nt_mods(start)))
         out += part
         start += len(part)
         if not more or not part:
@@ -992,10 +992,10 @@ async def nt_registry(action: Annotated[Literal["get", "list", "set", "delete"],
     cm = _nt(machine)
     try:
         if action == "get":
-            p = await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name))
+            p = await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_get(key, name))
             return {"key": key, "name": name, **protocol.unpack_nt_reg_get(p)}
         if action == "delete":
-            protocol._win_status(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_delete(key, name)), "NT_REG")
+            protocol._win_status(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_delete(key, name)), "NT_REG")
             return {"key": key, "name": name, "deleted": True}
         if action == "set":
             if value is None:
@@ -1003,28 +1003,28 @@ async def nt_registry(action: Annotated[Literal["get", "list", "set", "delete"],
             type_, data = protocol.reg_data(kind, value)
             before = None
             try:
-                before = protocol.unpack_nt_reg_get(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
+                before = protocol.unpack_nt_reg_get(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
             except protocol.DosError:
                 pass
-            protocol._win_status(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_set(key, name, type_, data, create)),
+            protocol._win_status(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_set(key, name, type_, data, create)),
                                  "NT_REG")
-            after = protocol.unpack_nt_reg_get(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
+            after = protocol.unpack_nt_reg_get(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_get(key, name)))
             return {"key": key, "name": name, "was": before and before["value"], "now": after["value"],
                     "type": after["type"]}
         keys, values = [], []
         for i in range(2000):
-            k = protocol.unpack_nt_reg_key(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_key(key, i)))
+            k = protocol.unpack_nt_reg_key(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_key(key, i)))
             if k is None:
                 break
             keys.append(k)
         for i in range(500):
-            v = protocol.unpack_nt_reg_value(await _nt_ask(cm, Op.NT_REG, protocol.pack_nt_reg_value(key, i)))
+            v = protocol.unpack_nt_reg_value(await _nt_ask(cm, protocol.Op.NT_REG, protocol.pack_nt_reg_value(key, i)))
             if v is None:
                 break
             values.append(v)
         return {"key": key, "keys": keys, "values": values}
     except protocol.DosError as exc:
-        why = {protocol.Status.NOT_FOUND: "there is no such key or value", protocol.Status.ACCESS: "Windows refused it (or Windows "
+        why = {protocol.Status.NOT_FOUND: "there is no such key or value", protocol.Status.ACCESS_DENIED: "Windows refused it (or Windows "
                "has stopped: the registry can't be reached from inside a stop)", protocol.Status.BAD_ARGS: "the key's name "
                "isn't one (HKLM\\... or HKU\\...)"}.get(exc.code, str(exc))
         raise RuntimeError(f"nt_registry {action} {key}\\{name}: {why}") from exc
@@ -1054,7 +1054,7 @@ async def nt_hold(action: Annotated[Literal["status", "release", "catch", "stop_
         t0 = time.monotonic()
         while time.monotonic() - t0 < max(1.0, min(float(wait_s), 180.0)):
             try:
-                _op, p = await cm.request(Op.NT_HOLD, b"\x01", timeout=0.15, _liveness=True)
+                _op, p = await cm.request(protocol.Op.NT_HOLD, b"\x01", timeout=0.15, _liveness=True)
             except (TimeoutError, asyncio.TimeoutError, protocol.DosError, ConnectionError):
                 await asyncio.sleep(0.02)
                 continue
@@ -1069,7 +1069,7 @@ async def nt_hold(action: Annotated[Literal["status", "release", "catch", "stop_
     if action == "crash_test":                      # Windows is stopped on purpose: what is open in it is lost
         cm.drop_events()
         try:
-            await cm.request(Op.NT_HOLD, b"\x09STOP", timeout=3.0, _liveness=True)
+            await cm.request(protocol.Op.NT_HOLD, b"\x09STOP", timeout=3.0, _liveness=True)
         except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
             pass
         for _ in range(100):
@@ -1080,7 +1080,7 @@ async def nt_hold(action: Annotated[Literal["status", "release", "catch", "stop_
             await asyncio.sleep(0.1)
         return {"stopped": False, "note": "no stop was told of: is the driver loaded at boot with the serial port (nt_status)?"}
     payload = {"status": b"\x00", "release": b"\x02"}.get(action) or struct.pack("<BH", 3, max(1, min(int(seconds), 3600)))
-    return protocol.unpack_nt_hold(await _nt_ask(cm, Op.NT_HOLD, payload))
+    return protocol.unpack_nt_hold(await _nt_ask(cm, protocol.Op.NT_HOLD, payload))
 
 
 @mcp.tool(name="machines_list",

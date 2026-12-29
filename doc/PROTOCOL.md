@@ -91,6 +91,10 @@ frame and one brief DOS-safe window.
 | 0x2C | WIN_NET     | host→DOS | WIN_NET_OK (0xAC) |
 | 0x2D | WIN_FIND    | host→DOS | WIN_FIND_OK (0xAD) |
 | 0x30 | WIN_WATCH   | host→DOS | WIN_WATCH_OK (0xB0) |
+| 0x31 | NT_INFO     | host→NT  | NT_INFO_OK (0xB1): Windows NT's kernel driver, see "Windows NT's kernel driver" |
+| 0x32 | NT_MODS     | host→NT  | NT_MODS_OK (0xB2) |
+| 0x33 | NT_REG      | host→NT  | NT_REG_OK (0xB3) |
+| 0x34 | NT_HOLD     | host→NT  | NT_HOLD_OK (0xB4) |
 | 0x2E | (WIN_LINK) | agent↔device, never on the wire (answered with an error if it comes in on a link) | |
 | 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
@@ -214,7 +218,8 @@ While Windows runs in 386 enhanced mode, the agent is the pipe: it passes reques
 (doc/WINDOWS.md). The file, directory and memory requests above keep their form on the wire and are answered by
 the device. The requests below are the device's own; it answers them with the request's opcode | 0x80 and a payload
 that starts with a status byte. Without the device the agent answers `ERROR BAD_ARGS`. HELLO says whether it is there: after
-`flags | ip | peer | port` come `windows:1` (0 none, 1 standard mode, 2 386 enhanced) and `vmm:2` (the VMM's version,
+`flags | ip | peer | port` come `windows:1` (0 none, 1 standard mode, 2 386 enhanced, 3 Windows NT, 4 Windows NT's kernel
+driver alone) and `vmm:2` (the VMM's version,
 030Ah or 0400h, once the device answers; else 0).
 
 **Windows NT** (`windows` = 3, and the word after it the system's version: 0400h NT 4, 0500h 2000, 0501h XP). The
@@ -392,6 +397,51 @@ holds the address, its base and size.
     memory, at whatever address they show. On
     Windows 95 the addresses 00400000-7FFFFFFF are the memory of whichever 32-bit program runs when a slice runs.
   - An older COMRADE.EXE answers ERROR with BAD_ARGS.
+
+## Windows NT's kernel driver
+
+On Windows NT the agent's kernel driver (COMRADNT.SYS, src/nt/kagent.c, doc/NT.md) is loaded at boot and keeps the
+serial line itself. It speaks this protocol by itself whenever the service isn't on the line: during Windows' start
+before the service runs, when the service is stopped or never comes up, and inside a stop (a blue screen). Its
+HELLO has `windows` = 4 ("the kernel driver alone") and one more byte after `vmm`: bit 0 Windows is held at the
+driver's start, bit 1 Windows has stopped. Alone it answers PING, MEM_READ / MEM_WRITE (physical memory), WIN_PEEK /
+WIN_POKE (linear), IO_IN / IO_OUT, FILE_READ / FILE_WRITE / FILE_HASH (a path as on the wire is `\DosDevices\` + it;
+one that begins with a backslash is the kernel's own name, `\SystemRoot\system32\...`), WIN_INFO (`device` 82h,
+flags C0h), REBOOT (as a reset: nothing is put away), and the four requests below; to anything else, ERROR BAD_ARGS.
+It sends no packed answers. Once the service attaches, the service answers everything (it greets with `windows` = 3)
+and passes these four down to the driver; when it lets go or ends, the driver greets again.
+
+- **NT_INFO** (0x31) → `status:1 | flags:1 | major:1 | minor:1 | build:2 | up_ms:4 | modules:2 | port:2 | irq:1 |
+  baud:4 | stop_code:4 | 4 x param:4 | bytes_lost:4 | stop_wait_s:2` (45 bytes). flags: 1 the service has the line, 2
+  the line is run by its interrupt (else polled each clock tick), 4 Windows has stopped, 8 it is held at the
+  driver's start, 16 the driver has the serial port (it was loaded at boot). `up_ms`: since the driver started.
+  `bytes_lost`: received bytes the driver had no room for.
+- **NT_MODS** (0x32) `from:2` → `status:1 | count:2 | more:1 | count x (base:4 | size:4 | len:1 | name)`: what the
+  kernel has loaded (itself, the HAL, every driver), in its order, from the `from`-th. Inside a stop: as it was
+  when last looked at (every few seconds).
+- **NT_REG** (0x33) the registry. Every form begins `what:1 | key_len:2 | key`; the key is `HKLM\...`, `HKU\...`
+  or the kernel's own name (`\Registry\Machine\...`). Names travel as bytes (Latin-1); a value's data as the
+  registry holds it (text is 16-bit).
+  - `0 | key | n:1 | name` → `status:1 | type:4 | len:2 | data` (up to 4000 bytes).
+  - `1 | key | n:1 | name | type:4 | len:2 | data | [flags:1]` set → `status:1`. flags bit 0: make the key if it
+    isn't there. The key is written through to the disk at once.
+  - `2 | key | index:4` → `status:1 | n:1 | name`: the index-th key inside. `EOF` past the last.
+  - `3 | key | index:4` → `status:1 | type:4 | n:1 | name | len:2 | data` (up to 2000 bytes): the index-th value.
+  - `4 | key | n:1 | name` delete a value → `status:1`.
+  - `NOT_FOUND`: no such key or value. `ACCESS`: refused, or asked inside a stop.
+- **NT_HOLD** (0x34) → `status:1 | held:1 | stopped:1`.
+  - `0` how it stands.
+  - `1` hold. Only heeded in the moment the driver listens at its own start (250 ms, `ListenMs`): Windows then
+    waits right there, before any later driver has run, and the driver answers (polling the port) until it is let
+    go, or the host has been silent for two minutes.
+  - `2` let Windows go on: from a hold, or from a stop (Windows then does what it does after a stop: its dump, its
+    restart).
+  - `3 | seconds:2` how long a stop waits for the host's next request before Windows goes on by itself (20).
+  - `9 | "STOP"` stop Windows on purpose (code DEADDEADh), to try the next point.
+- **A stop**: WIN_EVENT (0xAF, reqId 0) with first byte 3: `3 | code:4 | 4 x param:4 | up_ms:4`, sent by the
+  driver from inside the stop, followed by its HELLO (stopped). It then answers, with the machine at a standstill:
+  PING, WIN_PEEK (memory that is there), IO_IN / IO_OUT, NT_INFO, NT_MODS, NT_HOLD, REBOOT; MEM_READ, WIN_POKE, files
+  and NT_REG say `ACCESS`. It waits 3 s for a first request, then `stop_wait_s` after each.
 
 ## Console capture cursor model
 

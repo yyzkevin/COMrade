@@ -191,7 +191,7 @@ async def main():
             r = await ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(KEY, "Start"))
             io = await cm.io_in(0x3FD, 1) if hasattr(cm, "io_in") else None
             check("inside the stop: the modules as they were, memory that is there, and not what can't be had",
-                  len(part) > 5 and p[:3] == b"\x00MZ" and q[:1] != b"\x00" and r[:1] == bytes([Status.ACCESS]),
+                  len(part) > 5 and p[:3] == b"\x00MZ" and q[:1] != b"\x00" and r[:1] == bytes([Status.ACCESS_DENIED]),
                   {"modules": len(part), "peek": p[:3].hex(), "low memory": q[:1].hex(), "registry": r[:1].hex(), "port 3FD": io})
             await asyncio.sleep(6.0)
             check("the stop is held while the host goes on asking", (await ask(cm, Op.NT_HOLD, b"\x00"))[2:3] == b"\x01")

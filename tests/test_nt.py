@@ -539,7 +539,6 @@ async def test_the_kernel_drivers_own_requests(nt):
     """NT_INFO, NT_MODS, NT_REG, NT_HOLD: the service passes them down to the kernel driver; the bridge's tools
     on top of them (the stand-in plays the driver)."""
     cm, _root = nt
-    st = await server.nt_status.fn() if hasattr(server.nt_status, "fn") else None
     info = protocol.unpack_nt_info((await cm.request(Op.NT_INFO))[1])
     assert info["service_attached"] and info["driver_has_serial"] and not info["stopped"]
     assert (info["version"], info["build"], info["port"], info["irq"], info["baud"]) == ("5.01", 2600, 0x3F8, 4, 115200)
@@ -568,7 +567,27 @@ async def test_the_kernel_drivers_own_requests(nt):
     _op, p = await cm.request(Op.NT_REG, protocol.pack_nt_reg_get("HKLM\\SOFTWARE\\Nothing", "x"))
     assert p == bytes([Status.NOT_FOUND])
     assert protocol.unpack_nt_hold((await cm.request(Op.NT_HOLD, b"\x00"))[1]) == {"held": False, "stopped": False}
-    assert st is None or st
+    # the tools
+    was = server._state.get("cm")
+    server._state["cm"] = cm
+    try:
+        st = await server.nt_status()
+        assert st["answering"] == "service" and st["windows"] == "5.01" and st["serial"]["port"] == "0x3F8" and st["up_s"] == 10.0
+        drv = await server.nt_drivers(find="bad")
+        assert drv["count"] == 3 and drv["drivers"] == [{"n": 3, "name": "baddrv.sys", "base": "0xF7400000", "size": "0x3000"}]
+        got = await server.nt_registry("set", key, "Start", "dword", 3)
+        assert got["was"] == 4 and got["now"] == 3 and got["type"] == "dword"
+        lst = await server.nt_registry("list", key)
+        assert lst["keys"] == [] and {"name": "Start", "type": "dword", "value": 3} in lst["values"]
+        assert (await server.nt_registry("get", key, "ImagePath"))["value"] == "bad.sys"
+        with pytest.raises(RuntimeError, match="no such key or value"):
+            await server.nt_registry("get", key, "Nothing")
+        assert await server.nt_hold("status") == {"held": False, "stopped": False}
+    finally:
+        if was is None:
+            server._state.pop("cm", None)
+        else:
+            server._state["cm"] = was
 
 
 def test_a_stop_and_the_kernel_drivers_greeting():
