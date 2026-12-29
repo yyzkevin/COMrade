@@ -211,7 +211,7 @@ async def main():
     if "--crash" in sys.argv and mode(cm) == "nt":
         cm.nt_stop = None
         try:
-            await ask(cm, Op.NT_HOLD, b"\x09STOP", 2.0)
+            await ask(cm, Op.NT_HOLD, b"\x09STOP", 0.5)
         except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
             pass
         took = await until(cm, "nt-kernel", 60, lambda h: h["windows"].get("stopped"))

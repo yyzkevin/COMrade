@@ -118,6 +118,8 @@ CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap re
 
 
 EVENTS_KEPT = 64
+STOP_HOLD_S = 600.0             # a Windows NT stop is held this long for whoever is looking (ConnectionManager._keep_stop)
+STOP_KEEP_EVERY_S = 5.0
 
 
 # Health: whether the agent answers on this link and how fast, kept from the requests the tools make and, when the
@@ -165,6 +167,8 @@ class ConnectionManager:
         # last EVENTS_KEPT are kept, so that nobody reading them costs nothing.
         self.events: asyncio.Queue = asyncio.Queue()
         self.nt_stop: dict | None = None        # Windows NT's last stop (a blue screen), as its kernel driver told it
+        self._stop_keeper: asyncio.Task | None = None
+        self.stop_hold_s = STOP_HOLD_S          # how long a stop is held for whoever is looking
         # Health (see HEALTH_IDLE above)
         self.health_idle, self.health_wait, self.health_retry = HEALTH_IDLE, HEALTH_WAIT, HEALTH_RETRY
         self._health_task: asyncio.Task | None = None
@@ -444,9 +448,29 @@ class ConnectionManager:
                 ev["at"] = time.time()
                 self.nt_stop = ev
                 log.warning("the machine stopped: %s", ev.get("text"))
+                # The driver holds Windows in the stop only while a host goes on asking (3 s for the first
+                # word, then its stop_wait after each).  Whoever uses this bridge needs longer than that to
+                # look: keep asking for them.
+                if self._stop_keeper is None or self._stop_keeper.done():
+                    self._stop_keeper = asyncio.create_task(self._keep_stop())
         while self.events.qsize() >= EVENTS_KEPT:
             self.events.get_nowait()
         self.events.put_nowait((op, payload))
+
+    async def _keep_stop(self):
+        """Hold Windows NT in its stop (a blue screen) by asking its kernel driver how it stands every few
+        seconds, for stop_hold_s at most; ends when the driver no longer answers from inside a stop (it was
+        told to let Windows go on, or to restart)."""
+        t0, missed = time.monotonic(), 0
+        while not self._closing and time.monotonic() - t0 < self.stop_hold_s and missed < 3:
+            try:
+                _op, p = await self.request(Op.NT_HOLD, b"\x00", timeout=2.0, _liveness=True)
+                if len(p) < 3 or not p[2]:
+                    return                                  # not stopped any more: a new Windows answers
+                missed = 0
+            except (TimeoutError, asyncio.TimeoutError, DosError, ConnectionError, OSError):
+                missed += 1
+            await asyncio.sleep(STOP_KEEP_EVERY_S)
 
     async def next_event(self, timeout: float | None = None):
         """The next thing the machine said unasked: (op, payload). TimeoutError if nothing comes in time."""

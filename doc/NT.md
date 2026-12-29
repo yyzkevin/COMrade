@@ -160,7 +160,9 @@ disk driver has started. `COMRADNT /install /COM1` makes COMRADNT.SYS one (a cop
   its four parameters by itself, and then goes on answering from inside the stop, with the machine at a standstill:
   the modules as they were (so the driver a parameter points into can be named), memory that is there, ports, a
   restart. Windows' own handling of the stop (the memory dump, the restart it is set to make) waits meanwhile: 3 s
-  for a host's first request, then 20 s after each (`nt_hold stop_wait`), or until `nt_hold release`.
+  for a host's first request, then 20 s after each (`nt_hold stop_wait`), or until `nt_hold release`. The bridge
+  asks by itself every 5 s from the moment the stop is told, for up to ten minutes, so that whoever is using it
+  has time to look; with no bridge on the line Windows goes on after the 3 s.
 - **Windows can be held at its start.** At its own start the driver listens 250 ms for a host that asks for a hold
   (`nt_hold catch` asks every 100 ms across a restart). Held, Windows waits before any later driver has run, and
   the registry can be changed: a driver that stops Windows at every start is turned off (`Start` = 4 under its
