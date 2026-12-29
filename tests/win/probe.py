@@ -133,7 +133,7 @@ async def main(argv):
                     print(f"  {m['address']} +{m['length']:<3} {m['text']!r:38} "
                           f"{('sel %04X %s' % (own['selector'], own.get('module') or '-')) if own.get('selector') else ''}")
             elif c == "findraw":                            # findraw <hex payload>: one WIN_FIND request
-                _, p = await cm.request(0x30, bytes.fromhex(cmds.pop(0)))
+                _, p = await cm.request(0x2D, bytes.fromhex(cmds.pop(0)))
                 print("findraw:", p.hex())
             elif c == "poke":
                 addr, data = int(cmds.pop(0), 16), bytes.fromhex(cmds.pop(0))
