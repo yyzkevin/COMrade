@@ -572,6 +572,8 @@ fj_tick proc near
         mov     fj_tm, 0
         cmp     fj_state, FJ_RUN
         jne     ft_end
+        call    fj_rxwait                       ; bytes still waiting from before: nothing this time,
+        jc      ft_yield                        ;   the resident part first
         inc     fj_ticks
         mov     fj_pcount, 0                    ; the page tables are read afresh in each slice: between two,
                                                 ; Windows runs, and a page that was there may be gone (a picture
@@ -689,7 +691,7 @@ ft_pgdone:
         jc      ft_done
         dec     fj_left
         jz      ft_yield
-        test    fj_left, 7
+        test    fj_left, 3
         jnz     ft_page
         call    fj_rxwait                       ; a byte is waiting in the serial port: the resident part
         jc      ft_yield                        ;   must get to it before the port's 16 fill up
