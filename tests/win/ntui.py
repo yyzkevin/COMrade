@@ -82,8 +82,10 @@ async def main():
         else:
             break
     await strokes("esc", "esc")
-    for _ in range(6):                                           # a Notepad left open by an earlier run: close it
-        old = next((t for t in await w.windows() if t["visible"] and t["cls"] == "Notepad"), None)
+    for _ in range(6):                                           # a Notepad left open by an earlier run: close it;
+        old = next((t for t in await w.windows() if t["visible"] and (     # and what Windows greets a new logon with,
+                    t["cls"] == "Notepad" or t["title"] == "Welcome"         # which lies over the desktop this works on
+                    or t["title"].startswith("Getting Started with Windows"))), None)
         if old is None:
             break
         await w.click(old["x"] + old["w"] // 2, old["y"] + 12)
