@@ -64,6 +64,23 @@ async def main():
     info = await w.info()
     check("WIN_INFO says it lists windows", info["windows_list"], info)
     await w.triggers_disarm()
+    # Nobody logged on (the machine was restarted)?  Log on first: what this types would land in the logon
+    # dialog otherwise, and Alt+F4 there is "shut down".  An administrator with no password is assumed.
+    for _ in range(8):
+        titles = [t["title"] for t in await w.windows() if t["visible"] and t["title"]]
+        if any(t in ("Begin Logon", "Welcome to Windows") for t in titles):
+            await strokes("ctrl alt del", pause=4.0)
+        elif any(t.startswith("Service Control Manager") for t in titles):
+            await strokes("enter", pause=3.0)                     # NT's "a service or driver failed" box
+        elif any(t in ("Log On to Windows", "Logon Information") for t in titles):
+            await strokes("enter", pause=5.0)
+            for _ in range(40):
+                if any(t["cls"] == "Shell_TrayWnd" and t["visible"] for t in await w.windows()):
+                    break
+                await asyncio.sleep(3.0)
+            await asyncio.sleep(15.0)
+        else:
+            break
     await strokes("esc", "esc")
     for _ in range(6):                                           # a Notepad left open by an earlier run: close it
         old = next((t for t in await w.windows() if t["visible"] and t["cls"] == "Notepad"), None)
