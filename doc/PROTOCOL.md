@@ -89,6 +89,7 @@ frame and one brief DOS-safe window.
 | 0x29 | WIN_UI      | host→DOS | WIN_UI_OK |
 | 0x2A | WIN_TRIG    | host→DOS | WIN_TRIG_OK |
 | 0x2C | WIN_NET     | host→DOS | WIN_NET_OK (0xAC) |
+| 0x2D | WIN_WATCH   | host→DOS | WIN_WATCH_OK (0xAD) |
 | 0x2E | (WIN_LINK) | agent↔device, never on the wire (answered with an error if it comes in on a link) | |
 | 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
@@ -107,7 +108,7 @@ frame and one brief DOS-safe window.
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 | 0x90 | FILE_HASH_OK| DOS→host | |
-| 0xA0-0xAA | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
+| 0xA0-0xAD | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
 | 0xAF | WIN_EVENT | DOS→host | unsolicited (reqId 0): the device has something to say |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
@@ -206,7 +207,7 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 `date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
 `time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
 
-## Windows (0x20-0x2A, and the event 0xAF)
+## Windows (0x20-0x2D, and the event 0xAF)
 
 While Windows runs in 386 enhanced mode, the agent is the pipe: it passes requests down to COMRADE's device there
 (doc/WINDOWS.md). The file, directory and memory requests above keep their form on the wire and are answered by
@@ -283,10 +284,48 @@ WIN_INFO's flag 10h is clear).
   - `2` disarm → `status:1`.
   - `9` → counters, for finding faults (wui.inc, `dt_dbg`).
 - **WIN_EVENT** (0xAF, reqId 0, from the device by itself): `1 | result:1 | met:1 | stages:1 | window:2 |
-  control:2 | ms:4 | len:1 | title`. The first byte says what kind of event; 1, a trigger's, is the only one. result:
+  control:2 | ms:4 | len:1 | title`. The first byte says what kind of event: 1 a trigger's (this one), 2 a watch's. result:
   1 it fired, 2 its time ran out. The other fields are WIN_TRIG state's. It goes out on the link the last request
   came in on. Should the agent be busy when the device has it, the device offers it again every 250 ms, for 20
   seconds; the trigger's state tells the same afterwards.
+  A first byte of 2 is a watch's event (WIN_WATCH, below).
+- **WIN_WATCH** (0x2D) triggers that act by themselves: eight at once, each a condition and a list of steps the
+  device does itself when the condition is met. What they are for and how quick they are: doc/TRIGGERS.md.
+  A device that has them sets bit 5 (0x20) in WIN_INFO's flags.
+  - `0 | number:1 | kind:1 | flags:1 | poll_ms:2 | limit_ms:4 | gap_ms:2 | times:2 | steps:1 | condition (24 bytes)
+    | steps x 8 bytes | len:1 | text | len:1 | class` arm → `status:1` (`BUSY`: a look at the screen is under way
+    this instant, ask again; the device then holds its looks back for 150 ms so that the next asking gets in).
+    number 1 to 8; one that was there is replaced. flags bit 0: fire again and again, `times` at most (1 to 65535,
+    needed then), `gap_ms` apart at least (10 at least). poll_ms: how often it looks; 0 is 20; at least 2 for
+    memory and ports, 5 for the screen, 50 for windows. limit_ms: put away after that long (0: never). steps: 0 to
+    32. The text and class (as WIN_TRIG's, up to 64 and 32 bytes) are only used by kinds 1 and 2.
+    kind and condition (the rest of the 24 bytes is 0):
+    - 1 a top-level window that shows with the text in its title and the class is there; 2 none is.
+    - 10 the rectangle changed; 11 at least `count` of its pixels have the colour; 12 fewer have:
+      `x:2 | y:2 | width:2 | height:2 | red:1 | green:1 | blue:1 | tolerance:1 | count:2`. Screen pixels; at most
+      4096 pixels and 256 a side. A pixel has the colour when each of the three is within `tolerance` of it.
+    - 20 memory is these bytes; 21 is not; 22 changed: `address:4 | bytes:1 | 0:3 | up to 16 bytes`. A linear
+      address as WIN_PEEK takes it (below 10FFF0h: the system VM's own first megabyte).
+    - 30 a port is the value; 31 is not: `port:2 | mask:1 | value:1` (read as a byte, ANDed with the mask).
+
+    Kinds 1, 2, 11, 12, 20, 21, 30, 31 fire when the condition begins to hold; 10 and 22 on each change.
+    A step is 8 bytes: `1 | 0 | ms:2 | 0:4` wait; `2 | 0 | flags:2 | x:2 | y:2` what WIN_MOUSE takes;
+    `3 | n:1 | n scan codes (6 at most)` what WIN_KEYS takes; `4 | which:1 | 0:6` put a watch away: its number,
+    FFh all the others, 0 this one (its steps go on; it does not fire again).
+  - `1` → `status:1 | watches:1 (8) | look_ms:2 | 8 x (state:1 | kind:1 | flags:1 | steps_done:1 | steps:1 |
+    fired:4 | last_ms:4 | armed_ms:4 | looks:4 | detail:4)`. state: 0 free, 1 armed, 2 doing its steps, 3 done,
+    4 out of time, 5 stopped (the host was silent). `last_ms`: when it last fired, in ms since it was armed;
+    `armed_ms`: how long ago it was armed. `look_ms`: what the last look at the screen took. detail: the count of
+    pixels (11, 12), a checksum (10), the first byte (20-22), the port's value, the window.
+  - `2 | number:1` put one away (0: all) → `status:1`.
+  - `3 | seconds:2` → `status:1`: put all away when no request of any kind has come from the host for that long
+    (0, as it starts: never).
+  - Its event, WIN_EVENT with a first byte of 2: `2 | number:1 | what:1 | kind:1 | fired:4 | firings:2 | ms:4 |
+    steps_done:1 | steps:1 | detail:4` (20 bytes). what: 1 fired, 2 out of time, 3 fired for the last time (its
+    `times` are used up, or it only fires once), 4 stopped: the host was silent. `fired`: firings in all;
+    `firings`: how many of them this event stands for (more than 1 when they come faster than events go out: some tens a
+    second at best, fewer on a slow line); `ms`: the last one's time since arming. A firing's event goes out when its steps are done.
+    It goes out on the link the watch was armed on. Windows ending puts all watches away without an event.
 
 - **WIN_NET** (0x2C) the network link through Windows' own TCP/IP, begun and ended by a command: for a COMRADE that
   was loaded without `/win`. The device then makes the connection as `/win` has it make it from Windows' start. It

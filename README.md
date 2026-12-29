@@ -55,6 +55,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | **Screen** | `screen` | type or press keys, wait for a text / a change / stillness, get the screen back (text or picture) in one step |
 | | `screenshot`, `mouse_move`, `mouse_click` | the picture and the mouse, through the machine's screen channel |
 | | `screen_attach` / `screen_detach` | give a machine a screen channel (`86box:`, `qemu:`, `x11:`, `screen:`) or take it away |
+| | `triggers_arm` / `triggers_list` / `triggers_disarm` | in Windows: up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on by itself within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) |
 | **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) |
 | | `dir_list` | directory listing — names, sizes, attributes, timestamps |
 | | `file_stat` | stat a single file/dir |

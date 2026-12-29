@@ -75,6 +75,10 @@ shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through i
   places, so a button can be clicked at its middle), and `Windows.wait_for(stages, timeout_s)` waits for a window,
   then a control in it, without asking the machine anything meanwhile: the device watches and says so itself
   (comrade/windows.py; `tests/win/probe.py` has `wins`, `ctls`, `wait`).
+- `triggers_arm`, `triggers_list`, `triggers_disarm`: up to eight triggers the device watches for by itself and
+  *acts on* by itself, within milliseconds: a part of the screen changing or showing a colour, a window, bytes in
+  memory, an I/O port; then waits, mouse moves and clicks, keys, done in the machine with nothing on the link in
+  between, and reported afterwards. For what has to be quick or exactly timed (a game). See doc/TRIGGERS.md.
 - `run_command`, `console_read` and `keys_send(via="agent")` are DOS's: they don't reach Windows.
 
 `COMRADE /NOWIN` keeps Windows from loading the device. Windows still starts and the link still stays up in standard
@@ -259,9 +263,10 @@ packet driver's link (the card is COMRADE's), a second link while one is there, 
   Nothing switches by itself, by design: the command line says who has the network (`/win` or not).
 - **A DOS box that fills the screen in a mode of its card's own** (SVGA games) can't be read; text and the
   standard VGA modes can.
-- **Triggers on more than windows**: the text of a field changing, a menu opening, a picture's pixels. One trigger
-  at a time. A window is matched by its title and class only, and the hook's own quick match only when the title
-  is the one the window was made with.
+- **`window_wait`'s trigger on more than windows**: the text of a field changing. It is one at a time; a window
+  is matched by its title and class only, and the hook's own quick match only when the title is the one the window
+  was made with. (Pixels, memory, ports, eight at once and acting by themselves: the triggers of doc/TRIGGERS.md.)
+- **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 
 ### A field's own text
