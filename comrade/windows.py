@@ -534,10 +534,16 @@ class Windows:
         most, `gap_ms` apart. limit_s: put away after that long whatever happened (0: never)."""
         low = await self.watch_steps(steps)
         req = protocol.pack_win_watch_arm(number, kind, cond, low, repeat, poll_ms, int(limit_s * 1000), gap_ms, times)
-        waited = 0.0
+        waited, lost = 0.0, 0
         while True:
             try:
-                op, p = await self.cm.request(Op.WIN_WATCH, req)
+                try:
+                    op, p = await self.cm.request(Op.WIN_WATCH, req, timeout=4.0)
+                except (TimeoutError, asyncio.TimeoutError):            # the request was lost on the way (a long
+                    lost += 1                                           # one, on a serial line, while the machine
+                    if lost > 2:                                        # is busy): arming again does no harm
+                        raise
+                    continue
                 if op == Op.ERROR:
                     raise protocol.DosError(p[0] if p else 0)
             except protocol.DosError as exc:

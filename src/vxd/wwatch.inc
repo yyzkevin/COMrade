@@ -911,6 +911,9 @@ ww_nx:  pop     ecx
         mov     eax, 200
 ww_rs:  add     eax, ww_now
         add     eax, wr_cost
+        mov     edx, eax                        ; (unless someone asked for a longer one meanwhile:
+        sub     edx, ww_rest                    ;  dw_arm, when it found a look under way)
+        js      ww_ret
         mov     ww_rest, eax
 ww_ret: ret
 watch_work endp
