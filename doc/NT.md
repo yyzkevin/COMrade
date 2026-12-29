@@ -22,7 +22,8 @@ with the bridge's own code: 14 checks a link (a file written, read back and hash
 `run_command`, Ctrl+C on a running program, the text screen, WIN_INFO, the desktop's picture, the mouse, the
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
 
-All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (8f0b8260) on each:
+All in QEMU 10, installed with `/COM1 /listen 2001`. The first rows are from the first build (8f0b8260); the 14
+checks, the window checks and the search were run again with ff3e6b51, and passed as before:
 
 | | Windows NT 4 Workstation (SP1) | Windows 2000 Professional | Windows XP Professional SP3 |
 |---|---|---|---|
@@ -34,7 +35,9 @@ All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (8f0b8260) o
 | Starts with Windows, before anyone logs on | yes | yes | yes |
 | REBOOT | yes | yes | yes |
 | Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | yes (`/install`) | yes, both ways | yes |
-| Window lists, `window_wait`, triggers, a script (`tests/win/ntui.py`, build a79885be) | 15 of 15, serial | 15 of 15, TCP and serial | 15 of 15, TCP and serial |
+| Window lists, `window_wait`, triggers, a script (`tests/win/ntui.py`) | 15 of 15, serial | 15 of 15, TCP and serial | 15 of 15, TCP and serial |
+| Memory search, the network link by command (`tests/win/ntfind.py`) | 7 of 7, serial (no network to dial over) | 11 of 11 | 11 of 11 |
+| The driver at boot: alone during the start, the service taking over, a hold, a stop (`tests/win/ntboot.py --crash`, build 53f96d39) | 26 of 26 | W2K_BOOT | 26 of 26 |
 
 The picture through GDI showed what the emulator's own screenshot showed (on Windows 2000 compared pixel for
 pixel: the same but for the pointer; the security dialogs above are pictures taken on the logon desktop). Typing
@@ -76,8 +79,16 @@ Faults found by running it, all fixed on this branch:
 - A picture that doesn't pack (Windows XP's photograph of a desktop, in 24 bits) never arrived: parts of it went
   in frames longer than the bridge's de-framer takes. No answer is over 8192 bytes now.
 
+Seen with the driver at boot, and not the driver's: Windows 2000 under this emulator (no hardware virtualization)
+now and then stops in its kernel on a warm restart, before any driver's code has run (it did before this driver
+existed; the emulator is now started anew for each of its restarts), and once stayed for good in a shutdown that
+was asked for ten seconds after its service had started, while it was still logging on. On NT 4 the port's own
+driver (`Serial`) finds no port left when COM1 is the machine's only one and says so in the event log (NT's "at
+least one service or driver failed" box at the logon screen can come from that).
+
 Not run: real hardware; TCP on NT 4; other service packs; 16-bit colour; a second user on Windows XP (fast user
-switching). Not to be merged before a real machine.
+switching); a machine with the kernel debugger on its serial port; COM2 to COM4. Not to be merged before a real
+machine.
 
 ## What answers what
 
