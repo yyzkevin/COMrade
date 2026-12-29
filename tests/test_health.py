@@ -3,7 +3,7 @@ test_health.py - the bridge knows whether COMRADE answers on a link, and how fas
 
 From the requests the tools make, and from one PING of its own when the link has been idle (connection.py,
 HEALTH_IDLE): never beside a request in flight, never into a DOS prompt, and a link that stops answering is
-found out and dropped. The server shows it per route (machines_list, dos_status) and writes it to
+found out and dropped. The server shows it per route (machines_list, status) and writes it to
 COMRADE_HEALTH_FILE for a host program.
 """
 
@@ -180,7 +180,7 @@ async def test_machines_list_and_the_health_file(tmp_path, monkeypatch):
             h = m.health()
             assert h["held"] and h["route"] == "network"
             assert h["routes"]["network"]["state"] == "ok" and h["routes"]["serial"]["state"] == "ok"
-            st = await server.dos_status()
+            st = await server.status()
             assert st["health"]["routes"]["serial"]["state"] == "ok"
             assert (await server.machines_list())["machines"][0]["health"]["route"] == "network"
 

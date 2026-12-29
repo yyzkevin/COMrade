@@ -114,7 +114,7 @@ TCP starts only as COMRADE goes resident. The state is in the TSR control block 
    needed.
 2. **HELLO says what the copy has** (doc/PROTOCOL.md): `hello["network"]` = `{built_in, on, address, connected,
    peer, port, paired}` and `hello["serial"]`; an agent from before this has no `"network"` key. It's in every HELLO,
-   on either link, so `dos_status` shows it.
+   on either link, so `status` shows it.
 3. **Both links busy at once:** QEMU, three 60 KB reads over TCP while the serial link PINGs every 100 ms: all
    byte-exact, 68 PINGs answered, the slowest 56 ms. The real gateway is still untested (needs a live code).
 

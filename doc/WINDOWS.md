@@ -51,7 +51,7 @@ Nothing has run on real hardware or with the link over TCP yet, and the display 
 
 ## For the bridge's user
 
-Nothing to set up. While Windows runs with the device in it, the machine has a screen channel by itself (`dos_status`
+Nothing to set up. While Windows runs with the device in it, the machine has a screen channel by itself (`status`
 shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through it:
 
 - `screen`, `screenshot`: Windows' screen is the picture GDI copies of it, so any display driver, size and number of

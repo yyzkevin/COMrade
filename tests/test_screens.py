@@ -485,7 +485,7 @@ async def bridge():
 
 async def connected(name):
     for _ in range(100):
-        if (await server.dos_status(machine=name)).get("connected"):
+        if (await server.status(machine=name)).get("connected"):
             return
         await asyncio.sleep(0.05)
     raise AssertionError("never connected")
@@ -551,7 +551,7 @@ async def test_an_agent_and_a_screen(bridge, sock):
         n = len(scr.did)
         assert (await server.keys_send(keys="x", via="agent"))["method"] == "bios" and len(scr.did) == n
         assert (await server.screen_detach())["channels"] == ["network"]
-        assert (await server.dos_status())["connected"]
+        assert (await server.status())["connected"]
     finally:
         await dos.close()
 
@@ -596,9 +596,9 @@ async def test_parking_lets_go_of_the_screen(bridge, sock):
     for tool in (server.screen_step, server.screenshot, server.mouse_click):
         with pytest.raises(RuntimeError, match="PARKED"):
             await tool()
-    assert (await server.dos_status())["screen"]["endpoint"] == "screen:" + s.path
+    assert (await server.status())["screen"]["endpoint"] == "screen:" + s.path
     await server.link_toggle()
-    assert (await server.dos_status())["screen"]["answers"]
+    assert (await server.status())["screen"]["answers"]
 
 
 async def test_two_sessions_cannot_drive_one_screen(bridge, sock):

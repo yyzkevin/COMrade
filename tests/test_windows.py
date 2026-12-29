@@ -540,11 +540,11 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
     try:
         await server.machine_add(name="box", endpoint=f"tcp:{dos.host}:{dos.port}")
         for _ in range(100):
-            if (await server.dos_status(machine="box")).get("connected"):
+            if (await server.status(machine="box")).get("connected"):
                 break
             await asyncio.sleep(0.05)
         # DOS: the agent's own screen and keyboard, and no picture to be had.
-        st = await server.dos_status()
+        st = await server.status()
         assert st["channels"] == ["network"]
         assert (await server.keys_send(keys="ver"))["method"] == "bios"
         with pytest.raises(RuntimeError, match="screen_attach"):
@@ -552,7 +552,7 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
 
         # Windows starts: its picture, its keyboard and its mouse, through the device.
         dev = dos.windows = Device(MODE12, planes=[bytes(80 * 480)] * 4, screen=Screen(640, 480, 8, [(0, 0, 0)] * 256))
-        st = await server.dos_status()
+        st = await server.status()
         assert st["channels"] == ["network", "screen"] and st["dos"]["windows"]["device"]
         assert (await server.screenshot())[0].type == "image"
         assert (await server.keys_send(keys="{Alt+F}"))["method"] == "screen"
@@ -580,7 +580,7 @@ async def test_the_tools_go_through_the_device_while_windows_runs(bridge):
         # Windows ends: the agent's own again.
         dos.windows = None
         assert (await server.keys_send(keys="x"))["method"] == "bios"
-        assert (await server.dos_status())["channels"] == ["network"]
+        assert (await server.status())["channels"] == ["network"]
     finally:
         await dos.close()
 

@@ -30,7 +30,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
 - **Squeezed for the wire, if you want.** With `/LZ` replies are LZSS-compressed (~3× on real output), worth it when 115200 baud is the bottleneck; it costs ~15 KB of memory, so it is off by default.
-- **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `dos_status` reports the link state.
+- **Resilient bridge.** Auto-reconnects; the MCP server starts even if the box is off, and `status` reports the link state.
 
 ### Example session
 
@@ -48,7 +48,7 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 
 | | Tool | Does | DOS | Win 3.1 | Win 95 | NT / 2000 / XP |
 |---|---|---|---|---|---|---|
-| **Observe** | `dos_status` | connection + machine info, which Windows and which COMRADE build, round-trip ping | yes | yes | yes | yes |
+| **Observe** | `status` | connection + machine info, which Windows and which COMRADE build, round-trip ping | yes | yes | yes | yes |
 |  | `screen_read` | current 80×25 text screen + cursor + attributes (B800 snapshot) | yes | DOS boxes¹ | DOS boxes¹ | its shell² |
 |  | `console_read` | lossless output stream, pulled incrementally by sequence number | yes | DOS boxes¹ | DOS boxes¹ | its shell² |
 | **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) | yes | yes | yes | yes |
@@ -245,11 +245,11 @@ python -m comrade --machine pc110=serial:/dev/ttyUSB0@115200 --machine qemu=tcp:
 
 `--serial` / `--tcp` / `--listen` still work as before; on their own they make one machine called `dos`. An agent that dials out (`COMRADE /connect`) is a machine too: `--machine lab=listen:2001`, or `machine_add("lab", "listen:2001")`.
 
-**One machine, two routes.** A PC on both its network card and its serial cable (`COMRADE /com1 /connect 192.168.1.10:2001`; it answers each request on the link it came in on) is one machine with both endpoints joined by `+`: `--machine pc=listen:2001+serial:/dev/ttyUSB0@115200`. Requests go over the network while it answers. A request that gets no answer there is sent again on the serial line; after two misses in a row the network is left alone for 30 s, then tried again. `dos_status` shows the route in use and both routes' state. The link lock is the serial line's.
+**One machine, two routes.** A PC on both its network card and its serial cable (`COMRADE /com1 /connect 192.168.1.10:2001`; it answers each request on the link it came in on) is one machine with both endpoints joined by `+`: `--machine pc=listen:2001+serial:/dev/ttyUSB0@115200`. Requests go over the network while it answers. A request that gets no answer there is sent again on the serial line; after two misses in a row the network is left alone for 30 s, then tried again. `status` shows the route in use and both routes' state. The link lock is the serial line's.
 
-**Is it answering, and how fast.** The bridge keeps that for each route of each machine: from the requests the tools make, and, when a link it holds has been quiet for 15 s with nothing in flight, from one PING of its own (answered from interrupt level; nothing is typed, and never into a DOS prompt). Two of those unanswered and the link is taken for dead, dropped and looked for again. `machines_list` and `dos_status` show it as `health`: `{held, route, routes: {serial|network: {state: ok|lost|none|console, ms, at, since, misses}}}`. With `COMRADE_HEALTH_FILE=/some/path` in the bridge's environment the same goes to that file as `{"at", "machines": {name: health}}`, rewritten whole when it changes (once a second at most, and every 30 s so its age says the bridge lives) and removed when the bridge stops: for a host program that wants a status light without calling a tool.
+**Is it answering, and how fast.** The bridge keeps that for each route of each machine: from the requests the tools make, and, when a link it holds has been quiet for 15 s with nothing in flight, from one PING of its own (answered from interrupt level; nothing is typed, and never into a DOS prompt). Two of those unanswered and the link is taken for dead, dropped and looked for again. `machines_list` and `status` show it as `health`: `{held, route, routes: {serial|network: {state: ok|lost|none|console, ms, at, since, misses}}}`. With `COMRADE_HEALTH_FILE=/some/path` in the bridge's environment the same goes to that file as `{"at", "machines": {name: health}}`, rewritten whole when it changes (once a second at most, and every 30 s so its age says the bridge lives) and removed when the bridge stops: for a host program that wants a status light without calling a tool.
 
-**Which COMRADE is that.** Every build is stamped with its source commit and build time; the agent says it in HELLO (`COMRADE/996d2cf3.20261229051826`, `COMRADNT/...` for the Windows NT one) and the same text is inside the file. `dos_status` and `machines_list` give it as `build` beside the copy the bridge has at hand (`$COMRADE_EXE`, `$COMRADNT_EXE`): `older: true` when the machine's was built before the one here, with a sentence saying what to do, and a request an older copy refuses says so too. The health file carries it as well (comrade/buildstamp.py).
+**Which COMRADE is that.** Every build is stamped with its source commit and build time; the agent says it in HELLO (`COMRADE/996d2cf3.20261229051826`, `COMRADNT/...` for the Windows NT one) and the same text is inside the file. `status` and `machines_list` give it as `build` beside the copy the bridge has at hand (`$COMRADE_EXE`, `$COMRADNT_EXE`): `older: true` when the machine's was built before the one here, with a sentence saying what to do, and a request an older copy refuses says so too. The health file carries it as well (comrade/buildstamp.py).
 
 **Its screen too.** `--machine vm=tcp:127.0.0.1:7777+86box:/run/vm.sock` adds a screen channel; `--machine vm=86box:/run/vm.sock` is a machine with nothing else. See [doc/SCREEN.md](doc/SCREEN.md).
 
@@ -280,7 +280,7 @@ installed file's CRC. The EXE it installs is `$COMRADE_EXE` if set, otherwise `d
 package.
 
 While a bare DOS prompt is on the line, the bridge stops sending its PING probes (they would be typed at the
-prompt), and `dos_status` says so.
+prompt), and `status` says so.
 
 ## Repository layout
 

@@ -185,7 +185,7 @@ class ConnectionManager:
 
         TOLERANT: if the box/relay isn't reachable yet, this does NOT raise -- it
         logs and keeps retrying in the background, so the MCP server still starts
-        and `dos_status` reports the (dis)connected state.  The link also
+        and `status` reports the (dis)connected state.  The link also
         auto-reconnects if it later drops.
         """
         self._open_stream = open_stream

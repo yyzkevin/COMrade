@@ -14,7 +14,7 @@ standing in for the COM port under QEMU.  Tools map onto the control protocol:
   file_stat     -> DIR_LIST       (find-first of an exact name)
   file_setattr  -> FILE_ATTR      (out-of-band get-modify-set of DOS attributes)
   run_command   -> KEYS_SEND + CONSOLE_GET poll loop
-  dos_status    -> connection + HELLO info / ping
+  status    -> connection + HELLO info / ping
   screen        -> the screen channel, or the agent (screens/look.py: press, wait, look)
 
 A machine has channels: the agent over a network and/or a serial line, and a screen channel (its picture,
@@ -549,7 +549,7 @@ def _screen(machine: str | None = None) -> look_mod.Channel | None:
 
 
 # Tools that look at the screen, type or use the mouse: before one runs, the agent is asked whether Windows is there.
-_SCREEN_TOOLS = frozenset({"dos_status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
+_SCREEN_TOOLS = frozenset({"status", "screen_read", "keys_send", "key_down", "key_up", "screen_step", "screenshot",
                            "mouse_move", "mouse_click", "windows_list", "window_controls", "window_wait", "script_run",
                            "windows_network", "triggers_arm", "triggers_list", "triggers_disarm"})
 
@@ -812,8 +812,8 @@ MachineArg = Annotated[str | None, Field(
 mcp = FastMCP("comrade", lifespan=_lifespan)
 
 
-@mcp.tool(name="dos_status",
-          description="Connection status to the DOS box plus its HELLO info "
+@mcp.tool(name="status",
+          description="Connection status to the machine (DOS, Windows 3.1 or 95, Windows NT) plus its HELLO info "
                       "(screen size, protocol version, machine). Includes a "
                       "round-trip ping when connected. `channels` says how the "
                       "machine is reached (network, serial, screen), and `screen` whether its "
@@ -822,7 +822,7 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "machine's was built before the one here, so newer requests are refused there until the "
                       "new file is copied on and COMRADE restarted (`note` says it in a sentence).")
 @_box_op(patience=_PEEK_WAIT)
-async def dos_status(machine: MachineArg = None) -> dict:
+async def status(machine: MachineArg = None) -> dict:
     if machine is None and _state.get("cm") is not None:
         cm, m = _state["cm"], None
     else:
@@ -863,7 +863,7 @@ async def dos_status(machine: MachineArg = None) -> dict:
                       "answering yet), or 'parked' (another session owns that machine's link: "
                       "see link_toggle), or 'screen' (a screen channel only, no agent). `channels` lists "
                       "how each is reached: network, serial, screen; `build` which COMRADE each runs and "
-                      "whether it is older than the copy here (see dos_status). Pass a name as `machine` to the "
+                      "whether it is older than the copy here (see status). Pass a name as `machine` to the "
                       "other tools.")
 async def machines_list() -> dict:
     if not _state["started"]:
@@ -1397,7 +1397,7 @@ def _win_helper(machine: str | None = None, *need: str):
         m = _machine(machine)
         m.gate()
         if m.win is None:
-            raise RuntimeError("Windows isn't running with COMRADE's device on this machine (dos_status says how it "
+            raise RuntimeError("Windows isn't running with COMRADE's device on this machine (status says how it "
                                "stands): these tools work in Windows 3.1 in 386 enhanced mode and in Windows 95, with "
                                "COMRADE loaded from AUTOEXEC.BAT before Windows. Use screen and mouse_click instead.")
         w = m.win.driver.w
@@ -1412,7 +1412,7 @@ async def _win_ask(coro):
         return await coro
     except protocol.DosError as exc:
         raise RuntimeError(f"COMRADE in Windows refused ({exc}): Windows has ended, or the COMRADE.EXE on the machine "
-                           "does not know this request (dos_status: build says whether it is older than the one "
+                           "does not know this request (status: build says whether it is older than the one "
                            "here)") from exc
     except windows_mod.WindowsError as exc:
         raise RuntimeError(str(exc)) from exc
@@ -1908,7 +1908,7 @@ async def _win_mem(cm, addr: int, length: int = 0, data: bytes | None = None):
     except (protocol.DosError, windows_mod.WindowsError) as exc:
         raise RuntimeError(f"memory at {addr:#x} can't be {'read' if data is None else 'written'} ({exc}). Above "
                            "0xFFFFF it is reached through COMRADE's device in Windows: Windows has to be running "
-                           "in 386 enhanced mode (dos_status says), and the address has to be memory that is "
+                           "in 386 enhanced mode (status says), and the address has to be memory that is "
                            "there") from exc
 
 
@@ -1930,7 +1930,7 @@ def _hexdump(data: bytes, base: int) -> str:
                       "hex string ('B800:0000'), or a hex string. Returns the bytes "
                       "as hex (or base64 if encoding='base64'). E.g. read the BIOS "
                       "data area, video RAM, or ROMs. While Windows runs in 386 enhanced mode "
-                      "(dos_status: windows.device), an address above 0xFFFFF is a linear address "
+                      "(status: windows.device), an address above 0xFFFFF is a linear address "
                       "as Windows' system VM has it: Windows' own memory and its programs'.")
 @_box_op()
 async def mem_read(address, length: int, encoding: str = "hex", machine: MachineArg = None) -> dict:
@@ -2174,7 +2174,7 @@ def _exe_version(path: str):
                       "one inside the file on the bridge host ($COMRADE_EXE, default dist/COMRADE.EXE; for a "
                       "Windows NT machine COMRADNT.EXE). Returns {running, available, update_available, build}: "
                       "`build` has each one's source commit and build time, `older: true` when the machine's was "
-                      "built before the one here, and a sentence saying so. dos_status and machines_list carry "
+                      "built before the one here, and a sentence saying so. status and machines_list carry "
                       "the same `build`. Apply with update_agent (DOS agent).")
 @_box_op()
 async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:

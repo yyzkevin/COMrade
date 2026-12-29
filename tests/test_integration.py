@@ -109,7 +109,7 @@ async def test_mcp_tools_via_server(linked):
     cm, dos = linked
     server._state["cm"] = cm
     try:
-        st = await server.dos_status()
+        st = await server.status()
         assert st["connected"] and st["dos"]["machine"].startswith("MOCK DOS")
 
         await server.file_write(path="C:\\T.TXT", data="hello world")
@@ -195,11 +195,11 @@ async def test_start_tolerates_unreachable_box_then_reconnects():
 
     server._state["cm"] = cm
     try:
-        st = await server.dos_status()           # status works while disconnected
+        st = await server.status()           # status works while disconnected
         assert st["connected"] is False
         await asyncio.wait_for(cm.connected.wait(), 6)   # auto-reconnects
         assert cm.hello["machine"].startswith("MOCK DOS")
-        assert (await server.dos_status())["connected"] is True
+        assert (await server.status())["connected"] is True
     finally:
         server._state["cm"] = None
         await cm.stop()

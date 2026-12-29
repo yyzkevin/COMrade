@@ -161,12 +161,12 @@ async def test_the_tools_and_the_health_file_carry_the_build(tmp_path, monkeypat
     try:
         async with server._lifespan(server.mcp):
             assert await _until(lambda: all(m.cm.connected.is_set() for m in server._machines.values()))
-            st = await server.dos_status(machine="old")
+            st = await server.status(machine="old")
             assert st["build"]["older"] and st["build"]["commit"] == "aaaaaaaa"
             assert st["build"]["built"] == "2026-12-27T12:00:00Z" and st["build"]["here"]["commit"] == "bbbbbbbb"
-            st = await server.dos_status(machine="cur")
+            st = await server.status(machine="cur")
             assert st["build"]["same"] and not st["build"]["older"]
-            assert "build" not in await server.dos_status(machine="plain")
+            assert "build" not in await server.status(machine="plain")
             by = {m["name"]: m for m in (await server.machines_list())["machines"]}
             assert by["old"]["build"]["older"] and not by["cur"]["build"]["older"] and "build" not in by["plain"]
             assert await _until(lambda: path.exists() and "build" in json.loads(path.read_text())["machines"]["old"], 3.0)
