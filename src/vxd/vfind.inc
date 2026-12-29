@@ -536,6 +536,37 @@ fq_have:
 fj_pteof endp
 
 ; A slice.
+;----------------------------------------------------------------------
+; CF set: the serial link's port holds a byte not yet taken.  The resident
+; part takes bytes in the VM, which does not run while a slice does: a slice
+; of 12 ms let a request longer than the port's 16 bytes (or two short ones
+; together) overrun it, and both were lost.  So a slice ends as soon as one
+; is seen.  (Reading the line status changes nothing the resident part needs.)
+fj_rxwait proc near
+        push    eax
+        push    edx
+        push    esi
+        mov     edx, blk_lin
+        or      edx, edx
+        jz      fr_no
+        mov     esi, sys_vm
+        add     edx, [esi+CB_High_Linear]
+        movzx   edx, word ptr [edx+BLK_UART]
+        or      edx, edx
+        jz      fr_no
+        add     edx, 5
+        in      al, dx
+        test    al, 1
+        jz      fr_no
+        stc
+        jmp     short fr_ret
+fr_no:  clc
+fr_ret: pop     esi
+        pop     edx
+        pop     eax
+        ret
+fj_rxwait endp
+
 fj_tick proc near
         pushad
         mov     fj_tm, 0
@@ -658,6 +689,10 @@ ft_pgdone:
         jc      ft_done
         dec     fj_left
         jz      ft_yield
+        test    fj_left, 7
+        jnz     ft_page
+        call    fj_rxwait                       ; a byte is waiting in the serial port: the resident part
+        jc      ft_yield                        ;   must get to it before the port's 16 fill up
         test    fj_left, 15
         jnz     ft_page
         VxDcall VMM_Get_System_Time
