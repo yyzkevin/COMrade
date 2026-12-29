@@ -2,7 +2,10 @@
 The NT agent's kernel driver as a boot driver, on a real Windows NT 4 / 2000 / XP, over its serial line:
 the driver alone during Windows' start, the service taking the line over, a hold at the start, a stop.
 
-    python tests/win/ntboot.py HOST:PORT [--crash] [--out DIR]
+    python tests/win/ntboot.py HOST:PORT [--crash] [--settle SECONDS]
+
+--settle: let Windows be up that long before it is asked to restart again (a slow machine asked to shut down
+while it is still logging on can stay in that shutdown for good: Windows 2000 under an emulator did).
 
 The machine is restarted (twice; three times with --crash, which also stops Windows on purpose: a blue
 screen). COMRADNT must have been installed with /COM1 (and so its driver set to load at boot).
@@ -47,8 +50,18 @@ async def until(cm, want, seconds, also=None):
     return None
 
 
+SETTLE = float(sys.argv[sys.argv.index("--settle") + 1]) if "--settle" in sys.argv else 0.0
+
+
 async def restart(cm):
     """Have the machine restart, and forget who it said it was."""
+    while SETTLE and mode(cm) == "nt":
+        try:
+            if protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))["up_ms"] >= SETTLE * 1000:
+                break
+        except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
+            pass
+        await asyncio.sleep(2.0)
     try:
         await cm.request(Op.REBOOT, b"", timeout=1.0, _liveness=True)
     except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
