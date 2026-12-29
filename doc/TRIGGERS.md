@@ -171,7 +171,7 @@ person's would be; a `wait` of some tens of milliseconds before them is the care
 
 ## On the wire
 
-`WIN_WATCH` (0x2D), answered by `WIN_WATCH_OK` (0xAD); the exact bytes are in doc/PROTOCOL.md. In short: arm is
+`WIN_WATCH` (0x30), answered by `WIN_WATCH_OK` (0xB0); the exact bytes are in doc/PROTOCOL.md. In short: arm is
 `0 | number | kind | flags | poll_ms:2 | limit_ms:4 | gap_ms:2 | times:2 | steps:1 | condition (24 bytes) |
 steps x 8 bytes | len | title text | len | class`; `1` lists all eight (25 bytes each); `2 | number` puts one away
 (0: all); `3 | seconds:2` sets the silent-host limit. The event is `WIN_EVENT` with first byte 2, 20 bytes.

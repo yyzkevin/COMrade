@@ -42,6 +42,7 @@ OP_WIN_TRIG     equ 2Ah
 OP_WIN_LINK     equ 2Eh             ; from the resident part only (wnet.inc)
 OP_WIN_NET      equ 2Ch             ; the link through Windows' TCP/IP, begun and ended by a command (wnet.inc)
 OP_WIN_EVENT    equ 2Fh
+OP_WIN_FIND     equ 2Dh             ; a search of memory, done here (vfind.inc)
 ST_OK           equ 0
 ST_BAD_ARGS     equ 4
 ST_BUSY         equ 5
@@ -293,6 +294,7 @@ sys_exit proc near
         mov     byte ptr grab_state, 0
         call    wui_exit
         call    ww_exit
+        call    fj_exit
         call    wl_exit
         mov     edi, blk_lin
         or      edi, edi
@@ -371,8 +373,10 @@ ap_seen:
         je      ap_link
         cmp     al, OP_WIN_NET
         je      ap_net
-        cmp     al, 2Dh                         ; OP_WIN_WATCH (wwatch.inc)
+        cmp     al, 30h                         ; OP_WIN_WATCH (wwatch.inc)
         je      ap_watch
+        cmp     al, OP_WIN_FIND
+        je      ap_findm
         ; --- files and memory (vfile.inc): a handler there answers, or
         ;     returns -1 to leave the request to the resident part
         call    vf_find
@@ -421,6 +425,9 @@ ap_net:
         jmp     ap_done
 ap_watch:
         call    do_watch
+        jmp     ap_done
+ap_findm:
+        call    do_find
         jmp     ap_done
 ap_link:
         call    do_link
@@ -842,6 +849,7 @@ include w16.inc
 include wui.inc
 include wwatch.inc
 include vfile.inc
+include vfind.inc
 include wnet.inc
 
         end

@@ -72,7 +72,8 @@ class Op(IntEnum):
     WIN_UI = 0x29
     WIN_TRIG = 0x2A
     WIN_NET = 0x2C         # the link through Windows' TCP/IP, begun and ended by a command
-    WIN_WATCH = 0x2D       # watches in the device that act by themselves (doc/TRIGGERS.md)
+    WIN_WATCH = 0x30       # watches in the device that act by themselves (doc/TRIGGERS.md)
+    WIN_FIND = 0x2D        # a search of memory, done on the machine (memfind.py)
     # DOS -> host (replies / events)
     HELLO = 0x80
     PONG = 0x81
@@ -101,8 +102,9 @@ class Op(IntEnum):
     WIN_POKE_OK = 0xA8
     WIN_UI_OK = 0xA9
     WIN_TRIG_OK = 0xAA
-    WIN_WATCH_OK = 0xAD
+    WIN_WATCH_OK = 0xB0
     WIN_NET_OK = 0xAC
+    WIN_FIND_OK = 0xAD
     WIN_EVENT = 0xAF       # unasked (reqId 0): the device has something to say
 
 

@@ -70,6 +70,8 @@ shows `channels: [..., "screen"]` and `dos.windows`), and the tools go through i
 - `file_*`, `dir_*` and the rest of the file tools are the same tools; the device answers them through Windows.
 - `mem_read`, `mem_write`, `mem_dump`: up to `0xFFFFF` as always. Above that the address is a linear address as
   Windows' system VM has it (Windows' own memory, its programs'), read and written by the device.
+- `mem_find`: the machine searches its own memory for text (either case, 8-bit or 16-bit characters), bytes with
+  wildcards, or a small regular expression, and only the places come back (doc: "Finding things in memory" below).
 - Windows' windows by name, not by picture: `Windows.windows()` lists the top-level windows (title, class, place,
   which is in front), `Windows.controls(hwnd)` what is inside one (a dialog's buttons and fields with their text and
   places, so a button can be clicked at its middle), and `Windows.wait_for(stages, timeout_s)` waits for a window,
@@ -254,6 +256,42 @@ a 20 KB file, lists, a trigger's event, keys in a DOS box with requests behind t
 not there after `win` (or after MS-DOS mode and `exit`). Refused, each with its reason: in DOS (no Windows), with a
 packet driver's link (the card is COMRADE's), a second link while one is there, a stop with none. A Windows 3.1 with no
 `WINSOCK.DLL`: begun, and its state says Windows has no TCP/IP to use.
+
+## Finding things in memory
+
+`mem_find` (the bridge's tool; `Windows.mem_find()`; `probe.py find`) has the device look through memory itself
+(WIN_FIND, doc/PROTOCOL.md), so that megabytes of memory need not be read over the link to find one string.
+
+- **What**: text (`ignore_case` for either case of its letters, `wide` for text held as 16-bit characters, as
+  Windows 95's own programs hold some of theirs), bytes in hex with `??` for any byte and `?` for any half, or a
+  regular expression over bytes: literals, `\xHH \n \r \t \0 \d \D \w \W \s \S`, `.` (any byte but a
+  newline), `[sets]` with ranges and `^`, groups `( )` `(?: )`, `|`, and `? * + {m} {m,} {m,n}` (lazy with a `?`
+  after) on single items and groups. Not there: `^ $ \b`, back-references, look-ahead and look-behind. The bridge
+  turns the expression into a small program that the device runs with a fixed number of steps for each place, so no
+  pattern can hold the machine up: a place that needs more counts as no match, and the answer says how many did.
+- **Where**: any range of linear addresses, the whole 4 GB if none is named. Only memory that is there at that
+  moment is looked through; what is not mapped is passed over a table at a time. Memory that Windows has paged out
+  to disk is **not** searched (the device never touches a page that is not present, so it cannot fault or make
+  Windows read the swap file).
+- **Each page once**: Windows shows the same memory at several addresses (on 3.1 a program's text shows at its
+  place in the first megabyte or the heap, and again twice further up). The device looks through each page of
+  memory once, at the lowest address that shows it, so a string that is there once is found once.
+  `Windows.mem_find(every_view=True)` (`probe.py find text,a`) gives every address instead. COMRADE's own memory
+  (the device's buffers and the resident part, where the pattern itself and the link's packets are) is left out.
+- **While it runs** Windows goes on: the search works in slices of at most 1 MB or 12 ms from a time-out. It holds
+  up to 64 places at a time; the bridge fetches them and has it go on.
+- **Whose a place is**: each place comes with the bytes around it, and for the first few the segment of the system
+  VM's descriptor table that holds it and, when that is a segment of a 16-bit module (a program's code or its data
+  segment with its local heap, a DLL's), the module's name. Memory a program got with GlobalAlloc has a segment but
+  no module in this answer; a 32-bit program's memory has neither.
+- **Windows 95**: the addresses `0x00400000`-`0x7FFFFFFF` belong to whichever 32-bit program is running at the
+  instant a slice runs, and that changes while a search goes on. A find there is a lead, not a fact: it says the
+  bytes were there in some program. `0x80000000`-`0xBFFFFFFF` (16-bit programs, system DLLs, mapped files),
+  `0xC0000000` and up (the system) and the first megabyte are the same for every program and hold still. Searching
+  one named 32-bit program's memory dependably is not there yet (the device would have to switch to that program's
+  memory first).
+- **Plain DOS, or a COMRADE without this**: the tool reads the first megabyte over the link and searches it on the
+  bridge's side, by the same rules.
 
 ## Not done yet
 

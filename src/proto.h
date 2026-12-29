@@ -69,7 +69,7 @@
                                     arm (kind 1 a window is there, 2 it is gone, 3 a control in the window
                                     found), [1] its state, [2] disarm.  When it fires or runs out of time the
                                     device says so by itself: a WIN_EVENT frame with reqId 0 */
-#define OP_WIN_WATCH    0x2D     /* watches, up to 8, that act by themselves (src/vxd/wwatch.inc, doc/TRIGGERS.md):
+#define OP_WIN_WATCH    0x30     /* watches, up to 8, that act by themselves (src/vxd/wwatch.inc, doc/TRIGGERS.md):
                                     [0][number 1-8][kind][flags: 1 again][poll ms:2][limit ms:4][gap ms:2][times:2]
                                     [steps][condition: 24 bytes]{step: 8 bytes}[len][text][len][class] arm;
                                     [1] list; [2][number, 0 all] put away; [3][seconds:2] put all away when the
@@ -124,9 +124,13 @@
    A command's link lasts until it is ended or Windows is; serial goes on beside it. */
 #define OP_WIN_NET      0x2C
 #define OP_WIN_NET_OK   0xAC
+/* A search of memory, done by the device (src/vxd/vfind.inc; doc/PROTOCOL.md): [0] begin, [1] how it stands,
+   [2] stop, [3] the places found, [4] go on, [5] whose an address is. */
+#define OP_WIN_FIND     0x2D
+#define OP_WIN_FIND_OK  0xAD
 #define OP_WIN_POKE_OK  0xA8
 #define OP_WIN_UI_OK    0xA9
-#define OP_WIN_WATCH_OK 0xAD
+#define OP_WIN_WATCH_OK 0xB0
 #define OP_WIN_TRIG_OK  0xAA
 #define OP_WIN_EVENT_IS 0xAF     /* unasked (reqId 0): [1 a trigger][1 fired, 2 out of time][stage reached]
                                     [stages][window:2][control:2][ms since armed:4][len:1][the window's title] */

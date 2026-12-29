@@ -89,7 +89,8 @@ frame and one brief DOS-safe window.
 | 0x29 | WIN_UI      | host→DOS | WIN_UI_OK |
 | 0x2A | WIN_TRIG    | host→DOS | WIN_TRIG_OK |
 | 0x2C | WIN_NET     | host→DOS | WIN_NET_OK (0xAC) |
-| 0x2D | WIN_WATCH   | host→DOS | WIN_WATCH_OK (0xAD) |
+| 0x2D | WIN_FIND    | host→DOS | WIN_FIND_OK (0xAD) |
+| 0x30 | WIN_WATCH   | host→DOS | WIN_WATCH_OK (0xB0) |
 | 0x2E | (WIN_LINK) | agent↔device, never on the wire (answered with an error if it comes in on a link) | |
 | 0x2F | (WIN_EVENT's fetch) | agent→device, never on the wire | |
 | 0x80 | HELLO       | DOS→host | (reply to PING; also unsolicited reqId 0 on connect) |
@@ -108,7 +109,7 @@ frame and one brief DOS-safe window.
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 | 0x90 | FILE_HASH_OK| DOS→host | |
-| 0xA0-0xAD | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
+| 0xA0-0xAD, 0xB0 | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
 | 0xAF | WIN_EVENT | DOS→host | unsolicited (reqId 0): the device has something to say |
 
 ## Status codes (in FILE_DATA / FILE_WROK / FILE_ATTR_OK / ERROR)
@@ -207,7 +208,7 @@ DOS owns the dir/volume bits. `DIR_LIST` includes hidden/system/subdir entries.
 `date`: bits 0-4 day(1-31), 5-8 month(1-12), 9-15 year-1980.
 `time`: bits 0-4 seconds/2, 5-10 minutes, 11-15 hours.
 
-## Windows (0x20-0x2D, and the event 0xAF)
+## Windows (0x20-0x30, and the event 0xAF)
 
 While Windows runs in 386 enhanced mode, the agent is the pipe: it passes requests down to COMRADE's device there
 (doc/WINDOWS.md). The file, directory and memory requests above keep their form on the wire and are answered by
@@ -289,7 +290,7 @@ WIN_INFO's flag 10h is clear).
   came in on. Should the agent be busy when the device has it, the device offers it again every 250 ms, for 20
   seconds; the trigger's state tells the same afterwards.
   A first byte of 2 is a watch's event (WIN_WATCH, below).
-- **WIN_WATCH** (0x2D) triggers that act by themselves: eight at once, each a condition and a list of steps the
+- **WIN_WATCH** (0x30) triggers that act by themselves: eight at once, each a condition and a list of steps the
   device does itself when the condition is met. What they are for and how quick they are: doc/TRIGGERS.md.
   A device that has them sets bit 5 (0x20) in WIN_INFO's flags.
   - `0 | number:1 | kind:1 | flags:1 | poll_ms:2 | limit_ms:4 | gap_ms:2 | times:2 | steps:1 | condition (24 bytes)
@@ -347,6 +348,44 @@ WIN_INFO's flag 10h is clear).
     Windows starts again). error: Windows Sockets' last error number. address: this PC's in Windows, once a
     connection has shown it.
   - An older COMRADE.EXE answers ERROR with BAD_ARGS.
+
+- **WIN_FIND** (0x2D) a search of memory done by the device (src/vxd/vfind.inc; the bridge's side is
+  comrade/memfind.py): the memory itself never crosses the link. One search at a time; it runs in slices from a
+  time-out (256 pages that are there, or 32768 that are not, or 12 ms, then 2 ms to Windows), so the machine goes on
+  meanwhile, and it holds the places it finds until they are fetched. First byte:
+  - `0 | flags:1 (bit 0: every address a page shows at) | start:4 | length:4 (0: to the end of the address space) | places:1 (0: 64) | pages a slice:2
+    (0: 256) | kind:1 | ...` begin. → `status:1` (BUSY while one runs; BAD_ARGS for a pattern it cannot take).
+    - kind 1, bytes under a mask: `n:1 (1..128) | pattern[n] | mask[n]`: a place matches where `(memory AND mask) =
+      pattern` for each byte. Mask FF is the exact byte, 00 any byte, DF either case of a letter (the pattern's byte in
+      upper case); text held as 16-bit characters is the same with `00` after each byte.
+    - kind 2, a program made from a regular expression: `n:2 (1..2048) | program[n] | first:32`. `first` has a bit
+      for each byte a match may begin with. The program's steps: `1 c` the byte c; `2` any byte; `3 set:32` a byte
+      whose bit is set; `4 x:2 y:2` go on at x, and at y with the same place if that fails; `5 x:2` go on at x; `6`
+      found (a find of no bytes is not one). For each place it starts at the device allows 6000 steps and 192 places
+      to go back to; beyond that the place is "no" and counted (gave up). A step it does not know, or one outside the
+      program, is "no".
+  - `1` how it stands. → `status:1 | state:1 | kind:1 | next:4 | last:4 | held:1 | found:4 | pages passed:4 | pages
+    looked through:4 | gave up:4 | ms:4 | slices:4 | pages seen before:4` (40 bytes). state: 0 none, 1 running, 2 done, 3 stopped, 4 full (it holds as
+    many places as were asked for: fetch them and send `4`). `ms` is the time from its start to now or to its end, less the time it stood full.
+  - `2` stop. → `status:1`.
+  - `3 | from:1` the places held, from that one, as many as fit the answer. → `status:1 | count:1 | count x (address:4
+    | length:2 | before:1 | n:1 | bytes[32])`: `n` bytes of memory beginning `before` bytes ahead of the place (up to
+    8 before, of the place's own page; 32 in all).
+  - `4` go on after "full": the places held are let go. → `status:1` (BAD_ARGS unless it is full).
+  - `5 | address:4` whose is it. → `status:1 | selector:2 | base:4 | limit:4 | type:1 | n:1 | name[n]`: the smallest
+    segment in the system VM's descriptor table that holds the address (selector 0: none), its descriptor's type
+    byte (bit 3: code), and the name of the 16-bit module whose segment (or module table) it is, if it is one's.
+  - What is searched: pages that are there (present in the page tables) and nothing else; nothing is touched to find
+    out, so no fault and nothing read back from the swap file. A place must lie within its page and the next. The
+    first megabyte and the HMA are the system VM's (as MEM_READ has them); that same memory seen again at the system
+    VM's high address is left out. Windows shows the same page of memory at more than one address (3.1 shows nearly
+    all of it two or three times), so each page of memory is looked through once, at the lowest address in the range
+    that shows it, and the others are counted (pages seen before); flag bit 0 has every address looked through. The
+    table for this covers the first 512 MB of memory. The pages that hold the device's own buffers and COMRADE's
+    resident part (the pattern, earlier places and the link's packets are in them) are left out by the page of
+    memory, at whatever address they show. On
+    Windows 95 the addresses 00400000-7FFFFFFF are the memory of whichever 32-bit program runs when a slice runs.
+  - An older COMRADE.EXE answers ERROR with BAD_ARGS; so does the agent on Windows NT.
 
 ## Console capture cursor model
 

@@ -61,6 +61,7 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 | | `file_stat` | stat a single file/dir |
 | | `file_setattr` | set/clear hidden, system, read-only, archive |
 | **Hardware** | `mem_read` / `mem_write` / `mem_dump` | real-mode memory (IVT, BIOS, video, ROM, RAM) |
+| | `mem_find` | find text, bytes (with `??`) or a small regular expression in memory; in Windows the machine searches itself and only the places come back (doc/WINDOWS.md) |
 | | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) |
 | **Maintain** | `check_update` | is the box's agent up to date vs the host's `COMRADE.EXE`? |
 | | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) |

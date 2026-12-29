@@ -1923,6 +1923,86 @@ async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> di
             "text": _hexdump(data, addr), "hex": data.hex()}
 
 
+@mcp.tool(name="mem_find",
+          description="Find a string, bytes or a pattern in the machine's memory WITHOUT bringing the memory over the "
+                      "link: with COMRADE's device in Windows (3.1 in 386 enhanced mode, 95) the machine searches "
+                      "itself, a megabyte or more a slice while Windows goes on, and only the places come back. Use "
+                      "it to find where a value, a name, a file's contents or a piece of code lies before mem_read / "
+                      "mem_write, never by dumping memory to look through. kind 'text' (ignore_case for either case "
+                      "of letters; wide for text held as 16-bit characters, as Windows 95's programs hold some), "
+                      "'bytes' (hex, ?? for any byte: 'A1 ?? ?? 00 8B'), or 'regex' (a small one over bytes: "
+                      "literals, \\xHH \\d \\w \\s, ., [sets], groups, |, ? * + {m,n}; no ^ $ \\b, no "
+                      "back-references; prefer {m,n} to * so a match stays short). start and length name the range "
+                      "(length left out: to the end of memory in Windows; the first megabyte in DOS). Only memory "
+                      "that is there at that moment is searched: what Windows has paged out to disk is skipped, and "
+                      "in Windows 95 the addresses 0x00400000-0x7FFFFFFF are whichever 32-bit program is running at "
+                      "each instant, so a find there is a lead to check, not a fact; 0x80000000 and up (16-bit "
+                      "programs, DLLs) and the first megabyte hold still. Each match has its address, the bytes "
+                      "around it, and where known the module whose segment it is in. With more matches than "
+                      "max_matches it says where to go on (next). In plain DOS (no device) the first megabyte is "
+                      "read over the link and searched here instead: the same answer, slowly.")
+@_box_op()
+async def mem_find(pattern: str, kind: str = "text", start=0, length: int | None = None, ignore_case: bool = False,
+                   wide: bool = False, max_matches: int = 32, timeout: float = 60.0,
+                   machine: MachineArg = None) -> dict:
+    from . import memfind
+    cm = _cm(machine)
+    addr = _parse_addr(start)
+    try:
+        spec = memfind.make_spec(pattern, kind, ignore_case, wide)
+    except memfind.PatternError as exc:
+        raise RuntimeError(f"mem_find: {exc}") from exc
+    max_matches = max(1, min(1024, int(max_matches)))
+    win = (getattr(cm, "hello", None) or {}).get("windows") or {}
+    ver = None
+    if win.get("device") and win.get("version"):
+        major, _, minor = str(win["version"]).partition(".")
+        ver = int(major) * 256 + int(minor or 0)
+    if length is not None and (length <= 0 or addr + length > 0x100000000):
+        raise ValueError("length is a number of bytes within 0..0xFFFFFFFF from start")
+    res = how = None
+    if win.get("device"):
+        try:
+            res = await memfind.find_on_machine(cm, spec, addr, length or 0, max_matches, float(timeout))
+            how = "the machine searched itself"
+        except (protocol.DosError, ValueError) as exc:
+            if addr + (length or 1) > 0x100000:
+                raise RuntimeError(f"this machine's COMRADE has no memory search ({exc}): copy a newer COMRADE.EXE "
+                                   "onto it, or search the first megabyte only (start 0, length 0x100000)") from exc
+    if res is None:
+        if addr >= 0x100000 or addr + (length or 1) > 0x100000:
+            raise RuntimeError("without COMRADE's device in Windows only the first megabyte can be searched "
+                               "(start below 0x100000, length within it)")
+        res = await memfind.find_by_reading(cm.mem_read, spec, addr, length or (0x100000 - addr), max_matches,
+                                            float(timeout))
+        how = "read over the link and searched here"
+    st = res["state"]
+    out = []
+    for h in res["matches"]:
+        m = memfind.show(h)
+        m["where"] = memfind.where(h["address"], ver)
+        own = h.get("owner")
+        if own and own.get("selector"):
+            m["segment"] = f"selector {own['selector']:04X}, {'code' if own['code'] else 'data'}, " \
+                           f"0x{own['base']:08X}+{own['limit'] + 1:#x}"
+            if own.get("module"):
+                m["module"] = own["module"]
+        out.append(m)
+    done = res["stopped"] == "done"
+    ans = {"matches": out, "count": len(out), "complete": done, "how": how, "seconds": res["seconds"],
+           "searched_to": f"0x{min(st.get('next', 0), 0xFFFFFFFF):08X}"}
+    if not done:
+        ans["next"] = ans["searched_to"]
+        ans["note"] = ("max_matches reached: go on from next" if res["stopped"] == "enough"
+                       else "the time ran out: go on from next, or name a smaller range")
+    if "pages_there" in st:
+        ans["memory_searched_mb"] = round(st["pages_there"] * 4096 / 1048576, 1)
+    if st.get("gave_up"):
+        ans["gave_up"] = st["gave_up"]
+        ans["gave_up_note"] = "places where the pattern needed more steps than the machine allows: counted as no match"
+    return ans
+
+
 @mcp.tool(name="io_in",
           description="Read an I/O port (IN instruction). width 1 (byte) or 2 "
                       "(word). Returns the value. Reading some ports has side "

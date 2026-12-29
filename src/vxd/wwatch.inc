@@ -29,7 +29,7 @@
 VTD_Begin_Min_Int_Period    equ 00050003h   ; EAX = ms; carry = no
 VTD_End_Min_Int_Period      equ 00050004h   ; EAX = the same
 
-OP_WIN_WATCH    equ 2Dh
+OP_WIN_WATCH    equ 30h
 
 WW_N            equ     8
 WW_ACTS         equ     32
