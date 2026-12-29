@@ -76,6 +76,14 @@ Faults found by running it, all fixed on this branch:
 - Ctrl+C ended the shell and left its program running and printing.
 - `/install` with new switches, typed through the agent, came back without the serial link (the copy just stopped
   still had the port), and before that didn't live through the restart it asked for.
+- With the driver at boot, a shutdown now and then never finished (NT 4 and 2000): the service gone, the driver
+  still answering, no restart. The driver's thread went on asking Windows for things (its list of modules, into
+  memory that can be paged; files and the registry when the host asked) while Windows was putting the registry,
+  the paging file and the disks away. It is now told of the shutdown and from then on answers only what needs
+  nothing of Windows. `tests/win/ntcycle.py` restarts a machine again and again, asking the driver all the way.
+- On the driver's serial line an answer of more than about a kilobyte (a file read, a picture) stopped part-way
+  and went on only with the next answer: the interrupt routine could leave with the chip's "transmitter empty"
+  already read away and bytes still to send.
 - A picture that doesn't pack (Windows XP's photograph of a desktop, in 24 bits) never arrived: parts of it went
   in frames longer than the bridge's de-framer takes. No answer is over 8192 bytes now.
 
