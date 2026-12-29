@@ -61,13 +61,13 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 |  | `window_wait` | wait on the machine for a window to come or go, or a control to be there; the machine says so itself | – | yes | yes | yes |
 |  | `script_run` | a list of steps (keys, click a control by name, fill a field, wait, branch) run in one go, one report back — [doc/SCRIPTS.md](doc/SCRIPTS.md) | – | yes | yes | yes |
 |  | `triggers_arm` / `triggers_list` / `triggers_disarm` | up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) | – | yes | yes | yes |
-|  | `windows_network` | start, stop or see the network link made through Windows' own TCP/IP (`/win`) — [doc/NETWORK.md](doc/NETWORK.md) | – | with a Winsock⁵ | yes | –⁶ |
+|  | `windows_network` | start, stop or see the network link made through Windows' own TCP/IP (`/win`) — [doc/NETWORK.md](doc/NETWORK.md) | – | with a Winsock⁵ | yes | yes⁶ |
 | **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) | yes | yes | yes, long names | yes, long names |
 |  | `dir_list` | directory listing — names, sizes, attributes, timestamps | yes | yes | yes, long names | yes, long names |
 |  | `file_stat` / `file_hash` | stat a single file/dir; a file's CRC-32, worked out on the machine | yes | yes | yes | yes |
 |  | `file_setattr` | set/clear hidden, system, read-only, archive | yes | yes | yes | yes |
 | **Hardware** | `mem_read` / `mem_write` / `mem_dump` | memory: real-mode (IVT, BIOS, video, ROM, RAM) in DOS; above 1 MB a linear address in Windows | first MB | yes | yes⁷ | yes, by the driver |
-|  | `mem_find` | find text, bytes (with `??`) or a small regular expression in memory; in Windows the machine searches itself and only the places come back | first MB, read over the link | yes | yes⁷ | first MB, read over the link⁸ |
+|  | `mem_find` | find text, bytes (with `??`) or a small regular expression in memory; in Windows the machine searches itself and only the places come back | first MB, read over the link | yes | yes⁷ | yes⁸ |
 |  | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) | yes | yes | yes | yes, by the driver |
 | **Maintain** | `check_update` | is the box's agent up to date vs the host's copy? | yes | yes | yes | yes |
 |  | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) | yes | from DOS⁹ | from DOS⁹ | its own way⁹ |
@@ -82,9 +82,9 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 ³ In plain DOS a picture or a mouse needs a screen channel (an emulator's, a KVM's); text comes from `screen_read`.
 ⁴ A screen channel belongs to the emulator or KVM, whatever runs in the machine; inside Windows COMRADE's own is preferred while it answers.
 ⁵ Plain Windows 3.1 has no TCP/IP of its own: with a WINSOCK.DLL (Trumpet's, say). Windows for Workgroups with Microsoft's TCP/IP is untested.
-⁶ The NT agent has its own `/listen` and `/connect`, set on its command line or through the agent.
+⁶ On NT it is the agent's own network link (what `/listen` and `/connect` set), ended and begun while the service runs.
 ⁷ On Windows 95 the addresses 0x00400000–0x7FFFFFFF are whichever 32-bit program is running at that instant.
-⁸ Not tested on NT.
+⁸ On NT the system's half of the address space (0x80000000 and up: the kernel, drivers, pools, the file cache); a program's own memory is not searched there.
 ⁹ Inside Windows the running file is not replaced under it: copy the new file on, then restart properly; NT replaces itself by rename and restart.
 
 Every tool takes an optional `machine`. With a single machine you can leave it out.

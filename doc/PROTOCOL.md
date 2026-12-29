@@ -227,8 +227,12 @@ WIN_INFO's `device` is 81h and its flags can have 80h (the kernel driver answers
 with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO; no answer's payload is over 8192 bytes, the
 bound the bridge's de-framer holds a frame to. WIN_UI, WIN_TRIG and WIN_WATCH are answered as below (WIN_INFO's
 flags 10h and 20h are set): a list is ready when "make" returns, a window's 16-bit handle is the low word of NT's,
-and the trigger looks ten times a second instead of being told by a hook (its state's `hook` is 0). WIN_NET and
-WIN_FIND are not answered there (`ERROR BAD_ARGS`).
+and the trigger looks ten times a second instead of being told by a hook (its state's `hook` is 0). WIN_NET is
+the service's own network link (the one `/listen` and `/connect` set), ended and begun while it runs: codes 0, 3,
+4, 5, 6 and states 0, 4 to 8 mean what they mean below; a link that is ended goes 300 ms after the answer, so it
+can be ended over itself. WIN_FIND searches the system's half of the address space (80000000h and up), the pages
+that are in memory and are RAM; "whose is it" answers with selector 8 and the image (the kernel, a driver) that
+holds the address, its base and size.
 
 - **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is
@@ -387,7 +391,7 @@ WIN_FIND are not answered there (`ERROR BAD_ARGS`).
     resident part (the pattern, earlier places and the link's packets are in them) are left out by the page of
     memory, at whatever address they show. On
     Windows 95 the addresses 00400000-7FFFFFFF are the memory of whichever 32-bit program runs when a slice runs.
-  - An older COMRADE.EXE answers ERROR with BAD_ARGS; so does the agent on Windows NT.
+  - An older COMRADE.EXE answers ERROR with BAD_ARGS.
 
 ## Console capture cursor model
 

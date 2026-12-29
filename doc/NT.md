@@ -14,7 +14,7 @@ machine as it treats Windows 95 with the device loaded.
 
 **Where this stands: run on Windows NT 4, 2000 and XP in an emulator; not yet on real hardware.** `build-nt.sh`
 builds both files with Open Watcom. The protocol core (`src/nt/core.c`) is tested on the build machine against the
-bridge's own codec (`tests/test_nt.py`, 26 tests). `tests/win/ntcheck.py` is the check run on each Windows below,
+bridge's own codec (`tests/test_nt.py`, 28 tests). `tests/win/ntcheck.py` is the check run on each Windows below,
 with the bridge's own code: 14 checks a link (a file written, read back and hashed, long names, `C:\` listed,
 `run_command`, Ctrl+C on a running program, the text screen, WIN_INFO, the desktop's picture, the mouse, the
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
@@ -81,7 +81,8 @@ switching). Not to be merged before a real machine.
 | WIN_UI | the VxD asks USER, at a moment a program may | the service asks USER (`GetWindow`, `GetWindowText`), at once; a text field is asked what it holds with a 300 ms limit, so a hung program doesn't hold the agent |
 | WIN_TRIG | the VxD: a hook tells it of new windows | the service looks ten times a second, and says so itself when the stages are met (WIN_EVENT) |
 | WIN_WATCH | the VxD: its own timer, GDI in a program's time | a ticker thread on the millisecond clock: windows from USER, a rectangle of the screen through GDI, memory and ports through the driver; the steps are `mouse_event` and typed scan codes |
-| WIN_NET, WIN_FIND | the VxD | not there: `ERROR BAD_ARGS` (the agent has its own `/listen` and `/connect`; `mem_find` reads over the link) |
+| WIN_NET | the VxD: a link through Windows' TCP/IP beside the resident part's | the service's own network link, ended and begun while it runs: listen on a port, connect to a host with a pairing code, stop, or again as the command line said. Not kept over a restart of the service |
+| WIN_FIND | the VxD looks through the page tables | the service looks, in slices, through the system's half of the address space (80000000h and up); the driver says which pages are in memory and are RAM, so a device's registers are never read. A program's own memory is not searched: on NT each has its own, and no request says whose |
 
 So `run_command` on an NT machine types the command at the agent's shell and reads what it prints, exactly as it
 does at a DOS prompt: `cl /c hello.c`, `nmake`, `build -cZ`, `dir`. The shell runs as the service does (the system
@@ -123,6 +124,7 @@ Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away un
  bridge ── serial / TCP ──► COMRADNT.EXE (service, the system account)
                                core.c    the protocol: frames, CRC, LZSS, every payload
                                wwatch.c  Windows' windows, the trigger on them, the watches
+                               wfind.c   the search of memory
                                win32.c   links, files, the shell, the desktop, the service itself
                                │  DeviceIoControl, one a request (comradnt.h)
                                ▼
@@ -133,6 +135,8 @@ Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away un
 - **`src/nt/wwatch.c`** is the window lists, the trigger and the watches (WIN_UI, WIN_TRIG, WIN_WATCH), as
   portable as core.c: it looks and acts from `core_tick()`, which the system layer's ticker thread calls under the
   same lock as the requests.
+- **`src/nt/wfind.c`** is the search of memory (WIN_FIND), the VxD's rules in C: also portable, also run from
+  `core_tick()`, a slice of at most 12 ms at a time.
 - **`src/nt/core.c`** is the protocol and nothing else. It includes `src/proto.h`, the DOS agent's own header, for
   the opcodes. Everything it needs done is an `os_*` call (`core.h`).
 - **`src/nt/win32.c`** answers those on NT. One thread reads each link, one reads the shell; requests are handled
@@ -151,9 +155,8 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 ## Not done yet
 
 - **A real machine**: see "Where this stands".
-- **WIN_FIND** (a search of memory done on the machine) and **WIN_NET** (a network link begun by a command), the
-  two requests of the VxD's that the NT agent doesn't answer. `mem_find` works on NT by reading over the link;
-  the links are set with `/install`.
+- **A search of a program's own memory.** WIN_FIND on NT covers the system's memory; the memory of one program
+  (a game's score, say) would need a request that names the program.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
 - **More in the driver.** What it has now is what the protocol already asked of ring 0. Next, in the order that

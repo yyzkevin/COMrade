@@ -1639,7 +1639,8 @@ async def triggers_disarm(
                       "pictures and files are several times faster over it. Nothing switches by itself: the link this "
                       "request came over stays, the new one is one more route to the same machine, and it lasts only "
                       "until it is stopped or Windows ends. Not for a machine whose COMRADE has the network card itself "
-                      "(a packet driver's link is there in Windows already).")
+                      "(a packet driver's link is there in Windows already). On Windows NT 4 / 2000 / XP it is the NT "
+                      "agent's own network link, ended and begun the same way while its service runs.")
 @_box_op()
 async def windows_network(
         action: Annotated[Literal["status", "listen", "connect", "stop", "resume"], Field(description="What to do")] = "status",
@@ -1987,7 +1988,9 @@ async def mem_dump(address, length: int = 128, machine: MachineArg = None) -> di
                       "each instant, so a find there is a lead to check, not a fact; 0x80000000 and up (16-bit "
                       "programs, DLLs) and the first megabyte hold still. Each match has its address, the bytes "
                       "around it, and where known the module whose segment it is in. With more matches than "
-                      "max_matches it says where to go on (next). In plain DOS (no device) the first megabyte is "
+                      "max_matches it says where to go on (next). On Windows NT 4 / 2000 / XP the machine searches the "
+                      "system's memory (0x80000000 and up: kernel, drivers, file cache), not a program's own. "
+                      "In plain DOS (no device) the first megabyte is "
                       "read over the link and searched here instead: the same answer, slowly.")
 @_box_op()
 async def mem_find(pattern: str, kind: str = "text", start=0, length: int | None = None, ignore_case: bool = False,
@@ -2028,9 +2031,12 @@ async def mem_find(pattern: str, kind: str = "text", start=0, length: int | None
     out = []
     for h in res["matches"]:
         m = memfind.show(h)
-        m["where"] = memfind.where(h["address"], ver)
+        m["where"] = memfind.where(h["address"], ver, win.get("mode") == "nt")
         own = h.get("owner")
-        if own and own.get("selector"):
+        if own and own.get("selector") and win.get("mode") == "nt":     # an image (the kernel, a driver), not a segment
+            m["module"] = own.get("module") or ""
+            m["image"] = f"0x{own['base']:08X}+{own['limit'] + 1:#x}"
+        elif own and own.get("selector"):
             m["segment"] = f"selector {own['selector']:04X}, {'code' if own['code'] else 'data'}, " \
                            f"0x{own['base']:08X}+{own['limit'] + 1:#x}"
             if own.get("module"):

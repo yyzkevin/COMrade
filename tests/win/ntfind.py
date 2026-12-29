@@ -118,13 +118,19 @@ async def main():
         await asyncio.sleep(1.0)
         check("begun again as the command line said", st["how"] == "command line" and st["state_code"] in (4, 6) and
               await greets(th, int(tp)), st["state"])
-    else:
+    else:                                                        # no network to try it over: the states alone
         try:
-            st = await w.net_start(port=2001, listen=True, wait_s=5)
-            st2 = await w.net_stop()
-            check("a listening link is begun and ended by command", st["how"] == "command" and st2["state_code"] == 0, (st, st2))
+            was = st["how"]
+            if st["mode"]:
+                st = await w.net_stop()
+            a = await w.net_start(port=2002, listen=True, wait_s=5)
+            b = await w.net_stop()
+            c = await w.net_start(wait_s=5) if was == "command line" else None
+            check("a listening link is begun and ended by command, and the command line's begun again",
+                  a["how"] == "command" and a["state_code"] == 4 and a["port"] == 2002 and b["state_code"] in (0, 8)
+                  and (c is None or (c["how"] == "command line" and c["state_code"] == 4)), (a["state"], b["state"], c and c["state"]))
         except windows.WindowsError as exc:
-            check("a listening link is begun and ended by command", False, exc)
+            check("a listening link is begun and ended by command, and the command line's begun again", False, exc)
     check("the serial link was left as it is", await cm.ping() >= 0)
     await cm.stop()
     print(f"{sum(results)} of {len(results)} passed", flush=True)

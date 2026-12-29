@@ -533,8 +533,11 @@ def unpack_who(p: bytes) -> dict:
             "module": p[13:13 + n].decode("latin-1") if n else ""}
 
 
-def where(addr: int, win_version: int | None) -> str:
+def where(addr: int, win_version: int | None, nt: bool = False) -> str:
     """In plain words, what kind of memory an address is (from the address alone)."""
+    if nt:
+        return ("the system's memory (the kernel, drivers, pools, the file cache)" if addr >= 0x80000000
+                else "the NT agent's own memory")
     if addr < 0x100000:
         return "the first megabyte (DOS's, as the Windows system VM has it)" if win_version else "the first megabyte"
     if addr < V86_TOP:
