@@ -77,8 +77,8 @@
 #define OP_WIN_EVENT    0x2F     /* never sent by the host: the resident part asks the device with it for the
                                     event the device said it has (resident_event) */
 /* On Windows NT the agent is a service with a kernel driver (src/nt, doc/NT.md) and answers the
-   requests above itself, in the same form; HELLO's "windows" byte is 3 there.  (Not yet WIN_UI and WIN_TRIG:
-   it says ST_BAD_ARGS to those, and doesn't set WIN_INFO's flag for them.) */
+   requests above itself, in the same form (WIN_UI, WIN_TRIG and WIN_WATCH included: src/nt/wwatch.c);
+   HELLO's "windows" byte is 3 there. */
 /* DOS -> host */
 #define OP_HELLO        0x80
 #define OP_PONG         0x81

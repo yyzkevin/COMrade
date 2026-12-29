@@ -1399,7 +1399,8 @@ def _win_helper(machine: str | None = None, *need: str):
         if m.win is None:
             raise RuntimeError("Windows isn't running with COMRADE's device on this machine (status says how it "
                                "stands): these tools work in Windows 3.1 in 386 enhanced mode and in Windows 95, with "
-                               "COMRADE loaded from AUTOEXEC.BAT before Windows. Use screen and mouse_click instead.")
+                               "COMRADE loaded from AUTOEXEC.BAT before Windows, and on Windows NT 4 / 2000 / XP with "
+                               "the NT agent. Use screen and mouse_click instead.")
         w = m.win.driver.w
     for name in need:
         if getattr(w, name, None) is None:
@@ -1426,7 +1427,7 @@ def _slim(d: dict, keys: tuple) -> dict:
           description="The windows on a Windows machine's screen, asked of Windows itself through COMRADE's device: each "
                       "one's title, class, handle (hwnd), place and size, and which is active. Use it instead of a picture "
                       "to find out what is open or whether a dialog has come: it is a few hundred bytes and exact, where "
-                      "a picture takes seconds and has to be read. Windows 3.1 (386 enhanced mode) and Windows 95 only.")
+                      "a picture takes seconds and has to be read. Windows 3.1 (386 enhanced mode), Windows 95, and NT 4 / 2000 / XP.")
 @_box_op()
 async def windows_list(all: Annotated[bool, Field(description="Hidden and untitled windows too")] = False,
                        machine: MachineArg = None) -> dict:
@@ -1526,7 +1527,8 @@ def _watch_cond(kind: str, cond: dict) -> dict:
 
 
 @mcp.tool(name="triggers_arm",
-          description="Set a trigger inside the machine (Windows 3.1 in 386 enhanced mode, Windows 95) that watches by "
+          description="Set a trigger inside the machine (Windows 3.1 in 386 enhanced mode, Windows 95, NT 4 / 2000 / "
+                      "XP) that watches by "
                       "itself and ACTS by itself the moment its condition is met, faster than looking and answering "
                       "from here could be: within some tens of milliseconds, with nothing on the link in between. Up "
                       "to 8 at once (number 1 to 8), each with its own condition and its own steps, so that different "
@@ -1688,7 +1690,8 @@ async def windows_network(
                       "finished or stuck, the step (like 4 or 4.else.1), why, the last window it matched and the titles "
                       "on the screen then. `file` runs a script kept as a JSON file on the bridge's host (a skill's) "
                       "instead of `steps`. picture=true adds the screen when it is stuck. Windows 3.1 (386 enhanced "
-                      "mode) and Windows 95 with COMRADE loaded; doc/SCRIPTS.md has the format and examples.")
+                      "mode) and Windows 95 with COMRADE loaded, NT 4 / 2000 / XP with the NT agent; doc/SCRIPTS.md has "
+                      "the format and examples.")
 @_box_op()
 async def script_run(
         steps: Annotated[list[dict] | None, Field(description="The steps, as a JSON list")] = None,

@@ -57,10 +57,10 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 | **Screen** | `screen` | type or press keys, wait for a text / a change / stillness, get the screen back (text or picture) in one step | yes | yes | yes | yes |
 |  | `screenshot`, `mouse_move`, `mouse_click` | the picture and the mouse: through COMRADE inside Windows, or through the machine's screen channel | screen channel³ | yes | yes | yes |
 |  | `screen_attach` / `screen_detach` | give a machine a screen channel (`86box:`, `qemu:`, `x11:`, `screen:`) or take it away | any⁴ | any⁴ | any⁴ | any⁴ |
-| **Windows** | `windows_list` / `window_controls` | the open windows, and a window's buttons, labels and fields with their text and place, asked of Windows itself | – | yes | yes | not yet |
-|  | `window_wait` | wait on the machine for a window to come or go, or a control to be there; the machine says so itself | – | yes | yes | not yet |
-|  | `script_run` | a list of steps (keys, click a control by name, fill a field, wait, branch) run in one go, one report back — [doc/SCRIPTS.md](doc/SCRIPTS.md) | – | yes | yes | not yet |
-|  | `triggers_arm` / `triggers_list` / `triggers_disarm` | up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) | – | yes | yes | not yet |
+| **Windows** | `windows_list` / `window_controls` | the open windows, and a window's buttons, labels and fields with their text and place, asked of Windows itself | – | yes | yes | yes |
+|  | `window_wait` | wait on the machine for a window to come or go, or a control to be there; the machine says so itself | – | yes | yes | yes |
+|  | `script_run` | a list of steps (keys, click a control by name, fill a field, wait, branch) run in one go, one report back — [doc/SCRIPTS.md](doc/SCRIPTS.md) | – | yes | yes | yes |
+|  | `triggers_arm` / `triggers_list` / `triggers_disarm` | up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) | – | yes | yes | yes |
 |  | `windows_network` | start, stop or see the network link made through Windows' own TCP/IP (`/win`) — [doc/NETWORK.md](doc/NETWORK.md) | – | with a Winsock⁵ | yes | –⁶ |
 | **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) | yes | yes | yes, long names | yes, long names |
 |  | `dir_list` | directory listing — names, sizes, attributes, timestamps | yes | yes | yes, long names | yes, long names |

@@ -225,8 +225,10 @@ desktop, as WIN_KEYS does; MEM_READ / MEM_WRITE are physical memory; WIN_PEEK / 
 addresses; WIN_GRAB's picture is ready at once; WIN_VGA, WIN_DAC and WIN_VMEM answer with status `BAD_ARGS`;
 WIN_INFO's `device` is 81h and its flags can have 80h (the kernel driver answers; without it memory and ports answer
 with status `ACCESS`). It says a `chunk_max` of 4096 in HELLO; no answer's payload is over 8192 bytes, the
-bound the bridge's de-framer holds a frame to. WIN_UI and WIN_TRIG are not answered there yet (`ERROR BAD_ARGS`, and
-WIN_INFO's flag 10h is clear).
+bound the bridge's de-framer holds a frame to. WIN_UI, WIN_TRIG and WIN_WATCH are answered as below (WIN_INFO's
+flags 10h and 20h are set): a list is ready when "make" returns, a window's 16-bit handle is the low word of NT's,
+and the trigger looks ten times a second instead of being told by a hook (its state's `hook` is 0). WIN_NET and
+WIN_FIND are not answered there (`ERROR BAD_ARGS`).
 
 - **WIN_INFO** → `status:1 | device:1 | vmm:2 | vm:4 | system_vm:4 | keyboard_vm:4 | flags:1`. The VM the
   agent was called in, the system VM, and the VM that has the keyboard, by their ids. flags: 1 the display's memory is

@@ -14,7 +14,7 @@ machine as it treats Windows 95 with the device loaded.
 
 **Where this stands: run on Windows NT 4, 2000 and XP in an emulator; not yet on real hardware.** `build-nt.sh`
 builds both files with Open Watcom. The protocol core (`src/nt/core.c`) is tested on the build machine against the
-bridge's own codec (`tests/test_nt.py`, 18 tests). `tests/win/ntcheck.py` is the check run on each Windows below,
+bridge's own codec (`tests/test_nt.py`, 26 tests). `tests/win/ntcheck.py` is the check run on each Windows below,
 with the bridge's own code: 14 checks a link (a file written, read back and hashed, long names, `C:\` listed,
 `run_command`, Ctrl+C on a running program, the text screen, WIN_INFO, the desktop's picture, the mouse, the
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
@@ -30,13 +30,22 @@ All in QEMU 10, installed with `/COM1 /listen 2001`, the same build (8f0b8260) o
 | Ctrl+Alt+Del | the logon dialog from "Press Ctrl+Alt+Delete", and the security dialog when logged on | the security dialog | Task Manager |
 | Starts with Windows, before anyone logs on | yes | yes | yes |
 | REBOOT | yes | yes | yes |
-| Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | - | yes, both ways | yes |
+| Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | yes (`/install`) | yes, both ways | yes |
+| Window lists, `window_wait`, triggers, a script (`tests/win/ntui.py`, build a79885be) | 15 of 15, serial | 15 of 15, TCP and serial | 15 of 15, TCP and serial |
 
 The picture through GDI showed what the emulator's own screenshot showed (on Windows 2000 compared pixel for
 pixel: the same but for the pointer; the security dialogs above are pictures taken on the logon desktop). Typing
 was checked by opening Notepad from the Run box (Win+R) and typing a line with a capital in it, then reading it
 off the picture; on Windows 2000 and NT 4 Enter typed at the logon dialog logged on. NT 4 SP1 has no `SendInput`,
 so typing there went the older way (`keybd_event`).
+
+`tests/win/ntui.py` is the check of the window lists, the trigger and the watches, on a desktop that is logged on:
+the top-level windows and the taskbar's own; a window trigger that presses Esc on the Run box the moment it shows;
+`window_wait` told by the agent's own event when Notepad and its Edit control are there; the Run box's field and
+Notepad's text read from the controls; colour triggers that agree with the picture's own pixels (so the palette of
+a 16-colour and a 256-colour display is turned into red, green and blue the same way); a change trigger that sees
+typing and types by itself; memory triggers on the kernel's image and a port trigger, through the driver; a script
+that closes Notepad and clicks "No" by its name; and the triggers put away when the host is silent.
 
 Faults found by running it, all fixed on this branch:
 
@@ -68,8 +77,11 @@ switching). Not to be merged before a real machine.
 | IO_IN / IO_OUT | IN / OUT | the driver: the HAL's port calls |
 | REBOOT | warm boot | a forced system restart |
 | WIN_VGA / WIN_DAC / WIN_VMEM | the VxD: the display's own registers and memory | refused (`BAD_ARGS`): NT keeps the display to its driver; the picture is WIN_GRAB's |
-| WIN_INFO | the VxD | `device` 81h, flags 4 (packs), 8 (Windows' calls), 80h (the driver answers) |
-| WIN_UI, WIN_TRIG | the VxD: Windows' list of its windows, triggers on them | not yet: `ERROR BAD_ARGS`, WIN_INFO's flag 10h clear |
+| WIN_INFO | the VxD | `device` 81h, flags 4 (packs), 8 (Windows' calls), 10h (lists windows), 20h (watches), 80h (the driver answers) |
+| WIN_UI | the VxD asks USER, at a moment a program may | the service asks USER (`GetWindow`, `GetWindowText`), at once; a text field is asked what it holds with a 300 ms limit, so a hung program doesn't hold the agent |
+| WIN_TRIG | the VxD: a hook tells it of new windows | the service looks ten times a second, and says so itself when the stages are met (WIN_EVENT) |
+| WIN_WATCH | the VxD: its own timer, GDI in a program's time | a ticker thread on the millisecond clock: windows from USER, a rectangle of the screen through GDI, memory and ports through the driver; the steps are `mouse_event` and typed scan codes |
+| WIN_NET, WIN_FIND | the VxD | not there: `ERROR BAD_ARGS` (the agent has its own `/listen` and `/connect`; `mem_find` reads over the link) |
 
 So `run_command` on an NT machine types the command at the agent's shell and reads what it prints, exactly as it
 does at a DOS prompt: `cl /c hello.c`, `nmake`, `build -cZ`, `dir`. The shell runs as the service does (the system
@@ -110,6 +122,7 @@ Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away un
 ```
  bridge ── serial / TCP ──► COMRADNT.EXE (service, the system account)
                                core.c    the protocol: frames, CRC, LZSS, every payload
+                               wwatch.c  Windows' windows, the trigger on them, the watches
                                win32.c   links, files, the shell, the desktop, the service itself
                                │  DeviceIoControl, one a request (comradnt.h)
                                ▼
@@ -117,6 +130,9 @@ Windows XP's firewall (on from Service Pack 2) turns `/listen`'s callers away un
                                physical memory, linear memory, I/O ports
 ```
 
+- **`src/nt/wwatch.c`** is the window lists, the trigger and the watches (WIN_UI, WIN_TRIG, WIN_WATCH), as
+  portable as core.c: it looks and acts from `core_tick()`, which the system layer's ticker thread calls under the
+  same lock as the requests.
 - **`src/nt/core.c`** is the protocol and nothing else. It includes `src/proto.h`, the DOS agent's own header, for
   the opcodes. Everything it needs done is an `os_*` call (`core.h`).
 - **`src/nt/win32.c`** answers those on NT. One thread reads each link, one reads the shell; requests are handled
@@ -135,8 +151,9 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
 ## Not done yet
 
 - **A real machine**: see "Where this stands".
-- **WIN_UI and WIN_TRIG** (the list of windows, triggers on them), which the VxD has since this was started. On
-  NT they are Win32's own calls (EnumWindows and the like) from the service: no ring 0 needed.
+- **WIN_FIND** (a search of memory done on the machine) and **WIN_NET** (a network link begun by a command), the
+  two requests of the VxD's that the NT agent doesn't answer. `mem_find` works on NT by reading over the link;
+  the links are set with `/install`.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
 - **More in the driver.** What it has now is what the protocol already asked of ring 0. Next, in the order that
