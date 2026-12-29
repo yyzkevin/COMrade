@@ -263,7 +263,7 @@ class ConnectionManager:
 
     async def stop(self):
         self._closing = True
-        for task in (self._health_task, self._liveness_task, self._reconnect_task, self._reader_task):
+        for task in (self._health_task, self._liveness_task, self._reconnect_task, self._reader_task, self._stop_keeper):
             if task:
                 task.cancel()
                 try:
