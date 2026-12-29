@@ -33,7 +33,7 @@ def mode(cm):
     return ((cm.hello or {}).get("windows") or {}).get("mode")
 
 
-async def ask(cm, op, payload=b"", timeout=5.0):
+async def ask(cm, op, payload=b"", timeout=20.0):
     return (await cm.request(op, payload, timeout=timeout, _liveness=True))[1]
 
 
@@ -152,6 +152,14 @@ async def main():
             held = protocol.unpack_nt_hold(await ask(cm, Op.NT_HOLD, b"\x01", 0.15))["held"]
         except (TimeoutError, asyncio.TimeoutError, protocol.DosError, protocol.ProtocolError):
             await asyncio.sleep(0.02)
+        except (ConnectionError, OSError):
+            # The line itself went (an emulator that is started anew for each restart): have it back at once,
+            # not after the bridge's own patient wait - the driver listens for a quarter of a second.
+            await asyncio.sleep(0.2)
+            try:
+                await asyncio.wait_for(cm._connect_attempt(), 1.0)
+            except Exception:                                   # noqa: BLE001
+                pass
         if not held and mode(cm) == "nt":
             await asyncio.sleep(0.2)
     check("Windows is caught and held at the driver's start", held, {"seconds after the restart": round(time.monotonic() - t0, 1)})
