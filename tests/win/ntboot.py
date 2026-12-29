@@ -40,6 +40,16 @@ async def ask(cm, op, payload=b"", timeout=20.0):
     return (await cm.request(op, payload, timeout=timeout, _liveness=True))[1]
 
 
+async def ask_again(cm, op, payload=b"", tries=20):
+    """ask(), across a line that went and is coming back."""
+    for _ in range(tries):
+        try:
+            return await ask(cm, op, payload)
+        except (ConnectionError, OSError):
+            await asyncio.sleep(1.0)
+    return await ask(cm, op, payload)
+
+
 async def until(cm, want, seconds, also=None):
     """Wait for the machine's greeting to say a mode (and `also(hello)`); -> seconds it took, or None."""
     t0 = time.monotonic()
@@ -80,6 +90,8 @@ async def fresh(cm, seconds):
                     return round(time.monotonic() - t0, 1)
             except (TimeoutError, asyncio.TimeoutError, protocol.DosError, protocol.ProtocolError):
                 pass
+            except (ConnectionError, OSError):                  # the line itself went: an emulator started anew
+                cm.hello = dict(cm.hello or {}, windows={"mode": "restarting"})
         await asyncio.sleep(0.2)
     return None
 
