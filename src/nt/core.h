@@ -70,6 +70,12 @@ void ww_init( void );
 void ww_request( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen );   /* WIN_UI, WIN_TRIG, WIN_WATCH */
 void ww_seen( void );                                        /* a request came from the host */
 
+/* wfind.c: a search of memory done here (WIN_FIND) */
+void     wf_init( void );
+void     wf_request( unsigned reqId, const uint8_t *p, unsigned plen );
+uint32_t wf_tick( void );                                    /* a slice of it; -> ms until the next */
+int      wf_running( void );
+
 /* ---- answered by the system layer.  A status is one of proto.h's ST_*. ---- */
 
 /* the links */
@@ -136,6 +142,26 @@ uint8_t  os_ui_list( unsigned what, unsigned window, uint8_t *out, unsigned cap,
 uint8_t  os_screen_rect( unsigned x, unsigned y, unsigned w, unsigned h, uint8_t *bgr );
 void     os_tick_soon( void );  /* something was armed: call core_tick now */
 void     os_tick_fine( int on ); /* while a watch is armed the ticker wants the clock in milliseconds */
+
+/* A search of memory (wfind.c).  For `pages` pages from a page's linear address: each one's page of the
+   machine's memory + 1, or 0 when it is not in memory now, is not RAM, or is not the system's (below
+   80000000h); then a page of memory by its number, 4096 bytes; and the image (the kernel, a driver) that
+   holds a linear address.  ACCESS without the driver. */
+uint8_t  os_frames( uint32_t addr, unsigned pages, uint32_t *frames );
+uint8_t  os_frame_read( uint32_t frame, uint8_t *page );
+uint8_t  os_whose( uint32_t addr, char *name, unsigned cap, uint32_t *base, uint32_t *size );
+
+/* WIN_NET: the network link begun and ended by a command (doc/PROTOCOL.md).  begin and end answer with
+   WIN_NET's code: 0 fine, 3 there is one already, 4 not a request, 5 the command line asked for none,
+   6 none to end.  mode 0: as the command line said; 1 listen; 2 connect (peer, or all 0 and a name). */
+typedef struct {
+  uint8_t  how, mode, state;
+  uint16_t error, port;
+  uint8_t  ip[4], peer[4];
+} os_net_t;
+void     os_net_state( os_net_t *n );
+uint8_t  os_net_begin( int mode, unsigned port, const uint8_t *peer, const char *name, const char *code );
+uint8_t  os_net_end( void );
 
 void     os_reboot( void );
 

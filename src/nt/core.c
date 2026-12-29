@@ -560,6 +560,33 @@ static void emit_win_grab( unsigned reqId, const uint8_t *p, unsigned plen )
   send_status( OP_WIN_GRAB_OK, reqId, ST_BAD_ARGS );
 }
 
+/* WIN_NET: a network link begun and ended by a command.  On Windows 3.1 and 95
+   it is the device's link through Windows' TCP/IP beside the resident part's
+   own; here it is the service's one network link, the same that /listen and
+   /connect set, begun and ended while the service runs. */
+static void emit_win_net( unsigned reqId, const uint8_t *p, unsigned plen )
+{
+  os_net_t n;
+  uint8_t  code = 4;
+  if ( plen >= 1 && p[0] == 0 ) code = 0;
+  else if ( plen >= 1 && p[0] == 2 ) code = os_net_end( );
+  else if ( plen >= 2 && p[0] == 1 && p[1] == 0 ) code = os_net_begin( 0, 0, 0, 0, 0 );
+  else if ( plen >= 9 && p[0] == 1 && ( p[1] == 1 || p[1] == 2 ) ) {
+    char     id[ 16 ], name[ 64 ];
+    unsigned nl = p[8], ml;
+    if ( nl <= 11 && plen >= 10 + nl && ( ml = p[ 9 + nl ] ) <= 47 && plen >= 10 + nl + ml ) {
+      memcpy( id, p + 9, nl ); id[ nl ] = 0;
+      memcpy( name, p + 10 + nl, ml ); name[ ml ] = 0;
+      code = os_net_begin( p[1], rd16( p + 2 ), p + 4, name, id );
+    }
+  }
+  os_net_state( &n );
+  PAY[0] = code; PAY[1] = n.how; PAY[2] = n.mode; PAY[3] = n.state;
+  wr16( PAY + 4, n.error );
+  memcpy( PAY + 6, n.ip, 4 ); wr16( PAY + 10, n.port ); memcpy( PAY + 12, n.peer, 4 );
+  send_payload( OP_WIN_NET_OK, reqId, 16 );
+}
+
 /* ------------------------------------------------------------ dispatch */
 
 static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
@@ -604,6 +631,8 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
     case OP_WIN_UI:
     case OP_WIN_TRIG:
     case OP_WIN_WATCH:   ww_request( op, reqId, p, plen );     break;
+    case OP_WIN_NET:     emit_win_net( reqId, p, plen );       break;
+    case OP_WIN_FIND:    wf_request( reqId, p, plen );         break;
     /* the display's own registers and memory: a DOS box's, on Windows 3.1 and 95.
        NT keeps the display to its driver; the picture is WIN_GRAB's. */
     case OP_WIN_VGA:
@@ -676,4 +705,5 @@ void core_init( void )
   scrCol = scrRow = 0;
   ringHead = 0;
   ww_init( );
+  wf_init( );
 }

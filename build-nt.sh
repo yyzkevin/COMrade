@@ -19,7 +19,7 @@ DIST="$ROOT/dist"
 mkdir -p "$BUILD" "$DIST"
 
 if [ "$1" = "test" ]; then
-  ${CC:-cc} -O2 -Wall -Wextra -Werror -pthread -I"$SRC" -o "$BUILD/comradnt-test" "$SRC/core.c" "$SRC/wwatch.c" "$SRC/posix.c"
+  ${CC:-cc} -O2 -Wall -Wextra -Werror -pthread -I"$SRC" -o "$BUILD/comradnt-test" "$SRC/core.c" "$SRC/wwatch.c" "$SRC/wfind.c" "$SRC/posix.c"
   echo "  built build/nt/comradnt-test"
   exit 0
 fi
@@ -40,7 +40,7 @@ INC="-i=$WATCOM/h -i=$WATCOM/h/nt -i=$SRC -i=$BUILD"
 # ---- the service ----
 # 386 code, stack calling convention, multi-threaded, warnings are errors.
 OPTS="-zq -bt=nt -3s -bm -ox -s -we -wx $INC"
-for f in core wwatch win32; do
+for f in core wwatch wfind win32; do
   echo "  wcc386 src/nt/$f.c"
   wcc386 $OPTS "$SRC/$f.c" -fo="$BUILD/$f.obj"
 done
@@ -55,6 +55,7 @@ library wsock32.lib
 name $DIST/COMRADNT.EXE
 file $BUILD/core.obj
 file $BUILD/wwatch.obj
+file $BUILD/wfind.obj
 file $BUILD/win32.obj
 EOF
 wlink @"$BUILD/service.lnk"

@@ -452,6 +452,89 @@ async def test_a_trigger_runs_out_of_time_or_is_put_away_when_the_host_is_silent
         assert p == bytes([Status.BAD_ARGS])
 
 
+async def test_a_network_link_by_command(nt):
+    cm, root = nt
+    w = windows.Windows(cm)
+    st = await w.net_status()
+    assert st["state"] == "none" and st["how"] == "none" and st["address"] == "10.0.0.7" and not st["up"]
+    with pytest.raises(windows.WindowsError):
+        await w.net_stop()                                           # there is none to end
+    with pytest.raises(windows.WindowsError):
+        await w.net_start()                                          # "as the command line said": it said none
+    st = await w.net_start(port=2323, host="gate.example", pairing="K7P2QX")
+    assert (st["how"], st["mode"], st["state_code"], st["port"]) == ("command", "connect", 5, 2323)
+    with pytest.raises(windows.WindowsError):
+        await w.net_start(port=2001, listen=True)                    # there is such a link already
+    st = await w.net_stop()
+    assert st["state_code"] == 0 and st["mode"] is None
+    st = await w.net_start(port=2001, listen=True)
+    assert (st["mode"], st["state_code"]) == ("listen", 4)
+    await w.net_stop()
+    st = await w.net_start(port=2001, host="192.168.1.10")
+    assert st["peer"] == "192.168.1.10"
+    await w.net_stop()
+    log = [x for x in (root / "desktop.log").read_text().splitlines() if x.startswith("net ")]
+    assert log == ["net connect 2323 0.0.0.0 name=gate.example code=K7P2QX", "net end", "net listen 2001 0.0.0.0 name= code=",
+                   "net end", "net connect 2001 192.168.1.10 name= code=", "net end"]
+    _op, p = await cm.request(Op.WIN_NET, b"\x01\x02\x00")           # cut short
+    assert p[0] == 4 and len(p) == 16
+
+
+async def test_memory_is_searched_on_the_machine(nt):
+    from comrade import memfind
+    cm, _root = nt
+    w = windows.Windows(cm)
+    base = 0x80000000
+    mem = bytearray(0x10000)
+    v = 99
+    for i in range(len(mem)):                                        # noise without the words looked for
+        v = (v * 1103515245 + 12345) & 0xFFFFFFFF
+        mem[i] = 0x80 | (v >> 16) & 0x7F
+    mem[0x0123:0x0123 + 12] = b"Hello, World"
+    mem[0x0FFA:0x0FFA + 12] = b"hello, world"                       # over the end of a page
+    mem[0x5000:0x5000 + 22] = "héllo".encode("utf-16-le") + b"H\0e\0l\0l\0o\0\0\0"
+    mem[0xFFF8:0x10000] = b"HELLO, W"                                # cut off by the end of the memory
+    mem[0x7000:0x7010] = b"id=4711; id=12; "
+    for off in range(0, len(mem), 4096):
+        await w.poke(base + off, bytes(mem[off:off + 4096]))
+
+    async def find(pattern, kind="text", **kw):
+        got = await w.mem_find(pattern, kind, **kw)
+        spec = memfind.make_spec(pattern, kind, kw.get("ignore_case", False), kw.get("wide", False))
+        want, _gave = memfind.search_bytes(bytes(mem), base, spec, 64)
+        assert [(m["address"], m["length"]) for m in got["matches"]] == [(m["address"], m["length"]) for m in want], pattern
+        for a in got["matches"]:                                    # the bytes around it: up to 8 before, of its own page
+            at = a["address"] - base
+            assert a["before"] == min(8, at % 4096) and len(a["bytes"]) == min(32, len(mem) - (at - a["before"]))
+            assert a["bytes"] == bytes(mem[at - a["before"]:at - a["before"] + 32])
+        return got
+
+    got = await find("Hello, World")
+    assert [m["address"] for m in got["matches"]] == [base + 0x123] and got["stopped"] == "done"
+    assert got["matches"][0]["owner"]["module"] == "testdrv.sys" and got["matches"][0]["owner"]["base"] == base
+    assert got["state"]["pages_there"] == 16 and got["state"]["pages_seen_before"] == 16     # each page once, not twice
+    got = await find("hello, world", ignore_case=True)
+    assert [m["address"] - base for m in got["matches"]] == [0x123, 0xFFA]
+    await find("Hello", wide=True)
+    await find("48 ?? 6C 6C 6F", "bytes")
+    got = await find(r"id=\d+;", "regex")
+    assert [(m["address"] - base, m["length"]) for m in got["matches"]] == [(0x7000, 8), (0x7009, 6)]
+    await find("[Hh]ello, [Ww]orld", "regex")
+    # every address a page shows at; a range; more places than are held at once
+    got = await w.mem_find("Hello, World", every_view=True)
+    assert [m["address"] - base for m in got["matches"]] == [0x123, 0x100123]
+    got = await w.mem_find("Hello, World", start=base + 0x124, length=0x2000)
+    assert got["matches"] == [] and got["state"]["last"] == base + 0x2123
+    await w.poke(base + 0x9000, b"ab" * 300)
+    got = await w.mem_find("ab", start=base, length=0x10000, max_matches=250)
+    assert len(got["matches"]) == 250 and got["stopped"] == "enough"
+    assert [m["address"] for m in got["matches"]] == [base + 0x9000 + 2 * i for i in range(250)]
+    got = await w.mem_find("zzzz-not-there")
+    assert got["matches"] == [] and got["stopped"] == "done" and got["state"]["next"] == 0xFFFFFFFF or got["state"]["state"] == "done"
+    _op, p = await cm.request(Op.WIN_FIND, b"\x00" + bytes(12) + b"\x07")
+    assert p == bytes([Status.BAD_ARGS])
+
+
 async def test_the_display_itself_is_refused(nt):
     cm, _root = nt
     for op in (Op.WIN_VGA, Op.WIN_DAC, Op.WIN_VMEM):

@@ -342,6 +342,31 @@ uint8_t os_poke( uint32_t a, unsigned n, const uint8_t *d )
   if ( a < VIRT_BASE || a - VIRT_BASE > sizeof( g_virt ) || n > sizeof( g_virt ) - ( a - VIRT_BASE ) ) return ST_NOT_FOUND;
   memcpy( g_virt + ( a - VIRT_BASE ), d, n ); return ST_OK;
 }
+/* For a search: the 16 pages at VIRT_BASE are pages 100h.. of "the machine's memory", and show again
+   1 MB further up; nothing else is there.  An image, "testdrv.sys", holds the first 8 of them. */
+uint8_t os_frames( uint32_t addr, unsigned pages, uint32_t *frames )
+{
+  unsigned i;
+  for ( i = 0; i < pages; i++ ) {
+    uint32_t a = addr + i * 4096u, f = 0;
+    if ( a >= VIRT_BASE && a - VIRT_BASE < sizeof( g_virt ) ) f = 0x100 + ( a - VIRT_BASE ) / 4096 + 1;
+    else if ( a >= VIRT_BASE + 0x100000 && a - VIRT_BASE - 0x100000 < sizeof( g_virt ) ) f = 0x100 + ( a - VIRT_BASE - 0x100000 ) / 4096 + 1;
+    frames[i] = a < addr ? 0 : f;
+  }
+  return ST_OK;
+}
+uint8_t os_frame_read( uint32_t frame, uint8_t *page )
+{
+  if ( frame < 0x100 || frame >= 0x100 + sizeof( g_virt ) / 4096 ) return ST_NOT_FOUND;
+  memcpy( page, g_virt + ( frame - 0x100 ) * 4096, 4096 ); return ST_OK;
+}
+uint8_t os_whose( uint32_t addr, char *name, unsigned cap, uint32_t *base, uint32_t *size )
+{
+  if ( addr < VIRT_BASE || addr >= VIRT_BASE + 0x8000 ) return ST_NOT_FOUND;
+  snprintf( name, cap, "testdrv.sys" ); *base = VIRT_BASE; *size = 0x8000;
+  return ST_OK;
+}
+
 uint8_t os_io_in( unsigned port, unsigned width, uint32_t *value )
 {
   *value = g_ports[ port & 0xFFFF ] | ( width == 2 ? (uint32_t)g_ports[ ( port + 1 ) & 0xFFFF ] << 8 : 0 );
@@ -432,6 +457,35 @@ uint8_t os_screen_rect( unsigned x, unsigned y, unsigned w, unsigned h, uint8_t 
   }
   fclose( f );
   return ST_OK;
+}
+
+/* ---- WIN_NET: no link is made here; what was asked for is kept and told, and
+   logged.  The stand-in was started as if with no network on its command line. ---- */
+
+static os_net_t g_net;
+
+void os_net_state( os_net_t *n ) { *n = g_net; n->ip[0] = 10; n->ip[3] = 7; }
+
+uint8_t os_net_begin( int mode, unsigned port, const uint8_t *peer, const char *name, const char *code )
+{
+  if ( g_net.mode ) return 3;
+  if ( mode == 0 ) return 5;
+  if ( !port || ( mode == 2 && !( peer[0] | peer[1] | peer[2] | peer[3] ) && !name[0] ) ) return 4;
+  memset( &g_net, 0, sizeof( g_net ) );
+  g_net.how = 2; g_net.mode = (uint8_t)mode; g_net.state = (uint8_t)( mode == 1 ? 4 : 5 ); g_net.port = (uint16_t)port;
+  if ( mode == 2 ) memcpy( g_net.peer, peer, 4 );
+  fprintf( g_log, "net %s %u %u.%u.%u.%u name=%s code=%s\n", mode == 1 ? "listen" : "connect", port,
+           peer[0], peer[1], peer[2], peer[3], name, code );
+  fflush( g_log );
+  return 0;
+}
+
+uint8_t os_net_end( void )
+{
+  if ( !g_net.mode ) return 6;
+  memset( &g_net, 0, sizeof( g_net ) );
+  fprintf( g_log, "net end\n" ); fflush( g_log );
+  return 0;
 }
 
 void os_tick_soon( void ) { }

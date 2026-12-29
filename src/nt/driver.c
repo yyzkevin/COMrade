@@ -136,6 +136,42 @@ static NTSTATUS NTAPI dispatch_control( PDEVICE_OBJECT dev, PIRP irp )
              : virt_copy( rq.addr, buf + sizeof( COMRADNT_REQ ), rq.len, TRUE );
       return done( irp, st, 0 );
 
+    case IOCTL_COMRADNT_VIRT_FRAMES: {
+      /* Which of these pages a search may read.  Nothing is touched: a page is asked for (is it in
+         memory now) and its place in the machine's memory is looked up.  Only RAM: a device's
+         registers, which can also be mapped up here, are never read by a search. */
+      PULONG o = (PULONG)buf;
+      ULONG  i, va = rq.addr & ~( PAGE - 1 );
+      if ( rq.len > COMRADNT_FRAMES_MAX || out < rq.len * sizeof( ULONG ) ) return done( irp, STATUS_BUFFER_TOO_SMALL, 0 );
+      for ( i = 0; i < rq.len; i++, va += PAGE ) {
+        ULONG f = 0;
+        if ( va >= 0x80000000UL && MmIsAddressValid( (PVOID)va ) ) {
+          ULARGE_INTEGER pa;
+          pa.QuadPart = ( (PHYS_OF)MmGetPhysicalAddress )( (PVOID)va );
+          if ( !pa.HighPart ) {
+            f = pa.LowPart >> 12;
+            if ( !f || f >= rq.value || ( f >= 0xA0 && f < 0x100 ) ) f = 0;
+            else f++;
+          }
+        }
+        o[i] = f;
+        if ( va + PAGE < va ) { for ( i++; i < rq.len; i++ ) o[i] = 0; break; }
+      }
+      return done( irp, STATUS_SUCCESS, rq.len * sizeof( ULONG ) );
+    }
+
+    case IOCTL_COMRADNT_FRAME_READ: {
+      PHYSICAL_ADDRESS pa;
+      PVOID            va;
+      if ( out < PAGE || rq.addr >= 0x100000UL ) return done( irp, STATUS_INVALID_PARAMETER, 0 );
+      pa.HighPart = 0; pa.LowPart = rq.addr << 12;
+      va = MmMapIoSpace( pa, PAGE, MmCached );    /* RAM: mapped as the system itself has it */
+      if ( !va ) return done( irp, STATUS_INSUFFICIENT_RESOURCES, 0 );
+      RtlCopyMemory( buf, va, PAGE );
+      MmUnmapIoSpace( va, PAGE );
+      return done( irp, STATUS_SUCCESS, PAGE );
+    }
+
     case IOCTL_COMRADNT_PORT_IN: {
       ULONG v;
       if ( out < sizeof( ULONG ) || rq.addr > 0xFFFF ) return done( irp, STATUS_INVALID_PARAMETER, 0 );

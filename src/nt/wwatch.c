@@ -474,7 +474,7 @@ static int ww_any( void )
 
 static void ww_clock( void )
 {
-  uint8_t want = (uint8_t)ww_any( );
+  uint8_t want = (uint8_t)( ww_any( ) || wf_running( ) );      /* (a search waits 2 ms between its slices) */
   if ( want != ww_fine ) { ww_fine = want; os_tick_fine( want ); }
 }
 
@@ -588,6 +588,8 @@ uint32_t core_tick( void )
   unsigned i;
   int      screen_due = 0;
 
+  uint32_t find_next = wf_tick( );
+
   if ( tr.state == 1 && after( now, tr.next ) ) tr_look( now );
 
   if ( ww_dead && ww_any( ) && now - ww_seen_at >= ww_dead )
@@ -632,6 +634,7 @@ uint32_t core_tick( void )
     if ( w->limit ) { at = w->t0 + w->limit; d = after( now, at ) ? 1 : at - now; if ( d < next ) next = d; }
   }
   if ( ww_dead && ww_any( ) && next > 250 ) next = 250;
+  if ( find_next < next ) next = find_next;
   return next ? next : 1;
 }
 

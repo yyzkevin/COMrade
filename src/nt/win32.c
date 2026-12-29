@@ -149,31 +149,51 @@ static void serial_tx( const uint8_t *p, unsigned n )
 /* ====================================================================== network */
 
 static SOCKET        g_sock = INVALID_SOCKET;   /* the bridge's connection, when there is one */
+static SOCKET        g_ls = INVALID_SOCKET;     /* the listening socket, when there is one */
 static volatile int  g_net_up = 0, g_paired = 0;
 static unsigned long g_peer = 0;                /* network order */
 static unsigned long g_self = 0;
+
+/* The network link that is wanted now: the command line's, or one begun by a
+   command (WIN_NET, as COMRADE's device in Windows 3.1 and 95 has it), or
+   none.  Each link is a thread; ending one closes its sockets and moves
+   g_net_gen on, and the thread goes when it sees that it is no longer the
+   link that is wanted. */
+static int           act_mode = 0;              /* 0 none, 1 listen, 2 connect */
+static int           act_how = 0;               /* 1 the command line's, 2 a command's */
+static unsigned      act_port = 0;
+static char          act_host[ 128 ] = "";
+static char          act_id[ 16 ] = "";
+static volatile LONG g_net_gen = 0;
+static volatile int  g_net_state = 0;           /* WIN_NET's: 4 listening, 5 connecting, 6 connected, 7 no such name */
+static volatile int  g_net_err = 0;
+static HANDLE        g_net_wake = NULL;         /* set when a link is ended: a redial's wait ends */
+
+#define NET_MINE( gen )  ( (LONG)( gen ) == g_net_gen )
 
 /* Serve one connection until it ends.  With /listen (ls is the listening
    socket) a new caller takes the place of the one being served - a bridge that
    went away without closing would otherwise keep the agent to itself for
    ever - and is returned to be served next; else INVALID_SOCKET. */
-static SOCKET net_serve( SOCKET s, SOCKET ls )
+static SOCKET net_serve( SOCKET s, SOCKET ls, LONG gen )
 {
-  static uint8_t buf[ 8192 ];
+  static uint8_t bufs[ 2 ][ 8192 ];             /* (a link that was ended may still be leaving as the next begins) */
+  uint8_t *buf = bufs[ gen & 1 ];
   struct sockaddr_in sa;
   int sl = sizeof( sa ), n;
   DWORD t0 = GetTickCount( );
   SOCKET next = INVALID_SOCKET;
 
   if ( getsockname( s, (struct sockaddr *)&sa, &sl ) == 0 ) g_self = sa.sin_addr.s_addr;
-  if ( cfg_id[0] ) {                            /* doc/NETWORK.md: who this is, before anything else */
+  EnterCriticalSection( &g_lock );
+  if ( !NET_MINE( gen ) ) { LeaveCriticalSection( &g_lock ); closesocket( s ); return INVALID_SOCKET; }
+  if ( act_id[0] ) {                            /* doc/NETWORK.md: who this is, before anything else */
     char line[ 64 ];
-    sprintf( line, "SYSLOP %s LINK comrade\r\n", cfg_id );
+    sprintf( line, "SYSLOP %s LINK comrade\r\n", act_id );
     send( s, line, (int)strlen( line ), 0 );
   }
-  EnterCriticalSection( &g_lock );
   core_reset( LINK_NET );
-  g_sock = s; g_net_up = 1;
+  g_sock = s; g_net_up = 1; g_net_state = 6;
   core_hello( LINK_NET );
   LeaveCriticalSection( &g_lock );
 
@@ -192,15 +212,16 @@ static SOCKET net_serve( SOCKET s, SOCKET ls )
       }
       if ( !FD_ISSET( s, &rd ) ) continue;
     }
-    n = recv( s, (char *)buf, sizeof( buf ), 0 );
+    n = recv( s, (char *)buf, sizeof( bufs[0] ), 0 );
     if ( n <= 0 ) break;
-    if ( cfg_id[0] && !g_paired && GetTickCount( ) - t0 > 5000 ) g_paired = 1;
     EnterCriticalSection( &g_lock );
+    if ( !NET_MINE( gen ) ) { LeaveCriticalSection( &g_lock ); break; }
+    if ( act_id[0] && !g_paired && GetTickCount( ) - t0 > 5000 ) g_paired = 1;
     core_feed( LINK_NET, buf, (unsigned)n );
     LeaveCriticalSection( &g_lock );
   }
   EnterCriticalSection( &g_lock );
-  g_net_up = 0; g_sock = INVALID_SOCKET;
+  if ( NET_MINE( gen ) ) { g_net_up = 0; g_sock = INVALID_SOCKET; g_net_state = ls != INVALID_SOCKET ? 4 : 5; }
   LeaveCriticalSection( &g_lock );
   closesocket( s );
   return next;
@@ -208,66 +229,170 @@ static SOCKET net_serve( SOCKET s, SOCKET ls )
 
 static DWORD WINAPI net_thread( LPVOID arg )
 {
+  LONG gen = (LONG)(LONG_PTR)arg;
   struct sockaddr_in sa;
-  (void)arg;
+  int      mode;
+  unsigned port;
+  char     host[ 128 ];
 
-  if ( cfg_listen ) {
+  EnterCriticalSection( &g_lock );
+  mode = act_mode; port = act_port; strcpy( host, act_host );
+  LeaveCriticalSection( &g_lock );
+  if ( !NET_MINE( gen ) ) return 0;
+
+  if ( mode == 1 ) {
     SOCKET ls = socket( AF_INET, SOCK_STREAM, 0 );
     int on = 1;
     setsockopt( ls, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof( on ) );
     memset( &sa, 0, sizeof( sa ) );
-    sa.sin_family = AF_INET; sa.sin_port = htons( (u_short)cfg_listen ); sa.sin_addr.s_addr = INADDR_ANY;
+    sa.sin_family = AF_INET; sa.sin_port = htons( (u_short)port ); sa.sin_addr.s_addr = INADDR_ANY;
     if ( bind( ls, (struct sockaddr *)&sa, sizeof( sa ) ) || listen( ls, 1 ) ) {
-      say( "/listen %u: can't listen (error %d)", cfg_listen, WSAGetLastError( ) );
+      g_net_err = WSAGetLastError( );
+      say( "/listen %u: can't listen (error %d)", port, g_net_err );
+      closesocket( ls );
+      EnterCriticalSection( &g_lock );
+      if ( NET_MINE( gen ) ) { act_mode = 0; g_net_state = 0; }
+      LeaveCriticalSection( &g_lock );
       return 0;
     }
-    for ( ;; ) {
+    EnterCriticalSection( &g_lock );
+    if ( NET_MINE( gen ) ) { g_ls = ls; g_net_state = 4; }
+    LeaveCriticalSection( &g_lock );
+    while ( NET_MINE( gen ) ) {
       struct sockaddr_in pa;
       int pl = sizeof( pa );
       SOCKET s = accept( ls, (struct sockaddr *)&pa, &pl );
-      if ( s == INVALID_SOCKET ) { Sleep( 500 ); continue; }
+      if ( s == INVALID_SOCKET ) { if ( NET_MINE( gen ) ) Sleep( 500 ); continue; }
       g_peer = pa.sin_addr.s_addr;
       while ( s != INVALID_SOCKET ) {
         setsockopt( s, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof( on ) );
-        s = net_serve( s, ls );
+        s = net_serve( s, ls, gen );
       }
     }
+    /* (ended: whoever ended it closed the listening socket) */
   } else {
     DWORD wait = 1000;                          /* redial after 1 s, doubling to 30 s */
     unsigned long addr = INADDR_NONE;
-    for ( ;; ) {
+    while ( NET_MINE( gen ) ) {
       SOCKET s;
       DWORD t0;
+      HANDLE h[2];
       int on = 1;
       if ( addr == INADDR_NONE ) {
-        addr = inet_addr( cfg_host );
+        addr = inet_addr( host );
         if ( addr == INADDR_NONE ) {
-          struct hostent *he = gethostbyname( cfg_host );
+          struct hostent *he = gethostbyname( host );
           if ( he && he->h_addr_list[0] ) memcpy( &addr, he->h_addr_list[0], 4 );
+          else if ( NET_MINE( gen ) ) { g_net_state = 7; g_net_err = WSAGetLastError( ); }
         }
       }
-      if ( addr != INADDR_NONE ) {
+      if ( addr != INADDR_NONE && NET_MINE( gen ) ) {
+        g_net_state = 5;
         s = socket( AF_INET, SOCK_STREAM, 0 );
         memset( &sa, 0, sizeof( sa ) );
-        sa.sin_family = AF_INET; sa.sin_port = htons( (u_short)cfg_port ); sa.sin_addr.s_addr = addr;
+        sa.sin_family = AF_INET; sa.sin_port = htons( (u_short)port ); sa.sin_addr.s_addr = addr;
         g_peer = addr;
         if ( connect( s, (struct sockaddr *)&sa, sizeof( sa ) ) == 0 ) {
           setsockopt( s, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof( on ) );
           t0 = GetTickCount( );
-          net_serve( s, INVALID_SOCKET );
+          net_serve( s, INVALID_SOCKET, gen );
           /* Hung up on within 10 s of the pairing line: a wrong or expired
              code.  Don't hammer the gateway with it. */
-          if ( cfg_id[0] && GetTickCount( ) - t0 < 10000 ) { g_paired = 0; wait = 60000; }
+          if ( act_id[0] && GetTickCount( ) - t0 < 10000 ) { g_paired = 0; wait = 60000; }
           else wait = 1000;
         } else {
+          if ( NET_MINE( gen ) ) g_net_err = WSAGetLastError( );
           closesocket( s );
         }
       }
-      if ( WaitForSingleObject( g_stop, wait ) == WAIT_OBJECT_0 ) return 0;
+      if ( !NET_MINE( gen ) ) break;
+      h[0] = g_stop; h[1] = g_net_wake;
+      if ( WaitForMultipleObjects( 2, h, FALSE, wait ) == WAIT_OBJECT_0 ) return 0;
       if ( wait < 30000 ) wait *= 2;
       if ( wait > 30000 && wait != 60000 ) wait = 30000;
     }
   }
+  return 0;
+}
+
+/* Begin the link that act_* says.  Under the lock. */
+static void net_begin( void )
+{
+  DWORD tid;
+  LONG  gen = InterlockedIncrement( (LONG *)&g_net_gen );
+  g_net_state = act_mode == 1 ? 4 : 5; g_net_err = 0; g_paired = 0;
+  CloseHandle( CreateThread( NULL, 0, net_thread, (LPVOID)(LONG_PTR)gen, 0, &tid ) );
+}
+
+/* End it: its thread sees the generation move on and its sockets close.  Under the lock. */
+static void net_end( void )
+{
+  InterlockedIncrement( (LONG *)&g_net_gen );
+  if ( g_ls != INVALID_SOCKET ) { closesocket( g_ls ); g_ls = INVALID_SOCKET; }
+  if ( g_sock != INVALID_SOCKET ) { shutdown( g_sock, 2 ); g_sock = INVALID_SOCKET; }
+  g_net_up = 0; g_net_state = 0; act_mode = 0; act_how = 0;
+  if ( g_net_wake ) SetEvent( g_net_wake );
+}
+
+/* ---- WIN_NET: the network link begun and ended by a command ---- */
+
+void os_net_state( os_net_t *n )
+{
+  int cmdline = cfg_listen || cfg_host[0];
+  memset( n, 0, sizeof( *n ) );
+  if ( act_mode ) {
+    n->how = (uint8_t)act_how; n->mode = (uint8_t)act_mode; n->state = (uint8_t)g_net_state;
+    n->port = (uint16_t)act_port;
+    if ( act_mode == 2 || g_net_up ) memcpy( n->peer, &g_peer, 4 );
+  } else if ( cmdline ) {                        /* the command line's, stopped by a command */
+    n->how = 1; n->mode = (uint8_t)( cfg_listen ? 1 : 2 ); n->state = 8;
+    n->port = (uint16_t)( cfg_listen ? cfg_listen : cfg_port );
+  }
+  n->error = (uint16_t)g_net_err;
+  memcpy( n->ip, &g_self, 4 );
+}
+
+uint8_t os_net_begin( int mode, unsigned port, const uint8_t *peer, const char *name, const char *code )
+{
+  if ( act_mode ) return 3;                      /* there is such a link already */
+  if ( mode == 0 ) {                             /* as the command line said */
+    if ( !cfg_listen && !cfg_host[0] ) return 5;
+    act_mode = cfg_listen ? 1 : 2; act_how = 1;
+    act_port = cfg_listen ? cfg_listen : cfg_port;
+    strcpy( act_host, cfg_host ); strcpy( act_id, cfg_id );
+  } else {
+    if ( !port || ( mode != 1 && mode != 2 ) || strlen( code ) >= sizeof( act_id ) ) return 4;
+    act_host[0] = 0;
+    if ( mode == 2 ) {
+      if ( peer[0] | peer[1] | peer[2] | peer[3] ) sprintf( act_host, "%u.%u.%u.%u", peer[0], peer[1], peer[2], peer[3] );
+      else if ( name[0] && strlen( name ) < sizeof( act_host ) ) strcpy( act_host, name );
+      else return 4;
+    }
+    act_mode = mode; act_how = 2; act_port = port;
+    strcpy( act_id, code );
+  }
+  net_begin( );
+  return 0;
+}
+
+/* The request may have come in on the very link it ends: the link goes a
+   moment later, when the answer has left. */
+static DWORD WINAPI net_end_later( LPVOID arg )
+{
+  LONG gen = (LONG)(LONG_PTR)arg;
+  Sleep( 300 );
+  EnterCriticalSection( &g_lock );
+  if ( NET_MINE( gen ) ) net_end( );
+  LeaveCriticalSection( &g_lock );
+  return 0;
+}
+
+uint8_t os_net_end( void )
+{
+  DWORD tid;
+  if ( !act_mode ) return 6;                     /* there is none to end */
+  CloseHandle( CreateThread( NULL, 0, net_end_later, (LPVOID)(LONG_PTR)g_net_gen, 0, &tid ) );
+  return 0;
 }
 
 void os_link_tx( int link, const uint8_t *p, unsigned n )
@@ -341,7 +466,7 @@ static void driver_open( void )
 {
   SC_HANDLE scm, svc;
   char path[ MAX_PATH + 16 ];
-  DWORD ver = 0, got = 0;
+  DWORD ver = 0, got = 0, scratch = 0;
 
   if ( cfg_nodriver ) return;
   g_drv = driver_open_dev( );
@@ -368,8 +493,28 @@ static void driver_open( void )
   }
   if ( g_drv == INVALID_HANDLE_VALUE ) { say( "the driver: not there; memory and ports are refused" ); return; }
   if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_VERSION, NULL, 0, &ver, sizeof( ver ), &got, NULL ) || ver != COMRADNT_VERSION ) {
-    say( "the driver: version %lu, this program wants %d", ver, COMRADNT_VERSION );
+    /* An older driver is still loaded (the files were renewed while it ran):
+       have it unloaded and the one on the disk loaded. */
     CloseHandle( g_drv ); g_drv = INVALID_HANDLE_VALUE;
+    scm = OpenSCManagerA( NULL, NULL, SC_MANAGER_ALL_ACCESS );
+    svc = scm ? OpenServiceA( scm, COMRADNT_SERVICE, SERVICE_ALL_ACCESS ) : NULL;
+    if ( svc ) {
+      SERVICE_STATUS ss;
+      int k;
+      ControlService( svc, SERVICE_CONTROL_STOP, &ss );
+      for ( k = 0; k < 50 && QueryServiceStatus( svc, &ss ) && ss.dwCurrentState != SERVICE_STOPPED; k++ ) Sleep( 100 );
+      StartServiceA( svc, 0, NULL );
+      CloseServiceHandle( svc );
+    }
+    if ( scm ) CloseServiceHandle( scm );
+    g_drv = driver_open_dev( );
+    got = 0;
+    if ( g_drv == INVALID_HANDLE_VALUE
+         || !DeviceIoControl( g_drv, IOCTL_COMRADNT_VERSION, NULL, 0, &got, sizeof( got ), &scratch, NULL ) || got != COMRADNT_VERSION ) {
+      say( "the driver: version %lu, this program wants %d", ver, COMRADNT_VERSION );
+      if ( g_drv != INVALID_HANDLE_VALUE ) CloseHandle( g_drv );
+      g_drv = INVALID_HANDLE_VALUE;
+    }
   }
 }
 
@@ -405,6 +550,85 @@ uint8_t os_mem_write( uint32_t a, unsigned n, const uint8_t *d ) { return drv_wr
 uint8_t os_peek( uint32_t a, unsigned n, uint8_t *o )            { return drv_read( IOCTL_COMRADNT_VIRT_READ, a, n, o ); }
 uint8_t os_poke( uint32_t a, unsigned n, const uint8_t *d )      { return drv_write( IOCTL_COMRADNT_VIRT_WRITE, a, n, d ); }
 
+/* ---- for a search of memory (wfind.c) ---- */
+
+uint8_t os_frames( uint32_t addr, unsigned pages, uint32_t *frames )
+{
+  static DWORD ram = 0;                          /* pages of RAM, rounded up to 4 MB (what the system counts is a little less) */
+  COMRADNT_REQ rq;
+  DWORD got = 0;
+  if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
+  if ( pages > COMRADNT_FRAMES_MAX ) return ST_BAD_ARGS;
+  if ( !ram ) {
+    MEMORYSTATUS ms;
+    ms.dwLength = sizeof( ms );
+    GlobalMemoryStatus( &ms );
+    ram = (DWORD)( ( ( ms.dwTotalPhys + 0x3FFFFFUL ) & ~0x3FFFFFUL ) >> 12 );
+    if ( !ram || ms.dwTotalPhys > 0xFFC00000UL ) ram = 0x100000UL;
+  }
+  rq.addr = addr; rq.len = pages; rq.value = ram;
+  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_VIRT_FRAMES, &rq, sizeof( rq ), frames, pages * sizeof( uint32_t ), &got, NULL )
+       || got != pages * sizeof( uint32_t ) ) return ST_ACCESS;
+  return ST_OK;
+}
+
+uint8_t os_frame_read( uint32_t frame, uint8_t *page )
+{
+  COMRADNT_REQ rq;
+  DWORD got = 0;
+  if ( g_drv == INVALID_HANDLE_VALUE ) return ST_ACCESS;
+  rq.addr = frame; rq.len = 4096; rq.value = 0;
+  if ( !DeviceIoControl( g_drv, IOCTL_COMRADNT_FRAME_READ, &rq, sizeof( rq ), page, 4096, &got, NULL ) || got != 4096 )
+    return ST_NOT_FOUND;
+  return ST_OK;
+}
+
+/* The image up there that holds an address: the system's list of its modules
+   (the kernel, the HAL, every driver), asked for anew when it is 5 s old. */
+typedef struct {
+  ULONG  reserved[2];
+  PVOID  base;
+  ULONG  size, flags;
+  USHORT index, unknown, loads, name_at;
+  CHAR   path[ 256 ];
+} SYSMOD;
+
+uint8_t os_whose( uint32_t addr, char *name, unsigned cap, uint32_t *base, uint32_t *size )
+{
+  typedef LONG ( WINAPI *QSI )( ULONG, PVOID, ULONG, PULONG );
+  static QSI    qsi = NULL;
+  static BYTE  *list = NULL;
+  static DWORD  at = 0, have = 0;
+  ULONG n, k;
+  SYSMOD *m;
+
+  if ( !qsi ) {
+    HMODULE nt = GetModuleHandleA( "NTDLL.DLL" );
+    if ( nt ) qsi = (QSI)GetProcAddress( nt, "NtQuerySystemInformation" );
+    if ( !qsi ) return ST_OTHER;
+  }
+  if ( !list ) list = (BYTE *)malloc( 0x20000 );
+  if ( !list ) return ST_OTHER;
+  if ( !have || GetTickCount( ) - at > 5000 ) {
+    ULONG need = 0;
+    have = qsi( 11, list, 0x20000, &need ) >= 0;  /* SystemModuleInformation */
+    at = GetTickCount( );
+  }
+  if ( !have ) return ST_NOT_FOUND;
+  n = *(ULONG *)list;
+  m = (SYSMOD *)( list + sizeof( ULONG ) );
+  for ( k = 0; k < n && (BYTE *)( m + k + 1 ) <= list + 0x20000; k++ ) {
+    uint32_t b = (uint32_t)(ULONG_PTR)m[k].base;
+    if ( addr >= b && addr - b < m[k].size ) {
+      const char *nm = m[k].path + ( m[k].name_at < 255 ? m[k].name_at : 0 );
+      strncpy( name, nm, cap - 1 ); name[ cap - 1 ] = 0;
+      *base = b; *size = m[k].size;
+      return ST_OK;
+    }
+  }
+  return ST_NOT_FOUND;
+}
+
 uint8_t os_io_in( unsigned port, unsigned width, uint32_t *value )
 {
   COMRADNT_REQ rq;
@@ -432,7 +656,7 @@ void os_info( os_info_t *i )
 {
   DWORD v = GetVersion( );
   i->serial_on = (uint8_t)( g_com != INVALID_HANDLE_VALUE );
-  i->net_on = (uint8_t)( cfg_listen || cfg_host[0] );
+  i->net_on = (uint8_t)( act_mode != 0 );
   i->net_connected = (uint8_t)g_net_up;
   i->net_paired = (uint8_t)g_paired;
   if ( i->net_on ) {
@@ -445,8 +669,8 @@ void os_info( os_info_t *i )
         memcpy( &g_self, he->h_addr_list[0], 4 );
     }
     memcpy( i->ip, &g_self, 4 );
-    if ( !cfg_listen || g_net_up ) memcpy( i->peer, &g_peer, 4 );
-    i->port = (uint16_t)( cfg_listen ? cfg_listen : cfg_port );
+    if ( act_mode != 1 || g_net_up ) memcpy( i->peer, &g_peer, 4 );
+    i->port = (uint16_t)act_port;
   }
   i->version = (uint16_t)( ( ( v & 0xFF ) << 8 ) | ( ( v >> 8 ) & 0xFF ) );
   i->driver = (uint8_t)( g_drv != INVALID_HANDLE_VALUE );
@@ -1172,8 +1396,11 @@ static int agent_start( void )
     CloseHandle( CreateThread( NULL, 0, serial_thread, NULL, 0, &tid ) );
     links++;
   }
+  g_net_wake = CreateEvent( NULL, FALSE, FALSE, NULL );
   if ( cfg_listen || cfg_host[0] ) {
-    CloseHandle( CreateThread( NULL, 0, net_thread, NULL, 0, &tid ) );
+    EnterCriticalSection( &g_lock );
+    os_net_begin( 0, 0, NULL, NULL, NULL );
+    LeaveCriticalSection( &g_lock );
     links++;
   }
   if ( links ) CloseHandle( CreateThread( NULL, 0, tick_thread, NULL, 0, &tid ) );
