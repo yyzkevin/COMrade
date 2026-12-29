@@ -2,7 +2,7 @@
 The NT agent's kernel driver as a boot driver, on a real Windows NT 4 / 2000 / XP, over its serial line:
 the driver alone during Windows' start, the service taking the line over, a hold at the start, a stop.
 
-    python tests/win/ntboot.py HOST:PORT [--crash] [--settle SECONDS]
+    python tests/win/ntboot.py HOST:PORT [--crash] [--only-crash] [--settle SECONDS]
 
 --settle: let Windows be up that long before it is asked to restart again (a slow machine asked to shut down
 while it is still logging on can stay in that shutdown for good: Windows 2000 under an emulator did).
@@ -74,8 +74,8 @@ async def restart(cm):
         await asyncio.sleep(2.0)
     try:
         await cm.request(Op.REBOOT, b"", timeout=1.0, _liveness=True)
-    except (TimeoutError, asyncio.TimeoutError, protocol.DosError):
-        pass
+    except (TimeoutError, asyncio.TimeoutError, protocol.DosError, ConnectionError, OSError):
+        pass                                        # (no answer comes; an emulator may go with the restart)
     cm.hello = dict(cm.hello or {}, windows={"mode": "restarting"})
 
 
@@ -130,81 +130,82 @@ async def main():
     info = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
     print("before:", {k: info[k] for k in ("service_attached", "driver_has_serial", "serial_by_interrupt", "up_ms")}, flush=True)
 
-    # 1. a restart: the driver alone, from the first moments
-    t0 = time.monotonic()
-    await restart(cm)
-    took = await fresh(cm, 240)
-    check("after a restart the kernel driver greets by itself", took is not None, {"seconds after the restart": took})
-    if took is None:
-        print(f"{sum(results)} of {len(results)} passed", flush=True)
-        return 1
-    info, mods = await kernel_alone(cm, "during Windows' start")
-    early = len(mods)
-    # a file, written and read back by the driver (only once the disk can be written; Windows may not be that far)
-    mark = b"written by COMRADE's kernel driver %d\r\n" % int(time.time())
-    for _ in range(40):
-        if mode(cm) != "nt-kernel":
-            break
-        p = await ask(cm, Op.FILE_WRITE, protocol.pack_file_write("\\SystemRoot\\comrade_boot.txt", 1, 0, mark))
-        if p[0] == Status.OK:
-            back = await ask(cm, Op.FILE_READ, protocol.pack_file_read("\\SystemRoot\\comrade_boot.txt", 0, 200))
-            h = await ask(cm, Op.FILE_HASH, protocol.pack_file_hash("\\SystemRoot\\comrade_boot.txt"))
-            check("the driver alone writes and reads a file", back[11:11 + len(mark)] == mark and
-                  struct.unpack_from("<I", h, 5)[0] == zlib.crc32(mark), {"up_ms": protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))["up_ms"]})
-            break
-        await asyncio.sleep(1.0)
-    else:
-        check("the driver alone writes and reads a file", False, "the disk never took a write while the driver was alone")
-    took = await until(cm, "nt", 300)
-    check("the service takes the line over when it starts", took is not None, {"seconds": round(time.monotonic() - t0, 1)})
-    info = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
-    check("through the service the driver says the same", info["service_attached"] and info["driver_has_serial"],
-          {"by_interrupt": info["serial_by_interrupt"], "modules": info["modules"], "early": early, "lost": info["bytes_lost"]})
-    blob = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(60000))
-    t1 = time.monotonic()
-    await cm.write_file("C:\\COMRADE_T.BIN", blob)
-    h = await cm.file_hash("C:\\COMRADE_T.BIN")
-    out = await server._run_command(cm, "ver", 20.0, 1500)
-    lost = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))["bytes_lost"]
-    check("60 KB over the driver's line arrive whole, and the shell answers", h["crc32"] == zlib.crc32(blob) and "Windows" in str(out) and lost == 0,
-          {"seconds": round(time.monotonic() - t1, 1), "bytes_lost": lost})
-
-    # 2. held at its start: the registry changed before anything later runs
-    await restart(cm)
-    t0, held = time.monotonic(), False
-    while time.monotonic() - t0 < 240 and not held:
-        try:
-            held = protocol.unpack_nt_hold(await ask(cm, Op.NT_HOLD, b"\x01", 0.15))["held"]
-        except (TimeoutError, asyncio.TimeoutError, protocol.DosError, protocol.ProtocolError):
-            await asyncio.sleep(0.02)
-        except (ConnectionError, OSError):
-            # The line itself went (an emulator that is started anew for each restart): have it back at once,
-            # not after the bridge's own patient wait - the driver listens for a quarter of a second.
-            await asyncio.sleep(0.2)
-            try:
-                await asyncio.wait_for(cm._connect_attempt(), 1.0)
-            except Exception:                                   # noqa: BLE001
-                pass
-        if not held and mode(cm) == "nt":
-            await asyncio.sleep(0.2)
-    check("Windows is caught and held at the driver's start", held, {"seconds after the restart": round(time.monotonic() - t0, 1)})
-    if held:
-        info, mods = await kernel_alone(cm, "held")
-        check("held: only what the loader brought is there", info["up_ms"] < 5000 and len(mods) < early + 1, {"modules": len(mods), "up_ms": info["up_ms"]})
-        t, d = protocol.reg_data("dword", int(time.time()) & 0xFFFF)
-        key = KEY + "\\Parameters"
-        st = await ask(cm, Op.NT_REG, protocol.pack_nt_reg_set(key, "TestMark", t, d))
-        got = protocol.unpack_nt_reg_get(await ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, "TestMark")))
-        check("held: a registry value is set and read back", st == b"\x00" and got["value"] == struct.unpack("<I", d)[0], got)
-        await asyncio.sleep(3.0)
-        up = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
-        check("held: Windows stands still meanwhile", up["held"] and up["modules"] == len(mods), {"modules": up["modules"]})
-        await ask(cm, Op.NT_HOLD, b"\x02")
+    if "--only-crash" not in sys.argv:
+        # 1. a restart: the driver alone, from the first moments
+        t0 = time.monotonic()
+        await restart(cm)
+        took = await fresh(cm, 240)
+        check("after a restart the kernel driver greets by itself", took is not None, {"seconds after the restart": took})
+        if took is None:
+            print(f"{sum(results)} of {len(results)} passed", flush=True)
+            return 1
+        info, mods = await kernel_alone(cm, "during Windows' start")
+        early = len(mods)
+        # a file, written and read back by the driver (only once the disk can be written; Windows may not be that far)
+        mark = b"written by COMRADE's kernel driver %d\r\n" % int(time.time())
+        for _ in range(40):
+            if mode(cm) != "nt-kernel":
+                break
+            p = await ask(cm, Op.FILE_WRITE, protocol.pack_file_write("\\SystemRoot\\comrade_boot.txt", 1, 0, mark))
+            if p[0] == Status.OK:
+                back = await ask(cm, Op.FILE_READ, protocol.pack_file_read("\\SystemRoot\\comrade_boot.txt", 0, 200))
+                h = await ask(cm, Op.FILE_HASH, protocol.pack_file_hash("\\SystemRoot\\comrade_boot.txt"))
+                check("the driver alone writes and reads a file", back[11:11 + len(mark)] == mark and
+                      struct.unpack_from("<I", h, 5)[0] == zlib.crc32(mark), {"up_ms": protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))["up_ms"]})
+                break
+            await asyncio.sleep(1.0)
+        else:
+            check("the driver alone writes and reads a file", False, "the disk never took a write while the driver was alone")
         took = await until(cm, "nt", 300)
-        check("let go, Windows starts and the service takes over", took is not None, {"seconds": took})
-        if took is not None:
+        check("the service takes the line over when it starts", took is not None, {"seconds": round(time.monotonic() - t0, 1)})
+        info = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
+        check("through the service the driver says the same", info["service_attached"] and info["driver_has_serial"],
+              {"by_interrupt": info["serial_by_interrupt"], "modules": info["modules"], "early": early, "lost": info["bytes_lost"]})
+        blob = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(60000))
+        t1 = time.monotonic()
+        await cm.write_file("C:\\COMRADE_T.BIN", blob)
+        h = await cm.file_hash("C:\\COMRADE_T.BIN")
+        out = await server._run_command(cm, "ver", 20.0, 1500)
+        lost = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))["bytes_lost"]
+        check("60 KB over the driver's line arrive whole, and the shell answers", h["crc32"] == zlib.crc32(blob) and "Windows" in str(out) and lost == 0,
+              {"seconds": round(time.monotonic() - t1, 1), "bytes_lost": lost})
+
+        # 2. held at its start: the registry changed before anything later runs
+        await restart(cm)
+        t0, held = time.monotonic(), False
+        while time.monotonic() - t0 < 240 and not held:
+            try:
+                held = protocol.unpack_nt_hold(await ask(cm, Op.NT_HOLD, b"\x01", 0.15))["held"]
+            except (TimeoutError, asyncio.TimeoutError, protocol.DosError, protocol.ProtocolError):
+                await asyncio.sleep(0.02)
+            except (ConnectionError, OSError):
+                # The line itself went (an emulator that is started anew for each restart): have it back at once,
+                # not after the bridge's own patient wait - the driver listens for a quarter of a second.
+                await asyncio.sleep(0.2)
+                try:
+                    await asyncio.wait_for(cm._connect_attempt(), 1.0)
+                except Exception:                                   # noqa: BLE001
+                    pass
+            if not held and mode(cm) == "nt":
+                await asyncio.sleep(0.2)
+        check("Windows is caught and held at the driver's start", held, {"seconds after the restart": round(time.monotonic() - t0, 1)})
+        if held:
+            info, mods = await kernel_alone(cm, "held")
+            check("held: only what the loader brought is there", info["up_ms"] < 5000 and len(mods) < early + 1, {"modules": len(mods), "up_ms": info["up_ms"]})
+            t, d = protocol.reg_data("dword", int(time.time()) & 0xFFFF)
+            key = KEY + "\\Parameters"
+            st = await ask(cm, Op.NT_REG, protocol.pack_nt_reg_set(key, "TestMark", t, d))
             got = protocol.unpack_nt_reg_get(await ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, "TestMark")))
-            check("what was set while held is there in the running Windows", got["value"] == struct.unpack("<I", d)[0], got)
+            check("held: a registry value is set and read back", st == b"\x00" and got["value"] == struct.unpack("<I", d)[0], got)
+            await asyncio.sleep(3.0)
+            up = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
+            check("held: Windows stands still meanwhile", up["held"] and up["modules"] == len(mods), {"modules": up["modules"]})
+            await ask(cm, Op.NT_HOLD, b"\x02")
+            took = await until(cm, "nt", 300)
+            check("let go, Windows starts and the service takes over", took is not None, {"seconds": took})
+            if took is not None:
+                got = protocol.unpack_nt_reg_get(await ask(cm, Op.NT_REG, protocol.pack_nt_reg_get(key, "TestMark")))
+                check("what was set while held is there in the running Windows", got["value"] == struct.unpack("<I", d)[0], got)
 
     # 3. a stop
     if "--crash" in sys.argv and mode(cm) == "nt":
