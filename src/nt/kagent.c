@@ -828,11 +828,25 @@ static VOID NTAPI k_thread( PVOID ctx )
 
 /* ------------------------------------------------------------ polled: the hold and the stop */
 
+/* The seconds of the machine's own clock (the CMOS).  Inside a stop it is the one measure of time that can
+   be trusted: the tick count stands still, and a counted delay runs at whatever speed the machine has
+   (under an emulator, several times too fast: a stop that should have waited 20 s waited under 6). */
+static UCHAR clock_seconds( void )
+{
+  WRITE_PORT_UCHAR( (PUCHAR)0x70, 0x00 );
+  return READ_PORT_UCHAR( (PUCHAR)0x71 );
+}
+
 /* Answer from the port itself for as long as the host goes on asking: `first_ms` for its first
-   frame, `after_ms` after each one, until it says to go on.  KeStallExecutionProcessor keeps the time. */
+   frame, `after_ms` after each one, until it says to go on.  At the driver's start the time is kept
+   by KeStallExecutionProcessor; in a stop by the clock's seconds (and by a count many times as long,
+   should that clock not be going). */
 static void polled( int mode, ULONG first_ms, ULONG after_ms )
 {
   ULONG left = first_ms * 10;                    /* in 100 us */
+  ULONG secs = first_ms / 1000 + 2, n = 0;       /* a stop: seconds left */
+  UCHAR was = mode == MODE_STOP ? clock_seconds( ) : 0;
+  if ( mode == MODE_STOP ) left *= 30;
   fin_len = 0;
   k_release = FALSE;
   while ( left && !k_release ) {
@@ -841,11 +855,16 @@ static void polled( int mode, ULONG first_ms, ULONG after_ms )
       if ( k_byte( b, mode ) ) {
         if ( mode == MODE_HOLD && !k_held ) continue;      /* (a frame, but not "hold": the moment isn't lengthened) */
         left = after_ms * 10;
+        if ( mode == MODE_STOP ) { left *= 30; secs = after_ms / 1000 + 2; }
       }
       continue;
     }
     KeStallExecutionProcessor( 100 );
     left--;
+    if ( mode == MODE_STOP && ( ++n & 255 ) == 0 ) {
+      UCHAR now = clock_seconds( );
+      if ( now != was ) { was = now; if ( !--secs ) break; }
+    }
   }
 }
 
