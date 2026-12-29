@@ -263,6 +263,9 @@ and import libraries: nothing of Microsoft's is needed or in the repository.
   (a game's score, say) would need a request that names the program.
 - **Updating itself**: `update_agent` and `check_update` are the DOS agent's and refuse an NT machine. An NT update
   has to replace two files, one of them running.
+- **One thing at a time in the driver alone.** A file request made while Windows can't yet give the file (it is
+  checking the disk after a reset, say) waits in the kernel until it can, and the driver answers nothing else
+  meanwhile; the bridge sees a silent line for that long. Seen on NT 4 after a reset: some tens of seconds.
 - **More in the driver alone**: a directory listing and file attributes (now the service's only); taking the
   line back from a service that is there but stuck; typing and the mouse below Win32 (through the keyboard and
   mouse class drivers, so they work with no desktop at all and Ctrl+Alt+Del is a real one); the text of a blue

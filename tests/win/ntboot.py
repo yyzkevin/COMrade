@@ -146,7 +146,13 @@ async def main():
         for _ in range(40):
             if mode(cm) != "nt-kernel":
                 break
-            p = await ask(cm, Op.FILE_WRITE, protocol.pack_file_write("\\SystemRoot\\comrade_boot.txt", 1, 0, mark))
+            try:
+                # (a write asked for while Windows is checking its disk waits until that is done, and the driver
+                # answers nothing else meanwhile: be as patient)
+                p = await ask(cm, Op.FILE_WRITE, protocol.pack_file_write("\\SystemRoot\\comrade_boot.txt", 1, 0, mark), 90.0)
+            except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError):
+                await asyncio.sleep(2.0)
+                continue
             if p[0] == Status.OK:
                 back = await ask(cm, Op.FILE_READ, protocol.pack_file_read("\\SystemRoot\\comrade_boot.txt", 0, 200))
                 h = await ask(cm, Op.FILE_HASH, protocol.pack_file_hash("\\SystemRoot\\comrade_boot.txt"))
