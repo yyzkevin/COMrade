@@ -56,6 +56,21 @@ async def restart(cm):
     cm.hello = dict(cm.hello or {}, windows={"mode": "restarting"})
 
 
+async def fresh(cm, seconds):
+    """Wait for the driver of a Windows that has just begun to start (the driver also greets alone while the
+    Windows before it shuts down: that one has been up a long time). -> seconds it took, or None."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        if mode(cm) == "nt-kernel":
+            try:
+                if protocol.unpack_nt_info(await ask(cm, Op.NT_INFO, timeout=0.5))["up_ms"] < 25000:
+                    return round(time.monotonic() - t0, 1)
+            except (TimeoutError, asyncio.TimeoutError, protocol.DosError, protocol.ProtocolError):
+                pass
+        await asyncio.sleep(0.2)
+    return None
+
+
 async def kernel_alone(cm, when):
     """What the driver answers by itself."""
     info = protocol.unpack_nt_info(await ask(cm, Op.NT_INFO))
@@ -93,7 +108,7 @@ async def main():
     # 1. a restart: the driver alone, from the first moments
     t0 = time.monotonic()
     await restart(cm)
-    took = await until(cm, "nt-kernel", 240)
+    took = await fresh(cm, 240)
     check("after a restart the kernel driver greets by itself", took is not None, {"seconds after the restart": took})
     if took is None:
         print(f"{sum(results)} of {len(results)} passed", flush=True)
@@ -181,7 +196,7 @@ async def main():
             await asyncio.sleep(6.0)
             check("the stop is held while the host goes on asking", (await ask(cm, Op.NT_HOLD, b"\x00"))[2:3] == b"\x01")
             await restart(cm)
-            took = await until(cm, "nt-kernel", 240, lambda h: not h["windows"].get("stopped"))
+            took = await fresh(cm, 240)
             check("a restart asked for inside the stop restarts the machine", took is not None, {"seconds": took})
             took = await until(cm, "nt", 400)
             check("and Windows comes up again", took is not None, {"seconds": took})
