@@ -23,7 +23,8 @@ with the bridge's own code: 14 checks a link (a file written, read back and hash
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
 
 All in QEMU 10, installed with `/COM1 /listen 2001`. The first rows are from the first build (8f0b8260); the 14
-checks, the window checks and the search were run again with ff3e6b51, and passed as before:
+checks, the window checks, the search and the driver at boot were all run again with the last build (f8a8c706,
+the driver at boot and the serial line through it), and passed:
 
 | | Windows NT 4 Workstation (SP1) | Windows 2000 Professional | Windows XP Professional SP3 |
 |---|---|---|---|
@@ -37,7 +38,8 @@ checks, the window checks and the search were run again with ff3e6b51, and passe
 | Replaced itself through the link (rename, `file_write`, `/install` or REBOOT) | yes (`/install`) | yes, both ways | yes |
 | Window lists, `window_wait`, triggers, a script (`tests/win/ntui.py`) | 15 of 15, serial | 15 of 15, TCP and serial | 15 of 15, TCP and serial |
 | Memory search, the network link by command (`tests/win/ntfind.py`) | 7 of 7, serial (no network to dial over) | 11 of 11 | 11 of 11 |
-| The driver at boot: alone during the start, the service taking over, a hold, a stop (`tests/win/ntboot.py --crash`, build 53f96d39) | 26 of 26 | W2K_BOOT | 26 of 26 |
+| The driver at boot: alone during the start, the service taking over, a hold, a stop (`tests/win/ntboot.py --crash`) | 26 of 26 | 26 of 26 | 26 of 26 |
+| Restarted again and again through the service, the driver asked all the way (`tests/win/ntcycle.py`) | 5 of 5 | 4 of 4 | 5 of 5 |
 
 The picture through GDI showed what the emulator's own screenshot showed (on Windows 2000 compared pixel for
 pixel: the same but for the pointer; the security dialogs above are pictures taken on the logon desktop). Typing
