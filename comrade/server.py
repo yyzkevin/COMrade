@@ -1511,10 +1511,12 @@ def _watch_cond(kind: str, cond: dict) -> dict:
                       "Every firing is reported: triggers_list returns the events (which trigger, how often, when, "
                       "how many steps were done). A trigger fires once unless repeat is given (then again and again, "
                       "at least gap_ms apart, times at most). It is put away after limit_s whatever happened.\n"
-                      "Limits: the screen is looked at through Windows every poll_ms (default 20, least 5; a look "
-                      "costs 3 to 7 ms and Windows is left twice that between looks), so something on screen for less "
-                      "than that can be missed; waits are good to about 1 ms, 2 at worst; a full-screen DOS box is "
-                      "not seen at all, a game drawing past Windows (DirectDraw full screen) may not be. A trigger "
+                      "Limits: the screen is looked at through Windows every poll_ms (default 20; asking for less "
+                      "gives a look every 12 ms or so at best), so something on screen for less than that can be "
+                      "missed, and the first step comes one look and 2 to 6 ms after the pixels are there; waits are "
+                      "right to 2 to 6 ms, never early; a full-screen DOS box is not seen at all, a game drawing "
+                      "past Windows (DirectDraw full screen) may not be; keys and clicks sent in the instant a menu "
+                      "is just opening can be lost, so put a wait of 30 ms or more before them. A trigger "
                       "can only move the mouse, press keys and disarm triggers: it cannot run programs or touch files.")
 @_box_op()
 async def triggers_arm(

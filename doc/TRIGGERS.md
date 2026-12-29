@@ -78,13 +78,13 @@ differently), and the grab code already found that out. So: GDI.
 
 What that costs and means:
 
-- **A look takes time**: 2 to 4 ms for one 32 x 32 rectangle, 6 to 8 ms for five rectangles (measured, emulated
-  Pentium). `triggers_list` gives the last look's time as `screen_look_ms`. All screen triggers that are due are
+- **A look takes time**: 1 to 6 ms for one small rectangle, 6 to 8 ms for five (measured, emulated Pentium). `triggers_list` gives the last look's time as `screen_look_ms`. All screen triggers that are due are
   read in one look.
-- **How often**: every `poll_ms`, 20 by default, 5 at least. After each look the device leaves Windows twice as
-  long as the look took (plus 2 ms) before the next, so that watching can never take more than a third of the
-  machine. With one small rectangle and `poll_ms` 5 that comes to a look every 7 to 11 ms. (An earlier build
-  without this rule and a 5 ms poll starved Windows 95 so badly that clicks no longer opened the Start menu.)
+- **How often**: every `poll_ms`, 20 by default, 5 at least. After each look the device leaves Windows alone for
+  twice as long as the look took and 8 ms more before the next, so that watching never takes more than a third
+  of the machine. With one small rectangle and `poll_ms` 5 that comes to a look every 12 ms or so. This rule is
+  there because without it looks every 5 ms starved Windows: Windows 95 no longer opened the Start menu on a
+  click, and Windows 3.1 took up to half a second to get to a key.
 - **Something shown for less than the time between two looks can be missed**, and `pixels_change` compares with
   the look before only by a checksum of the rectangle: a change and a change back between two looks is not seen.
 - **A rectangle** is at most 4096 pixels and 256 a side: 64 x 64, 256 x 16, 128 x 32. Watch a small part where the
@@ -110,7 +110,26 @@ The device asks Windows for a timer interrupt every millisecond while a trigger 
 machines (emulated: QEMU for Windows 3.1, 86Box for Windows 95; both share a host with other emulators, which adds
 jitter that real hardware would not have):
 
-MEASURED_TABLE
+| | Windows 3.1 (QEMU, 640x480x16) | Windows 95 OSR2 (86Box Pentium, 640x480x256) |
+|---|---|---|
+| one look at the screen, one small rectangle | 1 to 4 ms | 2 to 6 ms (five rectangles: 6 to 8 ms) |
+| looks with `poll_ms` 20 (the default) | every 20 ms | every 20 ms |
+| looks with `poll_ms` 5 | every 13 ms or so | every 12 ms or so |
+| something the device itself caused, until its pixels were seen changed (this includes Windows drawing it) | a key (F10, the menu bar lights up): 7 to 43 ms, half of them under 14 (poll 20); 4 to 24 ms (poll 5) | a click on Start, the menu's pixels: 19 to 27 ms (poll 20), 19 to 34 ms (poll 5) |
+| pixels seen changed, until the first step's key was in Windows' keyboard state | 2 to 5 ms | 2 to 6 ms |
+| a wait of N ms (0, 1, 2, 5, 10, 30, 100; five runs each), until the key after it was there | N + 1 to N + 6 ms | N + 2 ms every time (N + 1 or N + 3 for 1 ms) |
+| memory and port looks with `poll_ms` 2 | every 6 ms | every 3.6 ms |
+
+Ten runs each for the screen rows, with the host otherwise idle. With three other emulators busy on the same two
+processors the "until seen" times of Windows 3.1 spread out to 9 to 39 ms and the reaction to 3 to 12 ms. Times were
+taken by the device's own millisecond clock, by chaining triggers: one fires on a byte the bridge writes and makes
+the change, a second watches the pixels and presses Caps Lock, a third watches the keyboard state byte; the
+differences between their firing times are the figures above, good to 2 ms.
+
+So: from the pixels being there to the first action is a look period at worst (20 ms by default) plus 2 to 6 ms.
+A step's wait is right to 2 ms on Windows 95 and to 6 ms on Windows 3.1 under QEMU, always late, never early.
+Polling the screen faster than every 20 ms brought nothing that could be measured here, because the device then
+has to leave Windows alone for most of the time between looks anyway (see "How the screen is read").
 
 ## What the host is told
 
@@ -146,10 +165,9 @@ Kevin's example, "if this area's pixels change, wait 2 ms, click at 200,200, wai
                  repeat=20, gap_ms=200)
     triggers_list(wait_s=30)      # -> the events, as they come
 
-A click at a place moves the pointer there first. Windows 95's shell wants a moment between a pointer arriving
-and a button going down on some of its own parts (the Start button was seen to miss a click that came in the same
-instant as the move when the machine was busy); `{"do": "move"}`, `{"do": "wait", "ms": 30}`, `{"do": "click"}`
-is the careful form.
+A click at a place moves the pointer there first and holds the button for 20 ms (`hold_ms`). Keys and clicks that
+come in the very instant Windows is busy with something of its own (a menu just opening) can be lost on it, as a
+person's would be; a `wait` of some tens of milliseconds before them is the careful form.
 
 ## On the wire
 
@@ -159,11 +177,43 @@ steps x 8 bytes | len | title text | len | class`; `1` lists all eight (25 bytes
 (0: all); `3 | seconds:2` sets the silent-host limit. The event is `WIN_EVENT` with first byte 2, 20 bytes.
 `WIN_INFO`'s flags have bit 5 (0x20) set by a device that has this.
 
-In the device it is one file, src/vxd/wwatch.inc: 440 bytes of state for each trigger, about 4 KB of code.
+In the device it is one file, src/vxd/wwatch.inc: 440 bytes of state for each trigger, 3.5 KB of them in all,
+and about 3 KB of code. COMRADE.EXE grew from 118,967 to 129,545 bytes; the resident part's size in memory did
+not change (the device is only loaded by Windows).
 
 ## What was tried
 
-TRIED_LIST
+On both test machines, with the COMRADE.EXE of this branch, over the serial line at 115200:
+
+- a rectangle watched, the pixels changed, the device's own clicks and keys landed (a click on Program Manager's
+  File menu and on Start opened them; Caps Lock toggled; Esc closed a menu; Alt+F, R and Ctrl+Esc, R opened Run),
+  and the events said so, with the timings above;
+- several at once: on Windows 95 six triggers (a change in one rectangle; a colour with tolerance 8, the same
+  colour's absence, a near colour with tolerance 0 that must not fire and with tolerance 10 that must; a window
+  class), four of them on the same rectangle, with different steps, each fired or stayed quiet as it should; five
+  on Windows 3.1;
+- again and again with a cap: three firings, the last one saying so, then done; steps done each time;
+- a step that puts another trigger away, and one that ends its own repeating;
+- memory (is, changed) and a port (the VGA's 3DAh), 150 to 330 firings in a few seconds, the events' counts
+  adding up to the firings; a port trigger firing 80 times a second while Windows was closed down;
+- the silent-host limit: set to 3 s, the triggers were put away after 3 s without a request and said "stopped";
+- Windows left with four armed (3.1: Alt+F4; 95: the Shut Down dialog, answered by a trigger's own keys) and
+  started again: none armed afterwards, the resident part answered in between, arming worked again;
+- a full-screen DOS box on Windows 3.1: the looks went on (Windows' own picture), nothing fired while `dir`
+  scrolled the DOS screen; it fired once when Windows came back to the screen and drew itself again;
+- beside all this the older things still worked: `window_wait`'s trigger by its event (with a watch's event kept
+  for `triggers_list` meanwhile), window and control lists, the screen grab, mouse and keys from the bridge,
+  memory read and write, a DOS box read as text.
+
+Two faults were found this way and are fixed: a trigger firing from inside the device's tick started a second
+tick each time, which brought Windows down after a few hundred firings; and the resident part could be handed
+the next event while it was still sending one. One thing was only observed: on Windows 95 a key pressed by a
+trigger in the same instant the Start menu was opening by a click was sometimes not taken (the steps were done,
+the keyboard state did not change); in the timing runs, with nothing else going on, 70 of 70 key steps were.
+
+Not tried: DirectDraw or WinG programs; a game; real hardware; the network link through Windows with triggers
+on it (the test machine with a network card did not come up for this run); more than six triggers at once;
+displays above 640x480 or with more than 256 colours (the grab's code path for them is the same).
 
 ## DOS (not built)
 
