@@ -174,7 +174,14 @@ static BOOLEAN uart_pump( void )
   }
   if ( UIN( 5 ) & 0x20 )
     for ( n = 0; n < 16 && tx_t != tx_h; n++ ) { UOUT( 0, tx[ tx_t ] ); tx_t = ( tx_t + 1 ) & RMASK; }
-  if ( u_irqmode ) UOUT( 1, tx_t != tx_h ? 0x03 : 0x01 );
+  if ( u_irqmode ) {
+    /* "Ready for more" is asked for anew each time, off and on again: the chip says it once, and reading
+       its interrupt register takes that word away.  A reader that then stops (the interrupt routine has
+       an end to its patience) would wait for ever for a word already said, with bytes still to send -
+       which is what happened: an answer over a kilobyte stopped part-way, on a chip that sends at once. */
+    UOUT( 1, 0x01 );
+    if ( tx_t != tx_h ) UOUT( 1, 0x03 );
+  }
   return got;
 }
 
@@ -186,7 +193,7 @@ static BOOLEAN NTAPI uart_isr( PKINTERRUPT i, PVOID ctx )
   (void)i; (void)ctx;
   if ( iir & 1 ) return FALSE;                   /* not ours */
   /* The line is edge-triggered: every cause has to be gone before this returns, or no edge comes again. */
-  for ( n = 0; n < 64 && !( iir & 1 ); n++ ) {
+  for ( n = 0; n < 256 && !( iir & 1 ); n++ ) {
     if ( uart_pump( ) ) got = TRUE;
     (void)UIN( 6 );
     iir = UIN( 2 );
