@@ -1524,9 +1524,9 @@ async def triggers_arm(
         condition: Annotated[dict, Field(description="What is watched, by kind: {\"x\": 300, \"y\": 200, \"w\": 40, "
                                                      "\"h\": 40, \"colour\": \"#FF0000\", \"tolerance\": 24, "
                                                      "\"count\": 20}")],
-        steps: Annotated[list[dict], Field(description="What it does by itself when it fires, in order; empty to only "
-                                                       "report: [{\"do\": \"wait\", \"ms\": 2}, {\"do\": \"click\", "
-                                                       "\"x\": 200, \"y\": 200}]")] = [],
+        steps: Annotated[list[dict] | None, Field(description="What it does by itself when it fires, in order; leave "
+                                                              "out to only report: [{\"do\": \"wait\", \"ms\": 2}, "
+                                                              "{\"do\": \"click\", \"x\": 200, \"y\": 200}]")] = None,
         repeat: Annotated[int, Field(description="0: fire once. N: fire again after each time, N times at most", ge=0, le=65535)] = 0,
         gap_ms: Annotated[int, Field(description="With repeat: the least time between two firings (10 at least)", ge=0, le=60000)] = 100,
         poll_ms: Annotated[int, Field(description="How often it looks: 0 for the default (20), least 5 for the screen, "
@@ -1542,7 +1542,7 @@ async def triggers_arm(
     if stop_if_silent_s is not None:
         await _win_ask(w.triggers_silence(int(stop_if_silent_s)))
     try:
-        out = await _win_ask(w.triggers_arm(number, low, cond, steps, bool(repeat), poll_ms, limit_s, gap_ms, repeat))
+        out = await _win_ask(w.triggers_arm(number, low, cond, steps or [], bool(repeat), poll_ms, limit_s, gap_ms, repeat))
     except KeyError as exc:
         raise ValueError(f"the condition of {kind} needs {exc.args[0]}") from exc
     return {"armed": out["trigger"], "device_steps": out["steps"]}

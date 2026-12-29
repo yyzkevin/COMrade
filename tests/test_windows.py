@@ -703,7 +703,7 @@ class WatchDevice(Device):
     """A device with watches: keeps what was armed, lists it, and can say an event."""
 
     def __init__(self):
-        super().__init__(MODE12)
+        super().__init__(MODE12, screen=Screen(640, 480, 8))
         self.armed, self.off, self.silence, self.busy = {}, [], None, 0
         self.events: asyncio.Queue = asyncio.Queue()
         self.win_waiting = False
