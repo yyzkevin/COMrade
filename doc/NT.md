@@ -190,6 +190,11 @@ The switches are the DOS agent's where they mean the same. `/install` registers 
 Windows from then on, before anyone logs on), and the service loads the driver. `COMRADNT /remove` stops and removes
 both. `COMRADNT /run ...` runs it in the foreground instead, for trying it.
 
+With `/COMn` the driver is also set to be loaded at boot and to keep that port itself ("The driver at boot"): that
+begins with the next restart; until then the service has the port, as it has with `/noboot` always. `/noboot`
+leaves the driver loaded on demand: nothing answers before the service runs or in a stop, and Windows keeps its COM
+port.
+
 `/install` again with other switches changes a running agent's links, and can be typed through the agent itself
 (`run_command`), as `COMRADE /R` on DOS: the link drops while the service restarts and comes back as asked.
 
