@@ -354,6 +354,103 @@ uint8_t os_io_out( unsigned port, unsigned width, uint32_t value )
   return ST_OK;
 }
 
+/* ---- Windows' windows: read from ROOT/windows.txt each time, so that a test
+   changes them by writing the file.  A line is, with tabs between:
+     scope  window  parent  id  flags  x  y  width  height  title  class  [held]
+   scope 0: a top-level window; otherwise the top-level window it is inside.
+   "held" is what a text field holds: its title when the list asks the
+   controls (what 1), and not when it doesn't (what 2). ---- */
+
+uint8_t os_ui_list( unsigned what, unsigned window, uint8_t *out, unsigned cap,
+                    unsigned *count, unsigned *bytes, unsigned *active, uint8_t *cut )
+{
+  char  name[ 1024 ], line[ 1024 ];
+  FILE *f;
+  *count = *bytes = *active = 0; *cut = 0;
+  snprintf( name, sizeof( name ), "%s/windows.txt", g_root );
+  f = fopen( name, "r" );
+  if ( !f ) return ST_OK;
+  while ( fgets( line, sizeof( line ), f ) ) {
+    char *fld[ 12 ], *q = line;
+    unsigned n = 0, tl, cl, need, scope, flags;
+    uint8_t *r;
+    const char *title;
+    line[ strcspn( line, "\r\n" ) ] = 0;
+    while ( n < 12 ) { fld[ n++ ] = q; q = strchr( q, '\t' ); if ( !q ) break; *q++ = 0; }
+    if ( n < 11 ) continue;
+    scope = (unsigned)atoi( fld[0] ); flags = (unsigned)atoi( fld[4] );
+    if ( !scope && ( flags & 4 ) ) *active = (unsigned)atoi( fld[1] );
+    if ( what == 0 ? scope != 0 : scope != window ) continue;
+    title = fld[9];
+    if ( what == 1 && n > 11 && !title[0] ) title = fld[11];
+    tl = (unsigned)strlen( title ); cl = (unsigned)strlen( fld[10] );
+    if ( tl > 100 ) tl = 100;
+    if ( cl > 40 ) cl = 40;
+    need = 16 + tl + 1 + cl;
+    if ( *bytes + need > cap ) { *cut = 1; break; }
+    r = out + *bytes;
+    r[0] = (uint8_t)atoi( fld[1] ); r[1] = (uint8_t)( atoi( fld[1] ) >> 8 );
+    r[2] = (uint8_t)atoi( fld[2] ); r[3] = (uint8_t)( atoi( fld[2] ) >> 8 );
+    r[4] = (uint8_t)atoi( fld[3] ); r[5] = (uint8_t)( atoi( fld[3] ) >> 8 );
+    r[6] = (uint8_t)flags;
+    r[7] = (uint8_t)atoi( fld[5] ); r[8] = (uint8_t)( atoi( fld[5] ) >> 8 );
+    r[9] = (uint8_t)atoi( fld[6] ); r[10] = (uint8_t)( atoi( fld[6] ) >> 8 );
+    r[11] = (uint8_t)atoi( fld[7] ); r[12] = (uint8_t)( atoi( fld[7] ) >> 8 );
+    r[13] = (uint8_t)atoi( fld[8] ); r[14] = (uint8_t)( atoi( fld[8] ) >> 8 );
+    r[15] = (uint8_t)tl; memcpy( r + 16, title, tl );
+    r[ 16 + tl ] = (uint8_t)cl; memcpy( r + 17 + tl, fld[10], cl );
+    *bytes += need; ( *count )++;
+  }
+  fclose( f );
+  return ST_OK;
+}
+
+/* ---- the screen, for a watch: ROOT/screen.txt, read each time.  Its first
+   line is the whole screen's colour, "r g b"; each further line a rectangle
+   painted over it, "x y width height r g b".  No file: black. ---- */
+
+uint8_t os_screen_rect( unsigned x, unsigned y, unsigned w, unsigned h, uint8_t *bgr )
+{
+  char  name[ 1024 ], line[ 256 ];
+  FILE *f;
+  unsigned i, n = w * h, first = 1;
+  memset( bgr, 0, n * 3 );
+  snprintf( name, sizeof( name ), "%s/screen.txt", g_root );
+  f = fopen( name, "r" );
+  if ( !f ) return ST_OK;
+  while ( fgets( line, sizeof( line ), f ) ) {
+    unsigned rx = 0, ry = 0, rw = 100000, rh = 100000, r, g, b;
+    if ( first ) { if ( sscanf( line, "%u %u %u", &r, &g, &b ) != 3 ) continue; }
+    else if ( sscanf( line, "%u %u %u %u %u %u %u", &rx, &ry, &rw, &rh, &r, &g, &b ) != 7 ) continue;
+    first = 0;
+    for ( i = 0; i < n; i++ ) {
+      unsigned px = x + i % w, py = y + i / w;
+      if ( px >= rx && px < rx + rw && py >= ry && py < ry + rh ) {
+        bgr[ i * 3 ] = (uint8_t)b; bgr[ i * 3 + 1 ] = (uint8_t)g; bgr[ i * 3 + 2 ] = (uint8_t)r;
+      }
+    }
+  }
+  fclose( f );
+  return ST_OK;
+}
+
+void os_tick_soon( void ) { }
+void os_tick_fine( int on ) { fprintf( g_log, "clock %s\n", on ? "fine" : "coarse" ); fflush( g_log ); }
+
+/* The ticker: every few milliseconds, or sooner when the core says so. */
+static void *tick_thread( void *arg )
+{
+  (void)arg;
+  for ( ;; ) {
+    uint32_t next;
+    pthread_mutex_lock( &g_lock );
+    next = core_tick( );
+    pthread_mutex_unlock( &g_lock );
+    usleep( ( next > 5 ? 5 : next ) * 1000 );
+  }
+  return NULL;
+}
+
 void os_reboot( void )
 {
   fprintf( g_log, "reboot\n" ); fflush( g_log );
@@ -375,6 +472,7 @@ int main( int argc, char **argv )
   signal( SIGCHLD, SIG_IGN );
   core_init( );
   shell_start( );
+  { pthread_t t; pthread_create( &t, NULL, tick_thread, NULL ); }
 
   ls = socket( AF_INET, SOCK_STREAM, 0 );
   setsockopt( ls, SOL_SOCKET, SO_REUSEADDR, &on, sizeof( on ) );

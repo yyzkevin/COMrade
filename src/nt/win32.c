@@ -283,7 +283,40 @@ void os_link_tx( int link, const uint8_t *p, unsigned n )
   }
 }
 
-uint32_t os_ticks_ms( void ) { return GetTickCount( ); }
+/* The multimedia timer's clock where there is one (every NT has WINMM): it
+   counts in milliseconds once the period has been asked down (os_tick_fine),
+   which GetTickCount doesn't on every system. */
+typedef DWORD ( WINAPI *MMCLOCK )( void );
+typedef UINT  ( WINAPI *MMPER )( UINT );
+static MMCLOCK   g_mm_time = NULL;
+static MMPER g_mm_begin = NULL, g_mm_end = NULL;
+static HANDLE   g_tick_ev = NULL;
+
+uint32_t os_ticks_ms( void ) { return g_mm_time ? g_mm_time( ) : GetTickCount( ); }
+
+void os_tick_soon( void ) { if ( g_tick_ev ) SetEvent( g_tick_ev ); }
+
+void os_tick_fine( int on )
+{
+  if ( on ) { if ( g_mm_begin ) g_mm_begin( 1 ); }
+  else if ( g_mm_end ) g_mm_end( 1 );
+}
+
+/* The ticker: the trigger and the watches look and act from here (wwatch.c). */
+static DWORD WINAPI tick_thread( LPVOID arg )
+{
+  DWORD wait = 1000;
+  (void)arg;
+  for ( ;; ) {
+    HANDLE h[2];
+    h[0] = g_stop; h[1] = g_tick_ev;
+    if ( WaitForMultipleObjects( 2, h, FALSE, wait ) == WAIT_OBJECT_0 ) break;
+    EnterCriticalSection( &g_lock );
+    wait = core_tick( );
+    LeaveCriticalSection( &g_lock );
+  }
+  return 0;
+}
 
 /* ====================================================================== the driver */
 
@@ -903,6 +936,175 @@ uint8_t os_grab_take( void )
 
 void os_grab_get( os_grab_t *g ) { *g = g_grab; }
 
+/* ---- a rectangle of the screen, for a watch: the same way, the rectangle only ---- */
+
+uint8_t os_screen_rect( unsigned x, unsigned y, unsigned w, unsigned h, uint8_t *bgr )
+{
+  static uint8_t rows[ 4096 * 3 + 256 * 4 ];
+  struct { BITMAPINFOHEADER h; RGBQUAD c[ 256 ]; } bi;
+  HDC      sdc, mdc;
+  HBITMAP  bm, oldbm;
+  HPALETTE pal = NULL, oldpal = NULL;
+  unsigned row = ( w * 3 + 3 ) & ~3u, r;
+  int      got = 0;
+
+  if ( !w || !h || w * h > 4096 || row * h > sizeof( rows ) ) return ST_BAD_ARGS;
+  desk_enter( );
+  sdc = GetDC( NULL );
+  if ( !sdc ) return ST_OTHER;
+  mdc = CreateCompatibleDC( sdc );
+  bm = CreateCompatibleBitmap( sdc, (int)w, (int)h );
+  if ( mdc && bm ) {
+    oldbm = (HBITMAP)SelectObject( mdc, bm );
+    BitBlt( mdc, 0, 0, (int)w, (int)h, sdc, (int)x, (int)y, SRCCOPY );
+    SelectObject( mdc, oldbm );
+    if ( GetDeviceCaps( sdc, RASTERCAPS ) & RC_PALETTE ) {       /* 256 colours: through the system's palette, as it is now */
+      struct { WORD ver, n; PALETTEENTRY e[ 256 ]; } lp;
+      lp.ver = 0x300; lp.n = 256;
+      GetSystemPaletteEntries( sdc, 0, 256, lp.e );
+      pal = CreatePalette( (LOGPALETTE *)&lp );
+      if ( pal ) { oldpal = SelectPalette( mdc, pal, FALSE ); RealizePalette( mdc ); }
+    }
+    memset( &bi, 0, sizeof( bi ) );
+    bi.h.biSize = sizeof( BITMAPINFOHEADER );
+    bi.h.biWidth = (LONG)w; bi.h.biHeight = (LONG)h;           /* bottom row first; turned over below */
+    bi.h.biPlanes = 1; bi.h.biBitCount = 24; bi.h.biCompression = BI_RGB;
+    got = GetDIBits( mdc, bm, 0, h, rows, (BITMAPINFO *)&bi, DIB_RGB_COLORS );
+    if ( oldpal ) SelectPalette( mdc, oldpal, FALSE );
+    if ( pal ) DeleteObject( pal );
+  }
+  if ( bm ) DeleteObject( bm );
+  if ( mdc ) DeleteDC( mdc );
+  ReleaseDC( NULL, sdc );
+  if ( got != (int)h ) return ST_OTHER;
+  for ( r = 0; r < h; r++ ) memcpy( bgr + r * w * 3, rows + ( h - 1 - r ) * row, w * 3 );
+  return ST_OK;
+}
+
+/* ---- Windows' windows (WIN_UI).  A window's handle is 32 bits here and 16 on
+   the wire: its low word, which is the handle's place in the system's table
+   and so is one window's alone at any moment.  The whole handle of each
+   window listed is kept by that word, for when the host names it again. ---- */
+
+static HWND g_hwnd_of[ 65536 ];
+
+static HWND hwnd_from( unsigned low )
+{
+  HWND h = g_hwnd_of[ low & 0xFFFF ];
+  if ( h && IsWindow( h ) ) return h;
+  h = (HWND)(ULONG_PTR)( low & 0xFFFF );         /* never listed: the system takes the low word alone, too */
+  return IsWindow( h ) ? h : NULL;
+}
+
+typedef struct {
+  uint8_t *out;
+  unsigned cap, bytes, count, guard;
+  uint8_t  cut;
+  int      ask;
+  HWND     active;
+} uil_t;
+
+static int cls_is( const char *cls, const char *name )
+{
+  for ( ; *name; cls++, name++ ) {
+    char c = *cls;
+    if ( c >= 'a' && c <= 'z' ) c = (char)( c - 32 );
+    if ( c != *name ) return 0;
+  }
+  return 1;
+}
+
+/* What a text field holds: asked of the control itself, which waits for the
+   program that owns it, but not for one that has hung. */
+static unsigned ask_text( HWND h, const char *cls, char *out, unsigned cap )
+{
+  DWORD_PTR res = 0;
+  out[0] = 0;
+  if ( cls_is( cls, "LISTBOX" ) ) {
+    DWORD_PTR sel = (DWORD_PTR)-1, len = 0;
+    if ( !SendMessageTimeoutA( h, LB_GETCURSEL, 0, 0, SMTO_ABORTIFHUNG, 300, &sel ) || (LONG)sel < 0 ) return 0;
+    if ( !SendMessageTimeoutA( h, LB_GETTEXTLEN, (WPARAM)sel, 0, SMTO_ABORTIFHUNG, 300, &len ) || (LONG)len < 0
+         || len >= cap ) return 0;
+    if ( !SendMessageTimeoutA( h, LB_GETTEXT, (WPARAM)sel, (LPARAM)out, SMTO_ABORTIFHUNG, 300, &res ) || (LONG)res < 0 ) return 0;
+  } else if ( cls_is( cls, "EDIT" ) || cls_is( cls, "COMBOBOX" ) || cls_is( cls, "RICHEDIT" ) ) {
+    if ( !SendMessageTimeoutA( h, WM_GETTEXT, (WPARAM)cap, (LPARAM)out, SMTO_ABORTIFHUNG, 300, &res ) ) return 0;
+  } else return 0;
+  if ( res >= cap ) res = cap - 1;
+  out[ res ] = 0;
+  return (unsigned)res;
+}
+
+static int uil_add( uil_t *u, HWND h, int top )
+{
+  char     title[ 256 ], cls[ 64 ];
+  RECT     rc;
+  unsigned tl, cl, need;
+  uint8_t *r;
+  HWND     par;
+
+  tl = (unsigned)GetWindowTextA( h, title, sizeof( title ) );
+  cl = (unsigned)GetClassNameA( h, cls, sizeof( cls ) );
+  cls[ cl ] = 0;
+  if ( !tl && !top && u->ask ) tl = ask_text( h, cls, title, sizeof( title ) );
+  if ( tl > 100 ) tl = 100;
+  if ( cl > 40 ) cl = 40;
+  need = 16 + tl + 1 + cl;
+  if ( u->bytes + need > u->cap ) { u->cut = 1; return 0; }
+  memset( &rc, 0, sizeof( rc ) );
+  GetWindowRect( h, &rc );
+  par = top ? GetWindow( h, GW_OWNER ) : GetParent( h );
+  g_hwnd_of[ (unsigned)(ULONG_PTR)h & 0xFFFF ] = h;
+  r = u->out + u->bytes;
+  r[0] = (uint8_t)(ULONG_PTR)h; r[1] = (uint8_t)( (ULONG_PTR)h >> 8 );
+  r[2] = (uint8_t)(ULONG_PTR)par; r[3] = (uint8_t)( (ULONG_PTR)par >> 8 );
+  { unsigned id = top ? 0 : (unsigned)GetWindowLongA( h, GWL_ID ); r[4] = (uint8_t)id; r[5] = (uint8_t)( id >> 8 ); }
+  r[6] = (uint8_t)( ( IsWindowVisible( h ) ? 1 : 0 ) | ( IsWindowEnabled( h ) ? 2 : 0 ) | ( h == u->active ? 4 : 0 ) );
+  r[7] = (uint8_t)rc.left; r[8] = (uint8_t)( rc.left >> 8 );
+  r[9] = (uint8_t)rc.top; r[10] = (uint8_t)( rc.top >> 8 );
+  { long w = rc.right - rc.left, ht = rc.bottom - rc.top;
+    r[11] = (uint8_t)w; r[12] = (uint8_t)( w >> 8 ); r[13] = (uint8_t)ht; r[14] = (uint8_t)( ht >> 8 ); }
+  r[15] = (uint8_t)tl; memcpy( r + 16, title, tl );
+  r[ 16 + tl ] = (uint8_t)cl; memcpy( r + 17 + tl, cls, cl );
+  u->bytes += need; u->count++;
+  return 1;
+}
+
+/* Every window inside one, each before what it holds. */
+static void uil_inside( uil_t *u, HWND parent, int depth )
+{
+  HWND c;
+  if ( depth > 24 ) return;
+  for ( c = GetWindow( parent, GW_CHILD ); c && !u->cut && u->guard < 8000; c = GetWindow( c, GW_HWNDNEXT ) ) {
+    u->guard++;
+    if ( !uil_add( u, c, 0 ) ) return;
+    uil_inside( u, c, depth + 1 );
+  }
+}
+
+uint8_t os_ui_list( unsigned what, unsigned window, uint8_t *out, unsigned cap,
+                    unsigned *count, unsigned *bytes, unsigned *active, uint8_t *cut )
+{
+  uil_t u;
+  HWND  h;
+
+  desk_enter( );
+  memset( &u, 0, sizeof( u ) );
+  u.out = out; u.cap = cap; u.ask = ( what == 1 );
+  u.active = GetForegroundWindow( );
+  if ( what == 0 ) {
+    for ( h = GetTopWindow( NULL ); h && u.guard < 8000; h = GetWindow( h, GW_HWNDNEXT ) ) {
+      u.guard++;
+      if ( !uil_add( &u, h, 1 ) ) break;
+    }
+  } else {
+    h = hwnd_from( window );
+    if ( h ) uil_inside( &u, h, 0 );
+  }
+  *count = u.count; *bytes = u.bytes; *cut = u.cut;
+  *active = (unsigned)(ULONG_PTR)u.active & 0xFFFF;
+  return ST_OK;
+}
+
 /* ====================================================================== reboot */
 
 void os_reboot( void )
@@ -950,7 +1152,16 @@ static int agent_start( void )
 
   InitializeCriticalSection( &g_lock );
   crc_init( );
+  {
+    HMODULE mm = LoadLibraryA( "WINMM.DLL" );
+    if ( mm ) {
+      g_mm_time = (MMCLOCK)GetProcAddress( mm, "timeGetTime" );
+      g_mm_begin = (MMPER)GetProcAddress( mm, "timeBeginPeriod" );
+      g_mm_end = (MMPER)GetProcAddress( mm, "timeEndPeriod" );
+    }
+  }
   core_init( );
+  g_tick_ev = CreateEvent( NULL, FALSE, FALSE, NULL );
   g_tls_desk = TlsAlloc( );
   u32 = GetModuleHandleA( "USER32.DLL" );
   if ( u32 ) g_sendinput = (SENDINPUT)GetProcAddress( u32, "SendInput" );
@@ -965,6 +1176,7 @@ static int agent_start( void )
     CloseHandle( CreateThread( NULL, 0, net_thread, NULL, 0, &tid ) );
     links++;
   }
+  if ( links ) CloseHandle( CreateThread( NULL, 0, tick_thread, NULL, 0, &tid ) );
   return links;
 }
 

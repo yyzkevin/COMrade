@@ -160,6 +160,28 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   os_link_tx( g_link, outbuf, 8 + plen );
 }
 
+uint8_t *core_pay( void ) { return PAY; }
+void core_send( uint8_t op, unsigned reqId, unsigned plen ) { send_payload( op, reqId, plen ); }
+int core_link( void ) { return g_link; }
+
+/* An event: nobody asked, so reqId 0, and on the link it belongs to.  Sent as
+   it is: it is short, and the request in hand (if any) has had its answer. */
+void core_send_event( int link, unsigned plen )
+{
+  int      was = g_link;
+  uint16_t crc;
+  outbuf[0] = SYNC;
+  outbuf[1] = OP_WIN_EVENT_IS;
+  wr16( outbuf + 2, 0 );
+  wr16( outbuf + 4, plen );
+  crc = crc16( outbuf + 1, 5 + plen );
+  outbuf[ 6 + plen ] = (uint8_t)( crc & 0xFF );
+  outbuf[ 7 + plen ] = (uint8_t)( crc >> 8 );
+  g_link = link;
+  os_link_tx( link, outbuf, 8 + plen );
+  g_link = was;
+}
+
 static void send_error( unsigned reqId, uint8_t code )
 {
   PAY[0] = code; PAY[1] = 0; PAY[2] = 0;
@@ -434,7 +456,7 @@ static void emit_win_info( unsigned reqId )
   PAY[1] = NT_DEVICE;
   wr16( PAY + 2, inf.version );
   wr32( PAY + 4, 0 ); wr32( PAY + 8, 0 ); wr32( PAY + 12, 0 );   /* no VMs here: all the system VM */
-  PAY[16] = (uint8_t)( WINF_PACK | WINF_CALLS | ( inf.driver ? WINF_DRIVER : 0 ) );
+  PAY[16] = (uint8_t)( WINF_PACK | WINF_CALLS | WINF_LIST | WINF_WATCH | ( inf.driver ? WINF_DRIVER : 0 ) );
   PAY[17] = 0;
   wr32( PAY + 18, g_answered );
   send_payload( OP_WIN_INFO_OK, reqId, 22 );
@@ -543,6 +565,7 @@ static void emit_win_grab( unsigned reqId, const uint8_t *p, unsigned plen )
 static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
   g_answered++;
+  ww_seen( );
   switch ( op ) {
     case OP_PING:        send_hello( reqId );                  break;
     case OP_SCREEN_GET:  emit_screen( reqId );                 break;
@@ -578,6 +601,9 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
     case OP_WIN_GRAB:    emit_win_grab( reqId, p, plen );      break;
     case OP_WIN_PEEK:    emit_peek( reqId, p, plen );          break;
     case OP_WIN_POKE:    emit_poke( reqId, p, plen );          break;
+    case OP_WIN_UI:
+    case OP_WIN_TRIG:
+    case OP_WIN_WATCH:   ww_request( op, reqId, p, plen );     break;
     /* the display's own registers and memory: a DOS box's, on Windows 3.1 and 95.
        NT keeps the display to its driver; the picture is WIN_GRAB's. */
     case OP_WIN_VGA:
@@ -649,4 +675,5 @@ void core_init( void )
   memset( scr, ' ', sizeof( scr ) );
   scrCol = scrRow = 0;
   ringHead = 0;
+  ww_init( );
 }

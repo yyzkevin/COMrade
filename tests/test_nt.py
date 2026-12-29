@@ -180,7 +180,7 @@ async def test_win_info(nt):
     i = await windows.Windows(cm).info()
     assert i["device"] == 0x81 and i["version"] == "5.00"
     assert i["packed"] and i["windows_calls"] and i["driver"]
-    assert not i["windows_list"]                        # no WIN_UI on NT yet: the bridge must not ask for it
+    assert i["windows_list"]                            # WIN_UI and WIN_TRIG are answered (wwatch.c)
     assert i["keyboard_vm"] == i["system_vm"]           # no DOS boxes to tell apart
 
 
@@ -261,6 +261,195 @@ async def test_keys_and_mouse_go_to_the_desktop(nt):
     # raw scan codes (KEYS_RAW) are the same keyboard
     assert await cm.send_keys_raw(bytes([0x1E, 0x9E])) == 2
     assert (root / "desktop.log").read_text().splitlines()[-1] == "keys 1e 9e"
+
+
+def _windows(root, *lines):
+    """The stand-in's windows (posix.c): scope, window, parent, id, flags, x, y, w, h, title, class[, held]."""
+    tmp = root / "windows.tmp"
+    tmp.write_text("".join("\t".join(str(f) for f in ln) + "\n" for ln in lines))
+    os.replace(tmp, root / "windows.txt")
+
+
+PROGMAN = (0, 0x101, 0, 0, 1 | 2, 0, 0, 640, 480, "Program Manager", "Progman")
+SETUP = (0, 0x2A4, 0x101, 0, 1 | 2 | 4, 100, 80, 300, 200, "Setup - Welcome", "#32770")
+HIDDEN = (0, 0x333, 0, 0, 2, -32000, -32000, 10, 10, "", "tooltips_class32")
+
+
+async def test_windows_and_what_is_inside_them(nt):
+    cm, root = nt
+    _windows(root, SETUP, PROGMAN, HIDDEN,
+             (0x2A4, 0x2B0, 0x2A4, 1, 3, 300, 240, 80, 24, "&Next >", "Button"),
+             (0x2A4, 0x2B2, 0x2A4, 1001, 3, 120, 120, 200, 20, "", "Edit", "C:\\PROGRAM"),
+             (0x2A4, 0x2B4, 0x2A4, 2, 2, 210, 240, 80, 24, "Cancel", "Button"))
+    w = windows.Windows(cm)
+    tops = await w.windows()
+    assert [t["hwnd"] for t in tops] == [0x2A4, 0x101, 0x333]            # front to back, as listed
+    assert tops[0]["title"] == "Setup - Welcome" and tops[0]["cls"] == "#32770" and tops[0]["active"]
+    assert tops[0]["parent"] == 0x101 and (tops[0]["x"], tops[0]["y"], tops[0]["w"], tops[0]["h"]) == (100, 80, 300, 200)
+    assert not tops[2]["visible"] and tops[2]["x"] == -32000              # a place is signed
+    inside = await w.controls(0x2A4)
+    assert [(c["id"], c["title"], c["cls"]) for c in inside] == [
+        (1, "&Next >", "Button"), (1001, "C:\\PROGRAM", "Edit"), (2, "Cancel", "Button")]
+    assert not inside[2]["visible"] and inside[2]["enabled"]
+    assert (await w.controls(0x2A4, fields=False))[1]["title"] == ""       # captions only: the field isn't asked
+    assert await w.controls(0x999) == []                                  # no such window: nothing in it
+
+
+async def test_a_long_list_of_windows_comes_in_pieces(nt):
+    cm, root = nt
+    _windows(root, *[(0, 0x400 + n, 0, 0, 1, n, n, 10, 10, f"window {n} " + "x" * 60, "Class") for n in range(200)])
+    tops = await windows.Windows(cm).windows()                           # 18 KB: several reads of 3000
+    assert [t["hwnd"] for t in tops] == [0x400 + n for n in range(200)]
+    _windows(root, *[(0, 0x400 + n, 0, 0, 1, n, n, 10, 10, f"window {n} " + "x" * 80, "Class" * 8) for n in range(300)])
+    await cm.request(Op.WIN_UI, protocol.pack_win_ui_make(0))
+    _op, p = await cm.request(Op.WIN_UI, protocol.pack_win_ui_state())
+    st = protocol.unpack_win_ui_state(p)
+    assert st["truncated"] and st["bytes"] <= 24000 and 0 < st["count"] < 300
+
+
+async def test_window_wait_is_told_by_the_agent_itself(nt):
+    cm, root = nt
+    _windows(root, PROGMAN)
+    w = windows.Windows(cm)
+
+    async def later():
+        await asyncio.sleep(0.4)
+        _windows(root, SETUP, PROGMAN, (0x2A4, 0x2B0, 0x2A4, 1, 3, 300, 240, 80, 24, "&Next >", "Button"))
+    task = asyncio.ensure_future(later())
+    got = await w.wait_for([{"kind": "window", "text": "setup"}, {"kind": "control", "text": "next", "cls": "button"}], 5)
+    await task
+    assert got["result"] == "fired" and got["how"] == "event"            # nothing was asked meanwhile
+    assert got["hwnd"] == 0x2A4 and got["control"] == 0x2B0 and got["title"] == "Setup - Welcome" and got["stage"] == 2
+    assert 300 <= got["ms"] < 2000
+    st = await w.trigger_state()
+    assert st["state"] == protocol.TRIG_FIRED and st["event_fetched"]
+    # gone again; and one that never comes runs out of time, the stages met so far told
+    asyncio.get_event_loop().call_later(0.3, _windows, root, PROGMAN)
+    got = await w.wait_for([{"kind": "window_gone", "text": "Setup"}], 5)
+    assert got["result"] == "fired" and got["how"] == "event"
+    got = await w.wait_for([{"kind": "window", "text": "Program"}, {"kind": "window", "text": "never"}], 0.5)
+    assert got["result"] == "timeout" and got["stage"] == 1 and got["hwnd"] == 0x101
+    with pytest.raises(ValueError):
+        await w.wait_for([{"kind": "nonsense", "text": "x"}], 1)
+
+
+async def test_a_script_runs_on_an_nt_machine(nt):
+    """script_run is the bridge's, on top of the lists, the trigger, keys and the mouse: nothing of its own here."""
+    from comrade import script
+    cm, root = nt
+    _windows(root, SETUP, PROGMAN, (0x2A4, 0x2B0, 0x2A4, 1, 3, 300, 240, 80, 24, "&Next >", "Button"))
+    out = await script.run(windows.Windows(cm), [
+        {"do": "wait", "for": "window", "text": "Setup", "timeout": 3},
+        {"do": "click", "window": "Setup", "control": "Next"},
+        {"do": "keys", "keys": "{Enter}"}])
+    assert out["result"] == "finished" and out["steps_run"] == 3, out
+    log = (root / "desktop.log").read_text().splitlines()
+    assert "mouse 0002 0 0" in log and "keys 1c" in " ".join(log)        # it clicked and it typed
+    assert any(x.startswith("mouse 8001 ") for x in log)
+
+
+async def _events(w, n, seconds=5.0):
+    out = []
+    end = asyncio.get_event_loop().time() + seconds
+    while len(out) < n and asyncio.get_event_loop().time() < end:
+        out += await w.trigger_events(0.2)
+    return out
+
+
+async def test_a_trigger_on_memory_acts_by_itself(nt):
+    cm, root = nt
+    w = windows.Windows(cm)
+    base = 0x80000100
+    await w.poke(base, b"\x00\x00")
+    steps = (await w.triggers_arm(1, "memory_is", {"address": base, "bytes": b"\x12\x34"}, steps=[
+        {"do": "wait", "ms": 30}, {"do": "click", "x": 320, "y": 240}, {"do": "keys", "keys": "{Enter}"}]))["steps"]
+    assert steps == 6                                   # a wait; move, down, wait, up; the key's two codes in one
+    lst = await w.triggers_list()
+    assert lst["triggers"][0]["state"] == "armed" and lst["triggers"][0]["watching"] == "memory_is"
+    assert [t["state"] for t in lst["triggers"][1:]] == ["free"] * 7
+    await asyncio.sleep(0.2)
+    assert await w.trigger_events() == []                                # the bytes aren't there yet
+    await w.poke(base, b"\x12\x34")
+    (ev,) = await _events(w, 1)
+    assert ev["trigger"] == 1 and ev["result"] == "fired" and ev["fired"] == 1 and ev["firings"] == 1
+    assert ev["steps_done"] == ev["steps"] == 6 and ev["detail"] == 0x12 and ev["watching"] == "memory_is"
+    log = (root / "desktop.log").read_text().splitlines()
+    i = log.index("mouse 8001 32819 32836")
+    assert log[i + 1:i + 4] == ["mouse 0002 0 0", "mouse 0004 0 0", "keys 1c 9c"]
+    assert "clock fine" in log and log[-1] == "clock coarse"             # the fine clock only while one is armed
+    t = (await w.triggers_list())["triggers"][0]
+    assert t["state"] == "done" and t["fired"] == 1 and t["looks"] > 3
+
+
+async def test_a_trigger_again_and_again_and_one_that_ends_it(nt):
+    cm, _root = nt
+    w = windows.Windows(cm)
+    base = 0x80000200
+    await w.poke(base, b"\x00")
+    await w.triggers_arm(2, "memory_change", {"address": base, "length": 1}, repeat=True, times=3, gap_ms=10, poll_ms=2)
+    await w.triggers_arm(3, "port_is", {"port": 0x3DA, "mask": 0x08, "value": 0x08}, steps=[{"do": "disarm", "trigger": 4}])
+    await w.triggers_arm(4, "port_not", {"port": 0x3DA, "mask": 0xFF, "value": 0x55}, repeat=True, times=1000, gap_ms=10)
+    evs = await _events(w, 1, 2.0)                                      # 4 holds from the start (the port is 0): it fires once
+    assert [(e["trigger"], e["result"]) for e in evs] == [(4, "fired")]
+    for n in (1, 2, 3):
+        await asyncio.sleep(0.08)
+        await w.poke(base, bytes([n]))
+    evs = await _events(w, 3, 3.0)
+    assert sum(e["firings"] for e in evs if e["trigger"] == 2) == 3
+    assert evs[-1]["result"] == "fired, the last time" and evs[-1]["fired"] == 3 and evs[-1]["detail"] == 3
+    await w.poke(base, b"\x09")
+    await cm.io_out(0x3DA, 0x08)                                        # 3 fires and puts 4 away
+    evs = await _events(w, 1, 2.0)
+    assert [(e["trigger"], e["result"]) for e in evs] == [(3, "fired")]
+    states = [t["state"] for t in (await w.triggers_list())["triggers"]]
+    assert states[1:4] == ["done", "done", "free"]
+
+
+async def test_triggers_on_the_screen_and_on_windows(nt):
+    cm, root = nt
+    w = windows.Windows(cm)
+    (root / "screen.txt").write_text("0 0 0\n")
+    _windows(root, PROGMAN)
+    await w.triggers_arm(1, "pixels_change", {"x": 100, "y": 100, "w": 32, "h": 32}, poll_ms=5)
+    await w.triggers_arm(2, "colour", {"x": 100, "y": 100, "w": 32, "h": 32, "rgb": (200, 10, 10), "tolerance": 8, "count": 64})
+    await w.triggers_arm(3, "no_colour", {"x": 0, "y": 0, "w": 8, "h": 8, "rgb": (0, 0, 0), "count": 64})
+    await w.triggers_arm(5, "window", {"cls": "#32770"}, steps=[{"do": "keys", "keys": "{Esc}"}])
+    await w.triggers_arm(6, "window_gone", {"text": "Program Manager"})
+    await asyncio.sleep(0.3)
+    assert await w.trigger_events() == []
+    (root / "screen.txt").write_text("0 0 0\n110 110 8 8 205 12 4\n")    # 64 pixels near the colour, inside 1 and 2
+    evs = await _events(w, 2, 3.0)
+    assert sorted((e["trigger"], e["result"]) for e in evs) == [(1, "fired"), (2, "fired")]
+    assert next(e for e in evs if e["trigger"] == 2)["detail"] == 64      # how many pixels had it
+    _windows(root, SETUP, PROGMAN)
+    (ev,) = await _events(w, 1, 3.0)
+    assert ev["trigger"] == 5 and ev["detail"] == 0x2A4 and ev["steps_done"] == 1, ev
+    assert "keys 01 81" in (root / "desktop.log").read_text().splitlines()
+    lst = await w.triggers_list()
+    assert [t["state"] for t in lst["triggers"]] == ["done", "done", "armed", "free", "done", "armed", "free", "free"]
+    await w.triggers_disarm(3)
+    await w.triggers_disarm()
+    assert all(t["state"] == "free" for t in (await w.triggers_list())["triggers"])
+
+
+async def test_a_trigger_runs_out_of_time_or_is_put_away_when_the_host_is_silent(nt):
+    cm, _root = nt
+    w = windows.Windows(cm)
+    await w.triggers_arm(7, "memory_is", {"address": 0x80000300, "bytes": b"\x77"}, limit_s=0.3)
+    (ev,) = await _events(w, 1, 2.0)
+    assert (ev["trigger"], ev["result"], ev["firings"]) == (7, "timeout", 0)
+    await w.triggers_arm(8, "memory_is", {"address": 0x80000300, "bytes": b"\x77"}, limit_s=0)
+    await w.triggers_silence(1)
+    t0 = asyncio.get_event_loop().time()
+    (ev,) = await _events(w, 1, 4.0)                                    # (waiting for events asks nothing)
+    assert (ev["trigger"], ev["result"]) == (8, "stopped: the host was silent")
+    assert 0.8 <= asyncio.get_event_loop().time() - t0 < 2.5
+    assert (await w.triggers_list())["triggers"][7]["state"] == "stopped"
+    # what it can't be
+    for bad in (protocol.pack_win_watch_arm(1, "colour", {"x": 0, "y": 0, "w": 8, "h": 8, "count": 1})[:20],
+                b"\x00\x09" + bytes(40), b"\x02\x09", b"\x07"):
+        _op, p = await cm.request(Op.WIN_WATCH, bad)
+        assert p == bytes([Status.BAD_ARGS])
 
 
 async def test_the_display_itself_is_refused(nt):

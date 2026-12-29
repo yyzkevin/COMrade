@@ -39,12 +39,16 @@
 #define WIN_MODE_NT  3
 
 /* WIN_INFO: "device" has its high bit set for this program (the VxD says its
-   own version, 1..); flags as the VxD's (its 10h, "lists windows", is not set
-   here: no WIN_UI yet), and 80h: the kernel driver answers. */
+   own version, 1..); flags as the VxD's (10h: it lists windows and has the
+   trigger on them, 20h: it has the watches), and 80h: the kernel driver answers. */
 #define NT_DEVICE        0x81
 #define WINF_PACK        0x04
 #define WINF_CALLS       0x08
+#define WINF_LIST        0x10
+#define WINF_WATCH       0x20
 #define WINF_DRIVER      0x80
+
+#define UI_LIST_MAX      24000u     /* a list of windows, bytes at most: the VxD's figure */
 
 /* ---- core.c ---- */
 void core_init( void );
@@ -52,6 +56,19 @@ void core_feed( int link, const uint8_t *p, unsigned n );   /* bytes off a link:
 void core_reset( int link );                                 /* drop a half-received frame */
 void core_hello( int link );                                 /* the unsolicited HELLO of a new link */
 void core_console_put( const uint8_t *p, unsigned n );       /* the shell said this */
+uint32_t core_tick( void );     /* the trigger and the watches look and act (wwatch.c); -> ms until it wants
+                                   calling again.  Called by the system layer's ticker, under its lock. */
+
+/* core.c, for wwatch.c: the answer's payload is written at core_pay() and sent */
+uint8_t *core_pay( void );
+void     core_send( uint8_t op, unsigned reqId, unsigned plen );
+void     core_send_event( int link, unsigned plen );         /* WIN_EVENT, unasked, as it is (not packed) */
+int      core_link( void );                                  /* the link the request in hand came in on */
+
+/* wwatch.c: Windows' windows, the trigger on them, the watches */
+void ww_init( void );
+void ww_request( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen );   /* WIN_UI, WIN_TRIG, WIN_WATCH */
+void ww_seen( void );                                        /* a request came from the host */
 
 /* ---- answered by the system layer.  A status is one of proto.h's ST_*. ---- */
 
@@ -108,6 +125,17 @@ uint8_t  os_peek( uint32_t addr, unsigned len, uint8_t *out );
 uint8_t  os_poke( uint32_t addr, unsigned len, const uint8_t *data );
 uint8_t  os_io_in( unsigned port, unsigned width, uint32_t *value );
 uint8_t  os_io_out( unsigned port, unsigned width, uint32_t value );
+
+/* Windows' windows, as WIN_UI's list has them (doc/PROTOCOL.md): records
+   window:2 | parent:2 | id:2 | flags:1 | x:2 | y:2 | width:2 | height:2 | len:1 | title | len:1 | class.
+   what 0: the top-level windows, front to back; 1: every window inside `window`, the text fields asked
+   for what they hold; 2: the same, captions only.  A window that isn't there: an empty list. */
+uint8_t  os_ui_list( unsigned what, unsigned window, uint8_t *out, unsigned cap,
+                     unsigned *count, unsigned *bytes, unsigned *active, uint8_t *cut );
+/* a rectangle of the screen (4096 pixels at most), top row first, blue green red a pixel */
+uint8_t  os_screen_rect( unsigned x, unsigned y, unsigned w, unsigned h, uint8_t *bgr );
+void     os_tick_soon( void );  /* something was armed: call core_tick now */
+void     os_tick_fine( int on ); /* while a watch is armed the ticker wants the clock in milliseconds */
 
 void     os_reboot( void );
 
