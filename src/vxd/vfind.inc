@@ -542,6 +542,9 @@ fj_tick proc near
         cmp     fj_state, FJ_RUN
         jne     ft_end
         inc     fj_ticks
+        mov     fj_pcount, 0                    ; the page tables are read afresh in each slice: between two,
+                                                ; Windows runs, and a page that was there may be gone (a picture
+                                                ; being taken frees and maps memory: a fault in fj_scan)
         VxDcall VMM_Get_System_Time
         mov     fj_tick0, eax
         mov     eax, fj_slice
