@@ -696,8 +696,6 @@ ft_pgdone:
         jc      ft_done
         dec     fj_left
         jz      ft_yield
-        test    fj_left, 3
-        jnz     ft_page
         call    fj_rxwait                       ; a byte is waiting in the serial port: the resident part
         jc      ft_yield                        ;   must get to it before the port's 16 fill up
         test    fj_left, 15
