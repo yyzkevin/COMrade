@@ -903,7 +903,9 @@ ww_nx:  pop     ecx
         sub     eax, ww_now
         mov     wr_cost, eax
         inc     wr_looks
-        lea     eax, [eax*2+2]                  ; twice as long as the look took, for everything else
+        lea     eax, [eax*2+8]                  ; twice as long as the look took and 8 ms, for everything
+                                                ; else (with less, Windows 3.1 took up to half a second
+                                                ; to get to a key that was pressed meanwhile)
         cmp     eax, 200
         jbe     ww_rs
         mov     eax, 200
