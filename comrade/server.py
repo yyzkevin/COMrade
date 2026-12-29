@@ -48,6 +48,7 @@ from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
 from . import console as console_mod
+from . import buildstamp
 from . import bootstrap as bootstrap_mod
 from . import keymap, protocol, screen, screens
 from .connection import ConnectionManager, Listener
@@ -671,6 +672,9 @@ def _box_op(critical: bool = False, patience: float = _BUSY_WAIT):
                         f"the DOS link to {m.name!r} was taken by force by {_who(pre)} "
                         f"while {fn.__name__} was running; this session is now "
                         f"PARKED for it. Cause: {exc}") from exc
+                note = _older(m.cm, exc)
+                if note and note not in str(exc):
+                    raise RuntimeError(f"{exc}. Likely why: {note}") from exc
                 raise
             finally:
                 m.inflight -= 1
@@ -703,8 +707,37 @@ def bundled_exe() -> str | None:
     return None
 
 
+def _build(cm) -> dict | None:
+    """The machine's COMRADE beside the copy here (buildstamp.build); None before it has said HELLO."""
+    return buildstamp.build((getattr(cm, "hello", None) or {}).get("machine"))
+
+
+def _older(cm, exc: Exception) -> str | None:
+    """A sentence to add to a refusal when the machine's COMRADE is older than the one here: a request it does
+    not know is answered "bad arguments" (status 4), which says nothing of why."""
+    code = getattr(exc, "code", None)
+    cause = getattr(exc, "__cause__", None)
+    if code is None and cause is not None:
+        code = getattr(cause, "code", None)
+    if code != int(protocol.Status.BAD_ARGS):
+        return None
+    try:
+        return buildstamp.older_note((getattr(cm, "hello", None) or {}).get("machine"))
+    except Exception:                               # noqa: BLE001 -- never in the way of the error itself
+        return None
+
+
 def _health_snapshot() -> dict:
-    return {name: m.health() for name, m in sorted(_machines.items()) if m.routes}
+    out = {}
+    for name, m in sorted(_machines.items()):
+        if not m.routes:
+            continue
+        h = m.health()
+        b = _build(m.cm) if m.active else None
+        if b:
+            h = dict(h, build=b)
+        out[name] = h
+    return out
 
 
 def _write_health(path: str, snap: dict) -> None:
@@ -784,7 +817,10 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "(screen size, protocol version, machine). Includes a "
                       "round-trip ping when connected. `channels` says how the "
                       "machine is reached (network, serial, screen), and `screen` whether its "
-                      "screen channel answers.")
+                      "screen channel answers. `build` is which COMRADE the machine runs (source commit, when "
+                      "it was built) beside the copy this bridge has ($COMRADE_EXE): `older: true` means the "
+                      "machine's was built before the one here, so newer requests are refused there until the "
+                      "new file is copied on and COMRADE restarted (`note` says it in a sentence).")
 @_box_op(patience=_PEEK_WAIT)
 async def dos_status(machine: MachineArg = None) -> dict:
     if machine is None and _state.get("cm") is not None:
@@ -793,9 +829,13 @@ async def dos_status(machine: MachineArg = None) -> dict:
         m = _machine(machine)
         cm = m.cm
     st = cm.status()
+    if m is None and _build(cm):
+        st["build"] = _build(cm)
     if m is not None:
         st["channels"] = m.channels()
         st["health"] = m.health()
+        if m.active and _build(cm):
+            st["build"] = _build(cm)
         if m.best_screen() is not None:
             st["screen"] = m.best_screen().status()
     if m is not None and m.lock is not None:
@@ -822,7 +862,9 @@ async def dos_status(machine: MachineArg = None) -> dict:
                       "bootstrap_agent to install and start COMRADE), or 'waiting' (nothing "
                       "answering yet), or 'parked' (another session owns that machine's link: "
                       "see link_toggle), or 'screen' (a screen channel only, no agent). `channels` lists "
-                      "how each is reached: network, serial, screen. Pass a name as `machine` to the other tools.")
+                      "how each is reached: network, serial, screen; `build` which COMRADE each runs and "
+                      "whether it is older than the copy here (see dos_status). Pass a name as `machine` to the "
+                      "other tools.")
 async def machines_list() -> dict:
     if not _state["started"]:
         raise RuntimeError("bridge not started")
@@ -836,6 +878,8 @@ async def machines_list() -> dict:
         st = m.cm.status()
         st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
         st["health"] = m.health()
+        if m.active and _build(m.cm):
+            st["build"] = _build(m.cm)
         if m.screen is not None:
             st["screen"] = m.screen.status()
         if not m.active and (m.routes or not m.listed):
@@ -1367,8 +1411,9 @@ async def _win_ask(coro):
     try:
         return await coro
     except protocol.DosError as exc:
-        raise RuntimeError(f"COMRADE in Windows refused ({exc}): the COMRADE.EXE on the machine may be older than "
-                           "window lists and scripts (copy the new one on and restart), or Windows has ended") from exc
+        raise RuntimeError(f"COMRADE in Windows refused ({exc}): Windows has ended, or the COMRADE.EXE on the machine "
+                           "does not know this request (dos_status: build says whether it is older than the one "
+                           "here)") from exc
     except windows_mod.WindowsError as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -2125,22 +2170,30 @@ def _exe_version(path: str):
 
 
 @mcp.tool(name="check_update",
-          description="Is the agent running on the DOS box up to date? Compares "
-                      "the version it reports in HELLO against the build version "
-                      "embedded in the binary on the bridge host (default "
-                      "dist/COMRADE.EXE). Returns {running, available, "
-                      "update_available}. Apply with update_agent.")
+          description="Is the COMRADE on the machine up to date? Compares the build it reports in HELLO with the "
+                      "one inside the file on the bridge host ($COMRADE_EXE, default dist/COMRADE.EXE; for a "
+                      "Windows NT machine COMRADNT.EXE). Returns {running, available, update_available, build}: "
+                      "`build` has each one's source commit and build time, `older: true` when the machine's was "
+                      "built before the one here, and a sentence saying so. dos_status and machines_list carry "
+                      "the same `build`. Apply with update_agent (DOS agent).")
 @_box_op()
 async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
-    _not_on_nt(cm, "check_update")
-    host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     running = (cm.hello or {}).get("machine")
+    nt = ((cm.hello or {}).get("windows") or {}).get("mode") == "nt"
+    if nt:
+        host_path = host_path or buildstamp.file_for("COMRADNT")
+        b = buildstamp.build(running, host_path)
+        available = (b or {}).get("here", None)
+        return {"running": running, "available": available["text"] if available else None,
+                "update_available": bool(b and b["older"]), "host_path": host_path, "build": b}
+    host_path = host_path or bundled_exe() or "dist/COMRADE.EXE"
     available = _exe_version(host_path)
+    b = buildstamp.build(running, host_path)
     return {"running": running, "available": available,
-            "update_available": (available is not None and running is not None
-                                 and running != available),
-            "host_path": host_path}
+            "update_available": (bool(b["older"]) if b and b["here"] else
+                                 (available is not None and running is not None and running != available)),
+            "host_path": host_path, "build": b}
 
 
 @mcp.tool(name="run_command",
