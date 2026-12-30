@@ -23,8 +23,9 @@ with the bridge's own code: 14 checks a link (a file written, read back and hash
 Windows key, physical memory, kernel memory, memory that isn't there, a port, and still answering after).
 
 All in QEMU 10, installed with `/COM1 /listen 2001`. The first rows are from the first build (8f0b8260); the 14
-checks, the window checks, the search and the driver at boot were all run again with the last build (2dd6252e,
-the driver at boot and the serial line through it), and passed:
+checks, the window checks, the search and the driver at boot were all run again with build f8a8c706 (the driver
+at boot and the serial line through it), and passed; the last build (2dd6252e) differs only in how the driver
+keeps time inside a stop, and with it the driver at boot and the 14 checks over serial were run once more:
 
 | | Windows NT 4 Workstation (SP1) | Windows 2000 Professional | Windows XP Professional SP3 |
 |---|---|---|---|
