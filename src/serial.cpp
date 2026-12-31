@@ -154,6 +154,10 @@ static void __interrupt __far uart_isr( void )
     }
     break;
   }
+  /* All off first, then what is wanted.  The PIC only sees the line RISE.  A byte that comes in after the last look above, while
+     a transmit interrupt is still pending, never lets it fall: no further interrupt, the FIFO fills up, and the link is dead until
+     COMRADE is run again.  With it taken down here, whatever is waiting raises it anew, and comes right after the EOI. */
+  outp( R_IER, 0x00 );
   outp( R_IER, ( txTail != txHead ) ? ( IER_RX | IER_TX ) : IER_RX );
   if ( uartSlave ) outp( 0xA0, 0x20 );           /* EOI to the slave PIC first, */
   outp( 0x20, 0x20 );                            /* then the master (cascade on IRQ2) */
