@@ -20,19 +20,19 @@ def one(n):
         '-c', f'mount c {d}', '-c', 'c:', '-c', 'COMRADE /COM1', *(['-c', before] if before else []), '-c', game], env=dict(os.environ, SDL_AUDIODRIVER='dummy', HOME=d), stdout=log, stderr=log, start_new_session=True)
     try:
         l.settimeout(60); s, _ = l.accept(); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        fr = P.SerialFramer(); first = last = None; t0 = time.time(); sent = got = 0
+        fr = P.SerialFramer(); first = last = None; t0 = time.time(); sent = got = 0; raw = b''
         while True:
             s.sendall(P.encode_serial(P.Op.PING, sent & 0xFFFF, crc=True)); sent += 1
             s.settimeout(rnd.uniform(0.4, 1.6) * gap)
-            try: fr.feed(s.recv(4096))
+            try: b = s.recv(4096); raw += b; fr.feed(b)
             except socket.timeout: pass
             n = len(fr.frames()); now = time.time()
             if n: got += n; last = now; first = first or now
             if not first:
                 if now - t0 > 60: return 'never answered'
                 continue
-            if now - last > 8: return 'DEAD %.1f s after its first answer (%d answers)' % (last - first, got)
-            if now - first > 35: return 'alive (%d asked, %d answers)' % (sent, got)
+            if now - last > 8: return 'DEAD %.1f s after its first answer (%d answers)%s' % (last - first, got, ' ' + raw[raw.rfind(b'DIAG') + 4:][:10].hex(' ') if b'DIAG' in raw else '')
+            if now - first > float(os.environ.get('SECS', '35')): return 'alive (%d asked, %d answers)' % (sent, got)
     finally:
         os.killpg(vm.pid, 9); vm.wait(); keep = os.environ.get('KEEP'); shutil.rmtree(d, ignore_errors=True)
 def worker():
