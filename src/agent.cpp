@@ -870,6 +870,7 @@ int main( void )
     say( " (%Xh, IRQ %d), %lu baud.\n", base, irq, baud );
     g_serial_on = 1;
     serial_install( base, (uint8_t)irq, divisor );
+    kick_install( base );
   }
   resident_setup( psp );
   if ( !nowin ) {

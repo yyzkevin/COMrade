@@ -7,8 +7,8 @@
    before int29_stub and int28_stub (isr.asm).  A new COMRADE follows the
    current INT 29h / INT 28h vector back to them. */
 #define TSR_SIG      "COMRADE1"
-#define TSR_CTL_VER  6               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows; 5 the card's line;
-                                        6 the network left to Windows (win_blk's last fields) */
+#define TSR_CTL_VER  7               /* 2 adds the link flags + network fields; 3 the link state; 4 Windows; 5 the card's line;
+                                        6 the network left to Windows (win_blk's last fields); 7 the INT 21h hook */
 
 typedef void ( __interrupt __far *TSRVEC )( );
 
@@ -40,6 +40,8 @@ typedef struct {
   /* version 5 */
   uint8_t   nicVec, rsv5;              /* the network card's interrupt vector, once hooked (0: not) */
   TSRVEC    isrNic, oldNic;            /* our hook behind the packet driver's handler */
+  /* version 7 */
+  TSRVEC    isr21, old21;              /* our INT 21h hook (isr.asm: the serial line's second chance), 0: none */
 } tsr_ctl;
 
 /* A version 1 copy is serial-only. */
@@ -99,6 +101,7 @@ extern win_blk_t __far win_blk;
 #endif
 
 #define TSR_NIC_VEC( c )     ( (c)->ver >= 5 && (c)->net ? (c)->nicVec : 0 )
+#define TSR_HAS_21( c )      ( (c)->ver >= 7 && (c)->isr21 )
 #define TSR_HAS_WIN( c )     ( (c)->ver >= 4 && (c)->isr2f )
 /* The resident copy's block for Windows: at the same place in its code segment as in ours
    (version 6 on: the same layout). */
@@ -109,6 +112,9 @@ extern win_blk_t __far win_blk;
    it starts in 386 enhanced mode.  uartBase: the serial link's UART (0: no
    serial link), which the device has Windows leave alone.  Before tsr_publish. */
 void win_install( const char __far *file, unsigned uartBase, unsigned psp );
+
+/* Hook INT 21h for the serial link on this UART.  Before tsr_publish. */
+void kick_install( unsigned uartBase );
 
 /* Fill our control block and link it to the stubs (after every hook is in). */
 void tsr_publish( unsigned psp, uint16_t divisor );

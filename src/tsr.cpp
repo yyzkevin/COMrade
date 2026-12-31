@@ -25,6 +25,9 @@ extern void timer_ctl_fill( tsr_ctl __far *c );             /* serial.cpp */
 extern "C" void __far int2f_stub( void );                   /* isr.asm */
 
 static tsr_ctl g_ctl;
+static TSRVEC  g_old21 = 0;                                  /* 0: INT 21h not hooked */
+extern "C" void __far int21_stub( void );                   /* isr.asm */
+extern "C" void kick_set( unsigned seg, unsigned off, unsigned uartBase );
 static TSRVEC  g_old2f = 0;                                  /* 0: INT 2Fh not hooked */
 
 void win_install( const char __far *file, unsigned uartBase, unsigned psp )
@@ -81,6 +84,13 @@ extern void dos_close( unsigned h );
   parm [bx]                 \
   modify [ax];
 
+void kick_install( unsigned uartBase )
+{
+  g_old21 = _dos_getvect( 0x21 );
+  kick_set( FP_SEG( (void __far *)g_old21 ), FP_OFF( (void __far *)g_old21 ), uartBase );
+  _dos_setvect( 0x21, (TSRVEC)int21_stub );
+}
+
 void tsr_publish( unsigned psp, uint16_t divisor )
 {
   tsr_ctl __far *c = &g_ctl;
@@ -100,6 +110,8 @@ void tsr_publish( unsigned psp, uint16_t divisor )
   } else c->nstat = 0;
   c->isr2f = g_old2f ? (TSRVEC)int2f_stub : (TSRVEC)0;
   c->old2f = g_old2f;
+  c->isr21 = g_old21 ? (TSRVEC)int21_stub : (TSRVEC)0;
+  c->old21 = g_old21;
   tsr_set_ctl( FP_SEG( c ), FP_OFF( c ) );
 }
 
@@ -236,6 +248,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
   if ( ser && !vec_is( uv, c->isrUart ) ) { *vec = uv;   return 1; }
   if ( net && !vec_is( 0x08, c->isr08 ) ) { *vec = 0x08; return 1; }
   if ( TSR_NIC_VEC( c ) && !vec_is( TSR_NIC_VEC( c ), c->isrNic ) ) { *vec = TSR_NIC_VEC( c ); return 1; }
+  if ( TSR_HAS_21( c ) && !vec_is( 0x21, c->isr21 ) ) { *vec = 0x21; return 1; }
   if ( TSR_HAS_WIN( c ) && !vec_is( 0x2F, c->isr2f ) ) { *vec = 0x2F; return 1; }
   if ( !vec_is( 0x28, c->isr28 ) ) { *vec = 0x28; return 1; }
   if ( !vec_is( 0x29, c->isr29 ) ) { *vec = 0x29; return 1; }
@@ -258,6 +271,7 @@ int tsr_unload( tsr_ctl __far *c, uint8_t *vec )
     if ( oU ) _dos_setvect( uv, oU );
   }
   if ( TSR_HAS_WIN( c ) ) _dos_setvect( 0x2F, c->old2f );
+  if ( TSR_HAS_21( c ) ) _dos_setvect( 0x21, c->old21 );
   if ( o28 ) _dos_setvect( 0x28, o28 );
   if ( o29 ) _dos_setvect( 0x29, o29 );
 

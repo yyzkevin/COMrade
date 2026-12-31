@@ -114,6 +114,52 @@ int28_stub_     proc    far
 int28_stub_     endp
 
 ;-----------------------------------------------------------------------
+; INT 21h: not to do anything with DOS, but to be called now and then.  A game
+; that looks for its sound card (Doom and others with DMX) takes over the IRQs
+; one could be on, ours among them, for a moment.  A byte that arrives just
+; then is acknowledged by the game's test handler and never read, so the UART
+; holds its line up, and the PIC, which only sees a line RISE, never calls us
+; again.  So: if a byte is waiting here, take the line down and up again.  If
+; all is well that does no harm (the interrupt was about to come anyway).
+; Not while Windows runs: the port is its device's business then, and there
+; "interrupts off" isn't what it says.
+old21           dd      0
+kick_lsr        dw      0               ; the UART's line status register, 0: no serial link
+        public  int21_stub_
+int21_stub_     proc    far
+        cmp     cs:win_mode, 0
+        jne     k_out
+        push    ax
+        push    dx
+        mov     dx, cs:kick_lsr
+        in      al, dx
+        test    al, 1
+        jz      k_done
+        pushf
+        cli
+        sub     dx, 4                   ; the interrupt enable register
+        in      al, dx
+        mov     ah, al
+        xor     al, al
+        out     dx, al
+        mov     al, ah
+        out     dx, al
+        popf
+k_done: pop     dx
+        pop     ax
+k_out:  jmp     dword ptr cs:old21
+int21_stub_     endp
+
+        public  kick_set_               ; (uint16 seg, uint16 off of the old INT 21h, uint16 the UART's base)
+kick_set_       proc    far
+        mov     word ptr cs:old21, dx
+        mov     word ptr cs:old21+2, ax
+        add     bx, 5
+        mov     cs:kick_lsr, bx
+        ret
+kick_set_       endp
+
+;-----------------------------------------------------------------------
 ; Windows (386 enhanced mode).  COMRADE keeps its link while Windows runs.
 ; When Windows starts it asks every resident program, with INT 2Fh AX=1605h,
 ; for devices to load; we name our own file, whose second half is COMRADE's
