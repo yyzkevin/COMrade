@@ -163,7 +163,11 @@ static void send_error( unsigned reqId, uint8_t code )
    Windows' own, the device's 4096 for what comes in), with room for the
    longest path. */
 #define FILE_RMAX 4096u
-static unsigned file_rmax( void ) { return g_link == LINK_SERIAL ? CHUNK_MAX : FILE_RMAX; }
+#define FILE_TSR  2048u                          /* our own TCP: four of its segments, which its peer acknowledges in pairs */
+static unsigned file_rmax( void )
+{
+  return g_link == LINK_SERIAL ? CHUNK_MAX : NET_WIN( ) ? FILE_RMAX : FILE_TSR;
+}
 static unsigned file_wmax( void )
 {
   unsigned lim;
@@ -172,6 +176,7 @@ static unsigned file_wmax( void )
   if ( !lim ) lim = g_lb[ LINK_SERIAL ].cap;      /* a link begun by a command borrows that one */
   if ( NET_WIN( ) && lim > 4096u ) lim = 4096u;
   lim = ( lim - 300u ) & ~0xFFu;
+  if ( !NET_WIN( ) && lim > FILE_TSR ) lim = FILE_TSR;
   return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
 }
 
