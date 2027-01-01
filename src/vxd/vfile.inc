@@ -48,6 +48,10 @@ R0_READ         equ 0D600h          ;   EBX handle, ECX bytes, EDX position, ESI
 R0_WRITE        equ 0D601h
 R0_CLOSE        equ 0D700h          ;   EBX handle
 R0_SIZE         equ 0D800h          ;   EBX handle: EAX = the file's size
+J_READ          equ 1                ; a job for application time (v0_*)
+J_WRITE         equ 2
+J_CLOSE         equ 3
+J_MAX           equ 4096
 VF_PATH_MAX     equ 259
 VF_RECORD         equ 320             ; room for what a search fills in (a DTA, or the long-name record)
 VF_HASH         equ 4096            ; a file is hashed in pieces of this, at most
@@ -587,11 +591,6 @@ vc_tell endp
 ; floppy with no disk in it asks questions better asked in the VM), and
 ; plain ASCII (the service takes Windows' character set, the request has
 ; DOS's).  Everything else goes the INT 21h way as before.
-
-J_READ          equ 1
-J_WRITE         equ 2
-J_CLOSE         equ 3
-J_MAX           equ 4096
 
 
 ; Carry clear: this request may go to ring 0.  (vf_len is set.)
