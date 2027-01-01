@@ -340,6 +340,13 @@ the serial one loses incoming bytes while Windows is busy with the other (a 1000
 - **`window_wait`'s trigger on more than windows**: the text of a field changing. It is one at a time; a window
   is matched by its title and class only, and the hook's own quick match only when the title is the one the window
   was made with. (Pixels, memory, ports, eight at once and acting by themselves: the triggers of doc/TRIGGERS.md.)
+- **The serial link while another link is busy** (Windows 95, measured on 86Box at 115200): the serial port's
+  interrupt is answered by the resident part in V86 mode, and Windows holds that off while it works in ring 0.
+  With the `/win` link carrying a file transfer at the same time, the UART's 16-byte FIFO overran now and then
+  (14 overruns, 11 requests of 1000 bytes unanswered out of 180; 5 of 180 with the build before the faster
+  transfers, 4 of 180 with this one held to 1 KB chunks). Serial by itself loses nothing: its bytes only come
+  while COMRADE waits for them. The cure is the device taking the port's interrupt in ring 0 and filling the
+  resident part's ring from there; not built. Until then a request lost that way times out at the bridge.
 - **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 
