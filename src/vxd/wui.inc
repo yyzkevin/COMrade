@@ -1425,6 +1425,8 @@ ev_tsr proc near
         mov     ev_dbg, 1                       ; each time, until the stack is gone)
         cmp     ev_pending, 0
         jne     et_go
+        cmp     j_state, 2                      ; (vfile.inc) a file request's answer is ready
+        je      et_go
         call    ww_rep_any                      ; (wwatch.inc) or a watch has something to tell
         jz      et_ret
 et_go:

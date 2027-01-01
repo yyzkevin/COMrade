@@ -73,6 +73,9 @@ static uint8_t far *inDosPtr = (uint8_t far *)0;
    file functions).  Only one outstanding at a time. */
 static const uint8_t *g_pend_p = 0;             /* its payload: it waits where it came in (parse_frames) */
 static uint8_t  g_nohold = 0;                    /* 1: the parse buffer is a borrowed one, nothing may wait in it */
+static uint8_t  g_can_hold = 0;                  /* the request in hand may wait where it is (for the Windows device) */
+static uint8_t  g_pend_dev = 0;                  /* 1: what waits, waits for the Windows device (dev_fetch) */
+static uint8_t  g_pend_drop = 0;                 /* 1: and its link has dropped meanwhile: no answer, no frame */
 static unsigned g_pend_len = 0;
 static unsigned g_pend_req = 0;
 static uint8_t  g_pend_link = LINK_SERIAL;
@@ -445,6 +448,9 @@ static struct {
   uint16_t cap, rop, rlen;
   uint16_t fh;                    /* the device's: a file it keeps open (0 none; handle + 1, ours to close
                                      if Windows goes away; FFFFh one that ends with Windows) */
+  uint16_t hold;                  /* ours: 1 = this request can wait for an answer later */
+  uint16_t later;                 /* the device's: 1 = the answer comes later (Windows 95's file service, at its
+                                     time: vfile.inc); to a fetch: 3 = here it is, 2 = done, run the request again */
 } g_vxd;
 
 static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
@@ -456,7 +462,11 @@ static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
   g_vxd.cap  = OUTBUF_SZ - 8;
   g_vxd.rop  = 0;
   g_vxd.rlen = 0;
-  if ( !vxd_call( &g_vxd ) || !g_vxd.rop || g_vxd.rlen > g_vxd.cap ) return 0;
+  g_vxd.hold = g_can_hold;
+  g_vxd.later = 0;
+  if ( !vxd_call( &g_vxd ) ) return 0;
+  if ( !g_vxd.rop ) return g_vxd.later == 1 && g_can_hold ? 2 : 0;
+  if ( g_vxd.rlen > g_vxd.cap ) return 0;
   send_payload( (uint8_t)g_vxd.rop, reqId, g_vxd.rlen );
   return 1;
 }
@@ -476,6 +486,7 @@ static void win_tx( unsigned n )
 }
 
 static void parse_frames( uint8_t link );
+static void dev_fetch( void );
 
 /* A file kept open between the chunks of a transfer (fileops.cpp here, vfile.inc
    in the Windows device) is closed again: before any other request, when no
@@ -492,8 +503,11 @@ static void files_note( void )
   g_ftick = BIOS_TICKS( );
 }
 
-static void files_release( void )
+/* 2: the device closes its file later, and the request in hand can wait for
+   that (it is run again then: dev_fetch). */
+static int files_release( void )
 {
+  int r = 0;
   fileops_release( );
   if ( g_vxd.fh ) {
     uint16_t fh = g_vxd.fh;
@@ -501,20 +515,27 @@ static void files_release( void )
     g_vxd.plen = 0;
     g_vxd.in   = outbuf;
     g_vxd.out  = outbuf + 6;
-    g_vxd.cap  = 16;
+    g_vxd.cap  = OUTBUF_SZ - 8;
     g_vxd.rop  = 0;
     g_vxd.rlen = 0;
-    if ( ( !vxd_call( &g_vxd ) || !g_vxd.rop ) && fh != 0xFFFFu )
-      fileops_close_handle( fh - 1 );             /* Windows has gone: DOS's handle is still in our table */
-    g_vxd.fh = 0;
+    g_vxd.hold = g_can_hold;
+    g_vxd.later = 0;
+    if ( !vxd_call( &g_vxd ) || !g_vxd.rop ) {
+      if ( fh != 0xFFFFu ) fileops_close_handle( fh - 1 );   /* Windows has gone: DOS's handle is still in our table */
+      g_vxd.fh = 0;
+    } else if ( g_vxd.later == 1 && g_can_hold ) r = 2;
   }
-  g_fkeep = 0;
+  g_fkeep = g_vxd.fh ? 1 : 0;
+  return r;
 }
 
 void files_idle( void )
 {
-  if ( g_fkeep && ( g_fkeep == 2 || BIOS_TICKS( ) - g_ftick > FKEEP_TICKS ) && file_safe_now( ) )
+  if ( g_fkeep && !g_pend_dev && ( g_fkeep == 2 || BIOS_TICKS( ) - g_ftick > FKEEP_TICKS ) && file_safe_now( ) ) {
+    g_can_hold = 0;
     files_release( );
+    if ( g_fkeep ) g_ftick = BIOS_TICKS( );       /* the device was busy: again in a while */
+  }
 }
 
 
@@ -564,6 +585,7 @@ void resident_event( void )
   }
 no_room:
   files_idle( );
+  dev_fetch( );
   g_link = g_evt_link;
   vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
 }
@@ -572,31 +594,37 @@ no_room:
    answers (vxd_pass): files, memory and the Windows requests are its work
    there, and this copy only carries the bytes.  Whatever it leaves alone, and
    everything when there is no device, is answered here. */
-static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+/* 2: the request waits for the Windows device (g_can_hold said it can). */
+static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
+  int r;
   if ( ( op == OP_WIN_TRIG || op == OP_WIN_WATCH ) && plen && p[0] == 0 ) g_evt_link = g_link;   /* arming: its event comes back this way */
-  if ( op == OP_WIN_LINK ) { send_error( reqId, ST_BAD_ARGS ); return; }    /* ours and the device's alone */
+  if ( op == OP_WIN_LINK ) { send_error( reqId, ST_BAD_ARGS ); return 0; }    /* ours and the device's alone */
   if ( op == OP_WIN_NET ) {
     /* The link through Windows' TCP/IP, by a command: the device's to do.
        Not while the network card is ours (a packet driver's link), and
        there is nobody to do it without Windows. */
     uint8_t why = g_net_on && plen && p[0] == 1 ? 2 : 0;
-    if ( !why && vxd_pass( op, reqId, p, plen ) ) return;
+    if ( !why && vxd_pass( op, reqId, p, plen ) == 1 ) return 0;
     memset( outbuf + 6, 0, 16 );
     outbuf[6] = why ? why : 1;
     send_payload( OP_WIN_NET_OK, reqId, 16 );
-    return;
+    return 0;
   }
   if ( g_fkeep ) {
     if ( op != OP_FILE_READ && op != OP_FILE_WRITE ) {
-      if ( file_safe_now( ) ) files_release( );   /* anything else: the transfer is over, or must not find it open */
+      if ( file_safe_now( ) && files_release( ) == 2 ) return 2;   /* anything else: the transfer is over, or must not find it open */
     } else if ( fileops_open( ) && win_blk.vmm ) fileops_release( );   /* Windows started under it */
   }
-  if ( vxd_pass( op, reqId, p, plen ) ) {
-    if ( op == OP_FILE_READ || op == OP_FILE_WRITE ) files_note( );
-    return;
+  r = vxd_pass( op, reqId, p, plen );
+  if ( r ) {
+    if ( r == 1 && ( op == OP_FILE_READ || op == OP_FILE_WRITE ) ) files_note( );
+    return r == 2 ? 2 : 0;
   }
-  if ( g_vxd.fh && ( op == OP_FILE_READ || op == OP_FILE_WRITE ) ) files_release( );   /* the device left it to us */
+  if ( g_vxd.fh && ( op == OP_FILE_READ || op == OP_FILE_WRITE ) ) {   /* the device left it to us */
+    g_can_hold = 0;
+    files_release( );
+  }
   switch ( op ) {
     case OP_PING:       send_hello( reqId );        break;   /* PING -> HELLO probe */
     case OP_SCREEN_GET: emit_screen( reqId );       break;
@@ -629,6 +657,7 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
     case OP_REBOOT:    do_reboot( );               break;   /* never returns */
     default:           send_error( reqId, ST_BAD_ARGS ); break;
   }
+  return 0;
 }
 
 /* The file requests call DOS, here or in the device (which calls it in this
@@ -636,32 +665,94 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
    the INT 28h idle hook. */
 static int dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
-  if ( ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH ) && !file_safe_now( ) )
-    return defer_file( op, reqId, p, plen );
-  handle( op, reqId, p, plen );
+  if ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH ) {
+    if ( !file_safe_now( ) ) return defer_file( op, reqId, p, plen );
+    if ( g_pend_op ) { send_error( reqId, ST_BUSY ); return 0; }   /* one file request at a time */
+  }
+  g_can_hold = !g_pend_op && !g_nohold;
+  if ( handle( op, reqId, p, plen ) == 2 ) {      /* it waits for the Windows device, where it is */
+    g_pend_p   = p;
+    g_pend_len = plen;
+    g_pend_req = reqId;
+    g_pend_link = g_link;
+    g_pend_dev = 1;
+    g_pend_op  = op;
+    return 1;
+  }
   return 0;
 }
 
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a file
    op was deferred.  DOS is waiting on console input here, so the file functions
    are safe to call. */
+/* What waited is done: its frame, the first in its link's buffer, goes. */
+static void pend_done( void )
+{
+  linkbuf *lb = &g_lb[ g_pend_link ];
+  unsigned fl = 8 + g_pend_len;
+  uint8_t link = g_pend_link;
+  if ( !g_pend_drop ) {
+    if ( lb->len >= fl ) {
+      lb->len -= fl;
+      if ( lb->len ) _fmemmove( lb->buf, lb->buf + fl, lb->len );
+    } else lb->len = 0;
+  }
+  g_pend_dev = 0;
+  g_pend_drop = 0;
+  g_pend_op = 0;
+  parse_frames( link );                           /* what came in behind it */
+}
+
+/* The Windows device said "later" to what waits: ask whether it is done.  It
+   calls us when it is (resident_event); we also ask whenever we come by. */
+static void dev_fetch( void )
+{
+  if ( !g_pend_dev ) return;
+  g_vxd.op   = OP_FILE_READ;                      /* with a payload of one byte: the answer, if there is one */
+  g_vxd.plen = 1;
+  g_vxd.in   = outbuf;
+  g_vxd.out  = outbuf + 6;
+  g_vxd.cap  = OUTBUF_SZ - 8;
+  g_vxd.rop  = 0;
+  g_vxd.rlen = 0;
+  g_vxd.hold = 0;
+  g_vxd.later = 0;
+  if ( !vxd_call( &g_vxd ) ) {                    /* Windows has gone, and the answer with it */
+    g_vxd.fh = 0;
+    pend_done( );
+    return;
+  }
+  if ( !g_vxd.rop ) return;                       /* not yet */
+  if ( g_vxd.later == 3 ) {
+    g_link = g_pend_link;
+    if ( !g_pend_drop ) send_payload( (uint8_t)( g_pend_op | 0x80 ), g_pend_req, g_vxd.rlen );
+    files_note( );
+    pend_done( );
+  } else {                                        /* its file is closed: now the request itself */
+    files_note( );
+    g_pend_dev = 0;
+    if ( !g_pend_drop ) {
+      g_link = g_pend_link;
+      g_can_hold = 1;
+      if ( handle( g_pend_op, g_pend_req, g_pend_p, g_pend_len ) == 2 ) { g_pend_dev = 1; return; }
+    }
+    pend_done( );
+  }
+}
+
+/* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a
+   file request waits: DOS is waiting on console input here, so the file
+   functions can be called. */
 void resident_idle( void )
 {
   uint8_t op = g_pend_op;
   files_idle( );
   if ( !op ) return;
-  {
-    linkbuf *lb = &g_lb[ g_pend_link ];
-    unsigned fl = 8 + g_pend_len;                 /* the frame it is in, first in the link's buffer */
-    g_link = g_pend_link;
-    handle( op, g_pend_req, g_pend_p, g_pend_len );
-    if ( lb->len >= fl ) {
-      lb->len -= fl;
-      if ( lb->len ) _fmemmove( lb->buf, lb->buf + fl, lb->len );
-    } else lb->len = 0;
-    g_pend_op = 0;
-    parse_frames( g_pend_link );                  /* what came in behind it */
-  }
+  if ( g_pend_dev ) { dev_fetch( ); return; }
+  g_link = g_pend_link;
+  g_can_hold = 1;
+  if ( handle( op, g_pend_req, g_pend_p, g_pend_len ) == 2 ) { g_pend_dev = 1; return; }
+  pend_done( );
 }
 
 /* ---------------------------------------------------------- frame parse */
@@ -722,7 +813,10 @@ void link_feed( uint8_t link, const uint8_t __far *p, unsigned n )
 void link_reset( uint8_t link )
 {
   if ( g_fkeep ) g_fkeep = 2;                     /* whoever was reading or writing is gone */
-  if ( HELD( link ) ) g_pend_op = 0;              /* and so is who asked for what waits */
+  if ( HELD( link ) ) {                           /* and so is who asked for what waits */
+    if ( g_pend_dev ) g_pend_drop = 1;            /* (the device still has it: fetched, then forgotten) */
+    else g_pend_op = 0;
+  }
   g_lb[ link ].len = 0;
 }
 
@@ -770,6 +864,7 @@ static void serial_service( void )
 void core_service( void )
 {
   files_idle( );
+  dev_fetch( );
   for ( ;; ) {
     if ( g_serial_on ) serial_service( );
     if ( g_net_on ) net_poll( );
