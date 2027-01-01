@@ -135,8 +135,6 @@ def _label(form: dict, f: dict) -> str:
     """What stands before the field on its line; the relay's own idea of a label (a list's heading, say) when nothing does.
     A prompt marks a changed value with "Library . . . . > ": the mark is no label."""
     all_rows = form.get("text") or []
-    if f["row"] == form.get("rows") and f["col"] == 2 and f["length"] >= 77:
-        return "System request"                 # the line {SysReq} opens
     if 0 < f["row"] <= len(all_rows):
         left = max((g["col"] + g["length"] - 1 for g in form["fields"] if g["row"] == f["row"] and g["col"] < f["col"]), default=0)
         s = re.sub(r"(\s*\.){2,}", "  ", str(all_rows[f["row"] - 1])[left:f["col"] - 1])

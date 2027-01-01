@@ -80,7 +80,7 @@ def test_a_changed_value_keeps_its_label():
                                              "      QDB       one", "      QDB2      two"] + [""] * 18,
             "fields": [{"n": n, "row": r, "col": c, "length": w, "label": label, "value": v} for n, (r, c, w, label, v) in enumerate([
                 (3, 25, 10, "Type choices, press Enter", "1BAD"), (4, 25, 5, "Library", "*NO"), (5, 2, 1, "Opt", ""), (6, 2, 1, "Opt", ""),
-                (24, 2, 79, "F3=Exit", "")], 1)]}
+                (24, 2, 79, "System request", "")], 1)]}
     assert [f["label"] for f in t.fields(form)] == ["Library", "Library type", "Opt", "Opt#2", "System request"]
     assert t.find(form, "Library")["n"] == 1 and t.find(form, "library type . . :")["n"] == 2
     assert t.find(form, "qdb")["n"] == 3 and t.find(form, "QDB2")["n"] == 4
