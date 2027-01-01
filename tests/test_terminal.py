@@ -151,6 +151,9 @@ async def test_system_request_and_power_down(relay):
     assert "no session with the system" in out and "Keyboard: no session: the system is off" in out
     out = await scr(text="A", seconds=3)
     assert "no session" in out and "Not sent: the text" in out
+    relay.session, relay.locked, relay.text = True, True, [""] * 23 + ["- System not available - varied off"]
+    assert "There is no session" in await scr(until="settle")         # (the console's own line says it too)
+    relay.session = False
     st = await server.status()
     assert st["health"]["routes"]["terminal"]["state"] == "none" and st["screen"]["session"] is False
 

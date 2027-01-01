@@ -110,8 +110,10 @@ def rows(form: dict) -> list[str]:
 
 
 def keyboard(form: dict) -> str:
-    """ready, error (an operator error: Reset), busy (the host is working) or off (no session with a host)."""
-    return ("off" if not form.get("session", True) else "error" if form.get("error") else
+    """ready, error (an operator error: Reset), busy (the host is working) or off (no session with a host: the relay says so,
+    or the console does, on an otherwise blank screen)."""
+    away = form.get("locked") and sum(map(bool, rows(form))) == 1 and re.search(r"(?m)^.{0,3}System not available", "\n".join(rows(form)))
+    return ("off" if not form.get("session", True) or away else "error" if form.get("error") else
             "busy" if form.get("locked") else "ready")
 
 
@@ -119,7 +121,7 @@ def says(form: dict) -> str:
     return {"ready": "unlocked",
             "error": f"LOCKED by an operator error: {form.get('error')}. {{Reset}} unlocks it",
             "busy": "LOCKED: the system is working, or isn't taking input now",
-            "off": "no session: the system is off, or still starting"}[keyboard(form)]
+            "off": "no session: the system is off, going down or still starting"}[keyboard(form)]
 
 
 def _clean(label) -> str:
@@ -253,6 +255,7 @@ class Work:
         self.before: dict = {}          # the form when the last key went to the host
         self.asked: str | None = None   # that key
         self.at = self.since = time.monotonic()
+        self.away = 0.0                 # since when there has been no session
         self.notes: list[str] = []
 
     async def look(self) -> dict:
@@ -260,6 +263,7 @@ class Work:
         if new.get("seq") != self.form.get("seq") or new.get("text") != self.form.get("text"):
             self.since = time.monotonic()
         self.form = new
+        self.away = (self.away or time.monotonic()) if keyboard(new) == "off" else 0.0
         return new
 
     async def _pause(self) -> None:
@@ -290,8 +294,9 @@ class Work:
                 return
             if how == "error":
                 raise _Stop(f"The terminal shows an operator error: {self.form['error']}. {{Reset}} unlocks the keyboard")
-            if how == "off" and time.monotonic() - self.since >= 2:
-                raise _Stop("There is no session with the system (it is off, or still starting)")
+            if how == "off" and time.monotonic() - self.away >= 3:
+                raise _Stop("There is no session with the system (it is off, going down or still starting). To wait for its start: "
+                            "until=\"Sign On\", seconds=600")
             if time.monotonic() >= until:
                 raise _Stop("The keyboard is still locked: the system is still working, or this screen takes no input. Wait on with "
                             "until='settle', or interrupt it with {SysReq} or {Attn}")
