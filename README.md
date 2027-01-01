@@ -25,7 +25,7 @@ The hard part is doing it **reliably while another program owns the machine**. C
 - **Live screen snapshots.** B800 text-mode reads — chars, per-cell attributes, and cursor — for TUIs/editors and driving text menus.
 - **Be the keyboard.** Inject keystrokes two ways: into the **BIOS type-ahead buffer** (DOS / `INT 16h` programs), or as raw **make/break scancodes through the 8042 controller** — a real `INT 9`, so it also reaches games and full-screen apps that read the hardware directly. `key_down`/`key_up` hold and release keys. Or `run_command` to type-run-and-collect-output in one call.
 - **Out-of-band filesystem.** Read, write, list, stat, and change attributes of files — directly via DOS calls, no console or keystrokes involved. Files can also stream **disk-to-disk** between the box and the bridge host (`file_read dest_path` / `file_write src_path`) without ever entering the model's context — verified end-to-end with a whole-file CRC-32 and retried on mismatch.
-- **See and drive it from outside.** A machine can also have a *screen channel*: its picture, keyboard and mouse through 86Box's or QEMU's control socket, an X window (DOSBox-X), or any program that speaks a small socket protocol. It works in BIOS setup, Windows and games, with or without the agent. The `screen` tool types, waits for a text, a change or stillness, and gives the screen back in one step. See **[doc/SCREEN.md](doc/SCREEN.md)**.
+- **See and drive it from outside.** A machine can also have a *screen channel*: its picture, keyboard and mouse through 86Box's or QEMU's control socket, an X window (DOSBox-X), or any program that speaks a small socket protocol. It works in BIOS setup, Windows and games, with or without the agent. The `screen` tool types, waits for a text, a change or stillness, and gives the screen back in one step. An IBM AS/400 or System/38 is worked the same way at its 5250 terminal: fields filled in by their labels, and waiting for the system's answer instead of guessing. See **[doc/SCREEN.md](doc/SCREEN.md)**.
 - **Stays with you into Windows.** COMRADE keeps its link while Windows runs. In 386 enhanced mode (Windows 3.1 and Windows 95 by design; so far run on 3.1 in emulators only) Windows loads COMRADE's own device from the same EXE, and the resident part becomes the pipe: the device answers from inside Windows by making Windows' own calls, the screen through GDI, the mouse through `mouse_event`, files and memory through Windows, with nothing installed there. See **[doc/WINDOWS.md](doc/WINDOWS.md)**.
 - **Direct hardware access.** Read/write any real-mode memory address and `IN`/`OUT` any I/O port — a `DEBUG`-style poke tool for chipset/driver bring-up.
 - **Versioned, and updates itself over the wire.** Every build stamps a version into the binary (reported in HELLO); `check_update` tells you whether the agent on the box matches the `COMRADE.EXE` on your host, and `update_agent` pushes a new one — backing up the old, verifying the write, and rebooting into it while the bridge auto-reconnects.
@@ -44,42 +44,42 @@ io_in(0x21)                   → 0xA8   (master PIC interrupt mask)
 
 ## The tools
 
-What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 95 with COMRADE loaded before Windows (its driver answers inside Windows), and Windows NT 4 / 2000 / XP with the NT agent ([doc/NT.md](doc/NT.md)). "bridge" is the host's side and does not depend on the machine.
+What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 95 with COMRADE loaded before Windows (its driver answers inside Windows), and Windows NT 4 / 2000 / XP with the NT agent ([doc/NT.md](doc/NT.md)). IBM midrange systems (AS/400, System/38) at their 5250 terminal have a column too. "bridge" is the host's side and does not depend on the machine.
 
-| | Tool | Does | DOS | Win 3.1 | Win 95 | NT / 2000 / XP |
-|---|---|---|---|---|---|---|
-| **Observe** | `status` | connection + machine info, which Windows and which COMRADE build, round-trip ping | yes | yes | yes | yes |
-|  | `screen_read` | current 80×25 text screen + cursor + attributes (B800 snapshot) | yes | DOS boxes¹ | DOS boxes¹ | its shell² |
-|  | `console_read` | lossless output stream, pulled incrementally by sequence number | yes | DOS boxes¹ | DOS boxes¹ | its shell² |
-| **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) | yes | yes | yes | yes |
-|  | `key_down` / `key_up` | hold / release a key (hardware) — for games | yes | yes | yes | yes |
-|  | `run_command` | type a command, run it, return its output once idle | yes | DOS boxes¹ | DOS boxes¹ | its shell² |
-| **Screen** | `screen` | type or press keys, wait for a text / a change / stillness, get the screen back (text or picture) in one step | yes | yes | yes | yes |
-|  | `screenshot`, `mouse_move`, `mouse_click` | the picture and the mouse: through COMRADE inside Windows, or through the machine's screen channel | screen channel³ | yes | yes | yes |
-|  | `screen_attach` / `screen_detach` | give a machine a screen channel (`86box:`, `qemu:`, `x11:`, `screen:`) or take it away | any⁴ | any⁴ | any⁴ | any⁴ |
-| **Windows** | `windows_list` / `window_controls` | the open windows, and a window's buttons, labels and fields with their text and place, asked of Windows itself | – | yes | yes | yes |
-|  | `window_wait` | wait on the machine for a window to come or go, or a control to be there; the machine says so itself | – | yes | yes | yes |
-|  | `script_run` | a list of steps (keys, click a control by name, fill a field, wait, branch) run in one go, one report back — [doc/SCRIPTS.md](doc/SCRIPTS.md) | – | yes | yes | yes |
-|  | `triggers_arm` / `triggers_list` / `triggers_disarm` | up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) | – | yes | yes | yes |
-|  | `windows_network` | start, stop or see the network link made through Windows' own TCP/IP (`/win`) — [doc/NETWORK.md](doc/NETWORK.md) | – | with a Winsock⁵ | yes | yes⁶ |
-| **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) | yes | yes | yes, long names | yes, long names |
-|  | `dir_list` | directory listing — names, sizes, attributes, timestamps | yes | yes | yes, long names | yes, long names |
-|  | `file_stat` / `file_hash` | stat a single file/dir; a file's CRC-32, worked out on the machine | yes | yes | yes | yes |
-|  | `file_setattr` | set/clear hidden, system, read-only, archive | yes | yes | yes | yes |
-| **Hardware** | `mem_read` / `mem_write` / `mem_dump` | memory: real-mode (IVT, BIOS, video, ROM, RAM) in DOS; above 1 MB a linear address in Windows | first MB | yes | yes⁷ | yes, by the driver |
-|  | `mem_find` | find text, bytes (with `??`) or a small regular expression in memory; in Windows the machine searches itself and only the places come back | first MB, read over the link | yes | yes⁷ | yes⁸ |
-|  | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) | yes | yes | yes | yes, by the driver |
-| **Maintain** | `check_update` | is the box's agent up to date vs the host's copy? | yes | yes | yes | yes |
-|  | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) | yes | from DOS⁹ | from DOS⁹ | its own way⁹ |
-|  | `reboot` | restart the box | yes | yes | yes | yes |
-| **Windows NT** | `nt_status` | who is on the line: the service, or the kernel driver alone (Windows still starting, or stopped: a blue screen with its code, parameters and the driver they point into) — [doc/NT.md](doc/NT.md) | – | – | – | yes |
-|  | `nt_drivers` | what the kernel has loaded, in its order: where Windows' start has got to | – | – | – | yes |
-|  | `nt_registry` | read and change the registry through the kernel driver, also before Windows is up (turn a driver off) | – | – | – | yes |
-|  | `nt_hold` | hold Windows at the very beginning of its start, let it go on from a hold or a stop | – | – | – | yes |
-| **Machines** | `machines_list` | every box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link); each link's health | bridge | bridge | bridge | bridge |
-|  | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT`, `serial:DEVICE[@BAUD]`, a screen like `86box:SOCKET`, or several joined with `+`) or let one go | bridge | bridge | bridge | bridge |
-|  | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port | yes | – | – | – |
-| **Link** | `link_status` / `link_toggle` / `link_release` | does THIS session own a machine's link, take it, let it go | bridge | bridge | bridge | bridge |
+| | Tool | Does | DOS | Win 3.1 | Win 95 | NT / 2000 / XP | Midrange¹⁰ |
+|---|---|---|---|---|---|---|---|
+| **Observe** | `status` | connection + machine info, which Windows and which COMRADE build, round-trip ping | yes | yes | yes | yes | yes, its terminal's |
+|  | `screen_read` | current 80×25 text screen + cursor + attributes (B800 snapshot) | yes | DOS boxes¹ | DOS boxes¹ | its shell² | yes, with its fields |
+|  | `console_read` | lossless output stream, pulled incrementally by sequence number | yes | DOS boxes¹ | DOS boxes¹ | its shell² | – |
+| **Drive** | `keys_send` | inject keystrokes — `method='bios'` (type-ahead buffer) or `'hardware'` (8042 / real `INT 9`, reaches games) | yes | yes | yes | yes | yes, its own keys |
+|  | `key_down` / `key_up` | hold / release a key (hardware) — for games | yes | yes | yes | yes | – |
+|  | `run_command` | type a command, run it, return its output once idle | yes | DOS boxes¹ | DOS boxes¹ | its shell² | – |
+| **Screen** | `screen` | type or press keys, wait for a text / a change / stillness, get the screen back (text or picture) in one step | yes | yes | yes | yes | yes, and fills in fields |
+|  | `screenshot`, `mouse_move`, `mouse_click` | the picture and the mouse: through COMRADE inside Windows, or through the machine's screen channel | screen channel³ | yes | yes | yes | the picture |
+|  | `screen_attach` / `screen_detach` | give a machine a screen channel (`86box:`, `qemu:`, `x11:`, `screen:`) or take it away | any⁴ | any⁴ | any⁴ | any⁴ | any⁴ |
+| **Windows** | `windows_list` / `window_controls` | the open windows, and a window's buttons, labels and fields with their text and place, asked of Windows itself | – | yes | yes | yes | – |
+|  | `window_wait` | wait on the machine for a window to come or go, or a control to be there; the machine says so itself | – | yes | yes | yes | – |
+|  | `script_run` | a list of steps (keys, click a control by name, fill a field, wait, branch) run in one go, one report back — [doc/SCRIPTS.md](doc/SCRIPTS.md) | – | yes | yes | yes | – |
+|  | `triggers_arm` / `triggers_list` / `triggers_disarm` | up to eight triggers the machine watches for by itself (a part of the screen changing or showing a colour, a window, memory, a port) and acts on within milliseconds (waits, clicks, keys), then reports — [doc/TRIGGERS.md](doc/TRIGGERS.md) | – | yes | yes | yes | – |
+|  | `windows_network` | start, stop or see the network link made through Windows' own TCP/IP (`/win`) — [doc/NETWORK.md](doc/NETWORK.md) | – | with a Winsock⁵ | yes | yes⁶ | – |
+| **Files** | `file_read` / `file_write` | read/write file contents (text/base64), or stream disk↔disk via `dest_path`/`src_path` (CRC-32 verified, no model context) | yes | yes | yes, long names | yes, long names | – |
+|  | `dir_list` | directory listing — names, sizes, attributes, timestamps | yes | yes | yes, long names | yes, long names | – |
+|  | `file_stat` / `file_hash` | stat a single file/dir; a file's CRC-32, worked out on the machine | yes | yes | yes | yes | – |
+|  | `file_setattr` | set/clear hidden, system, read-only, archive | yes | yes | yes | yes | – |
+| **Hardware** | `mem_read` / `mem_write` / `mem_dump` | memory: real-mode (IVT, BIOS, video, ROM, RAM) in DOS; above 1 MB a linear address in Windows | first MB | yes | yes⁷ | yes, by the driver | – |
+|  | `mem_find` | find text, bytes (with `??`) or a small regular expression in memory; in Windows the machine searches itself and only the places come back | first MB, read over the link | yes | yes⁷ | yes⁸ | – |
+|  | `io_in` / `io_out` | byte/word port I/O (`IN`/`OUT`) | yes | yes | yes | yes, by the driver | – |
+| **Maintain** | `check_update` | is the box's agent up to date vs the host's copy? | yes | yes | yes | yes | – |
+|  | `update_agent` | push a new `COMRADE.EXE` and reboot into it (backup + verify) | yes | from DOS⁹ | from DOS⁹ | its own way⁹ | – |
+|  | `reboot` | restart the box | yes | yes | yes | yes | – |
+| **Windows NT** | `nt_status` | who is on the line: the service, or the kernel driver alone (Windows still starting, or stopped: a blue screen with its code, parameters and the driver they point into) — [doc/NT.md](doc/NT.md) | – | – | – | yes | – |
+|  | `nt_drivers` | what the kernel has loaded, in its order: where Windows' start has got to | – | – | – | yes | – |
+|  | `nt_registry` | read and change the registry through the kernel driver, also before Windows is up (turn a driver off) | – | – | – | yes | – |
+|  | `nt_hold` | hold Windows at the very beginning of its start, let it go on from a hold or a stop | – | – | – | yes | – |
+| **Machines** | `machines_list` | every box this bridge talks to, and whether each has COMRADE running, a bare DOS prompt, nothing yet, or is parked (another session owns its link); each link's health | bridge | bridge | bridge | bridge | bridge |
+|  | `machine_add` / `machine_remove` | connect to another box (`tcp:HOST:PORT`, `serial:DEVICE[@BAUD]`, a screen like `86box:SOCKET`, or several joined with `+`) or let one go | bridge | bridge | bridge | bridge | bridge |
+|  | `bootstrap_agent` | install and start COMRADE.EXE on a box that only has `CTTY COM1` on its serial port | yes | – | – | – | – |
+| **Link** | `link_status` / `link_toggle` / `link_release` | does THIS session own a machine's link, take it, let it go | bridge | bridge | bridge | bridge | bridge |
 
 ¹ The text tools are DOS's: inside Windows they see a DOS box that is in front, not Windows programs (use the Windows tools and `screenshot`).
 ² On NT they talk to the agent's own command shell (`cmd.exe`, no window), not to the desktop.
@@ -90,6 +90,7 @@ What each tool works on: plain DOS, Windows 3.1 (386 enhanced mode) and Windows 
 ⁷ On Windows 95 the addresses 0x00400000–0x7FFFFFFF are whichever 32-bit program is running at that instant.
 ⁸ On NT the system's half of the address space (0x80000000 and up: the kernel, drivers, pools, the file cache); a program's own memory is not searched there.
 ⁹ Inside Windows the running file is not replaced under it: copy the new file on, then restart properly; NT replaces itself by rename and restart.
+¹⁰ An IBM midrange system (AS/400, System/38) has no COMRADE agent: it is worked at its 5250 terminal, through a relay that offers it (`screen:SOCKET`, [doc/SCREEN.md](doc/SCREEN.md)). Files go over FTP or on a tape.
 
 Every tool takes an optional `machine`. With a single machine you can leave it out.
 

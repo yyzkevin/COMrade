@@ -17,7 +17,7 @@ The screen channel needs nothing on the machine. A machine can have it alone.
 | `qemu:SOCKET` | QEMU with `-qmp unix:/PATH,server=on,wait=off` | picture | yes, yes | by distance; to a pixel with `-device usb-tablet` |
 | | QEMU with `-monitor unix:/PATH,server=on,wait=off` | picture | yes, no | no |
 | `x11:DISPLAY/WINDOW NAME` | a window on an X display, e.g. `x11::1/dosbox` for DOSBox-X; without a name, the whole display | picture | yes, yes | to a pixel, by distance |
-| `screen:SOCKET` | any program that speaks the protocol below | as it says | as it says | as it says |
+| `screen:SOCKET` | any program that speaks the protocol below; the 5250 terminal of an IBM midrange system when it offers `fields` | as it says | as it says | as it says |
 
 `SOCKET` is a path or `HOST:PORT`. Join the screen to a machine's other endpoints with `+`:
 
@@ -72,6 +72,35 @@ How it waits, the same for every kind of screen:
 - A screen that is away for a moment (a restart) is looked at again.
 - On a picture, words are found by OCR: wait for whole words of three letters or more, not for `C:\>`.
 
+### A 5250 terminal (IBM midrange systems: AS/400, System/38)
+
+A machine whose channel offers `fields` is worked at its terminal, and shows as `mode: terminal`, `kind: midrange` in `machines_list` and
+`status`, with the health of the terminal's session. There is no COMRADE agent for such a system: files go over FTP or on a tape, and
+the tools that need an agent say so. `screen` then does this:
+
+```
+screen(fill={"User": "ME", "Password": "..."}, keys="{Enter}")                sign on
+screen(fill={"command": "CRTLIB"}, keys="{F4}")                               a command's prompt
+screen(fill={"Library": "TEST", "Library type": "*TEST"}, keys="{Enter}")     fill it in by label
+screen(fill={"command": "DSPLIB QGPL"}, keys="{Enter}", pages=10)             a list, read to its bottom (at most 10 pages)
+screen(fill={"QPRINT": "5"}, keys="{Enter}")                                  option 5 on the line of a list that says QPRINT
+screen(at="Library type", keys="{F4}")                                        the cursor first, for a key that depends on it
+```
+
+- **The answer** is the exact text (never OCR), the cursor, whether the keyboard is locked and why, and every input field: number, label,
+  row/column, length, value. A hidden field (a password) is marked and its value is never shown. `screen_read` gives the same as JSON.
+- **`fill`** clears each field and types the value, then `text` and `keys` follow. A field is named by its number, its label (the whole, its
+  beginning or a part; `Library#2` is the second with that label; `command` is the command line), or the text on its line in a list. When a
+  name fits none or several, or a value is too long, nothing is typed and the answer lists the fields.
+- **Keys**: `{Enter}` `{F1}`..`{F24}` (also `{Shift+F1}` = `{F13}`) `{PageUp}` `{PageDown}` `{FieldExit}` `{Field+}` `{Field-}` `{Reset}`
+  `{Attn}` `{SysReq}` `{Help}` `{Home}` `{Tab}` `{Backtab}` `{Dup}` `{Clear}` `{Print}` `{EraseInput}` `{Insert}` `{Delete}` `{Backspace}` and the
+  arrows. No Esc, Ctrl or Alt.
+- **Waiting**: a key that hands the screen to the system locks the keyboard until the system has answered. "Settled" is that: unlocked again on
+  what came (60 s by default). Keys after such a key wait for it by themselves. Waiting for words ends early once the keyboard is
+  unlocked and they aren't there, because then the system waits for the user.
+- **A refusal** (a letter in a number, typing outside a field) ends the step: the answer says why, what wasn't sent, and shows the screen.
+  `{Reset}` unlocks; `fill` does that by itself.
+
 One session drives a machine at a time (see "One box, many sessions" in the README). The lock is the agent link's, or the screen's on
 a machine without one. Parking closes the screen channel too.
 
@@ -83,7 +112,7 @@ A refusal is `{"id": n, "ok": false, "error": "a sentence"}`.
 
 | Request | Answer, besides `id` and `"ok": true` |
 |---|---|
-| `{"op": "hello", "version": 1}` (always first) | `name`, `version`: 1, `can`: any of `picture` `text` `keys` `hold` `mouse` `mouse-relative` `fast` |
+| `{"op": "hello", "version": 1}` (always first) | `name`, `version`: 1, `can`: any of `picture` `text` `keys` `hold` `mouse` `mouse-relative` `fast` `fields` |
 | `{"op": "picture"}` | `png`: the screen now, base64 |
 | `{"op": "text"}` | `lines`: its rows, or `null` when it isn't in a text mode |
 | `{"op": "keys", "strokes": [["shift","a"], ["enter"]]}` | once they are typed (at most 50 strokes a request) |
@@ -98,6 +127,27 @@ login: keep it where only the bridge's user can reach it.
 A stroke is the keys held together, in the order they go down; let them go in reverse. Keys are the unshifted characters of a US
 keyboard (``a``-``z`` ``0``-``9`` ``- = [ ] \ ; ' ` , . /``) and `enter esc tab space backspace up down left right home end pgup pgdn ins
 del caps numlock scrolllock printscreen pause menu f1`-`f12 ctrl alt shift win rctrl ralt rshift`.
+
+### Terminals with fields
+
+A program that has `fields` in its `can` is a 5250 terminal and answers these too. Version 1 stays version 1: what `can` doesn't say isn't asked, so
+a program from before this, and a COMrade from before it, work as they did. All of it counts from 1.
+
+| Request | Answer, besides `id` and `"ok": true` |
+|---|---|
+| `{"op": "hello", ...}` | as above, and if it likes `system`: what it is the terminal of, in words ("IBM 9402 A02") |
+| `{"op": "screen"}` | `screen`: the object below |
+| `{"op": "cursor", "row": 5, "col": 37}` | |
+| `{"op": "type", "text": "DSPLIB"}` | typed at the cursor as the terminal does it |
+| `{"op": "fill", "fields": [{"field": 2, "value": "*TEST"}]}` | each field cleared, then filled; all or none |
+| `{"op": "key5250", "key": "enter"}` | pressed, and the keyboard locked if it is one the host answers |
+
+`screen` holds `seq` (another number at each change), `rows`, `cols`, `text` (the rows), `cursor` [row, col], `fields` (the input fields only: `n`,
+`row`, `col`, `length`, `label`, `value`, `hidden`, `numeric`), `locked`, `error` (an operator error in words, or null), `insert` and `session` (false: no host).
+A hidden field's `value` is null and its place in `text` blank. `attrs` (runs of `[length, colour, flags]` for each row) and `sysreq` (the system
+request line's `{"text"}` while it is open) may be there. What the terminal refuses is a refusal with its reason as the sentence. Keys are named
+`enter f1`..`f24 pageup pagedown fieldexit fieldplus fieldminus reset attn sysreq help home tab backtab dup clear print eraseinput insert delete
+backspace up down left right newline`.
 
 ## Writing a driver
 
@@ -137,6 +187,9 @@ an IP KVM:
   came of it) on the class, or on the object in `open()`.
 - **Extra packages.** Import them inside the methods that need them, add an extra in `pyproject.toml`, and raise `ScreenError` with
   what to install.
+
+- **A terminal with a form on it.** Say `fields` in `can` and give `form()`, `fill()`, `cursor()`, `type()` and `press()` (base.py); the rest is
+  done once in `terminal.py`.
 
 Test it against a stand-in for the device, as `tests/test_screens.py` does for each driver there is; `tests/test_screens_real.py` holds the tries on
 real emulators.
