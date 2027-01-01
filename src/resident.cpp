@@ -71,7 +71,8 @@ static uint8_t far *inDosPtr = (uint8_t far *)0;
 /* A file op that arrived while DOS was busy: deferred to the INT 28h idle hook
    (DOS issues INT 28h while waiting on console input -- a safe window for the
    file functions).  Only one outstanding at a time. */
-static uint8_t  g_pend_buf[ 1300 ];
+static const uint8_t *g_pend_p = 0;             /* its payload: it waits where it came in (parse_frames) */
+static uint8_t  g_nohold = 0;                    /* 1: the parse buffer is a borrowed one, nothing may wait in it */
 static unsigned g_pend_len = 0;
 static unsigned g_pend_req = 0;
 static uint8_t  g_pend_link = LINK_SERIAL;
@@ -154,8 +155,25 @@ static void send_error( unsigned reqId, uint8_t code )
   send_payload( OP_ERROR, reqId, 3 );
 }
 
-static unsigned file_rmax( void ) { return CHUNK_MAX; }
-static unsigned file_wmax( void ) { return CHUNK_MAX; }
+/* The most a FILE_READ may ask for and a FILE_WRITE may carry, on the link
+   the request came over.  The serial line stays at CHUNK_MAX: it is the wire
+   that is slow there, not the number of requests, and a short frame is the
+   cheaper one to lose.  The network takes what the buffers hold: an answer
+   must fit outbuf, a request the link's parse buffer (and, when the link is
+   Windows' own, the device's 4096 for what comes in), with room for the
+   longest path. */
+#define FILE_RMAX 4096u
+static unsigned file_rmax( void ) { return g_link == LINK_SERIAL ? CHUNK_MAX : FILE_RMAX; }
+static unsigned file_wmax( void )
+{
+  unsigned lim;
+  if ( g_link == LINK_SERIAL ) return CHUNK_MAX;
+  lim = g_lb[ LINK_NET ].cap;
+  if ( !lim ) lim = g_lb[ LINK_SERIAL ].cap;      /* a link begun by a command borrows that one */
+  if ( NET_WIN( ) && lim > 4096u ) lim = 4096u;
+  lim = ( lim - 300u ) & ~0xFFu;
+  return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
+}
 
 static void send_hello( unsigned reqId )
 {
@@ -246,7 +264,7 @@ static void emit_file_read( unsigned reqId, const uint8_t *p, unsigned plen )
   uint32_t total;
   uint8_t  st;
   unsigned n;
-  if ( maxlen > CHUNK_MAX ) maxlen = CHUNK_MAX;
+  if ( maxlen > FILE_RMAX ) maxlen = FILE_RMAX;
   copy_path( p + 2, pl, path, sizeof( path ) );
   /* (a flags byte may follow the length: RF_KEEP, more chunks follow) */
   n = fileops_read( path, offset, maxlen, pay + 11, &total, &st,
@@ -392,16 +410,21 @@ static int file_safe_now( void )
   return ( inDosPtr != (uint8_t far *)0 ) ? ( *inDosPtr == 0 ) : 0;
 }
 
-/* DOS is busy now -- stash the file request for the INT 28h idle hook. */
-static void defer_file( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+/* DOS is busy now: the file request waits for the INT 28h idle hook, in the
+   parse buffer where it came in (parse_frames stops at it and leaves it
+   there; nothing more is parsed on that link till it is done).  1 if it
+   waits. */
+static int defer_file( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
-  if ( g_pend_op || plen > sizeof( g_pend_buf ) ) { send_error( reqId, ST_BUSY ); return; }
-  memcpy( g_pend_buf, p, plen );
+  if ( g_pend_op || g_nohold ) { send_error( reqId, ST_BUSY ); return 0; }
+  g_pend_p   = p;
   g_pend_len = plen;
   g_pend_req = reqId;
   g_pend_link = g_link;
   g_pend_op  = op;                               /* set last: arms the idle hook */
+  return 1;
 }
+#define HELD( link ) ( g_pend_op && g_pend_link == ( link ) )
 
 /* Pass a request down to COMRADE's Windows device, if Windows runs and loaded
    it (isr.asm).  It writes the answer's payload straight into outbuf.  0 if
@@ -528,7 +551,9 @@ void resident_event( void )
     g_vxd.rlen = 0;
     if ( vxd_call( &g_vxd ) && g_vxd.rop && g_vxd.rlen && g_vxd.rlen <= g_vxd.cap ) {
       lb->len += g_vxd.rlen;
+      g_nohold = lent;
       parse_frames( LINK_NET );
+      g_nohold = 0;
     }
     if ( lent ) { lb->buf = 0; lb->cap = 0; lb->len = 0; }
   }
@@ -604,12 +629,12 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
 /* The file requests call DOS, here or in the device (which calls it in this
    VM, for us): only when DOS can be called.  Otherwise the request waits for
    the INT 28h idle hook. */
-static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
+static int dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
   if ( ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH ) && !file_safe_now( ) )
-    defer_file( op, reqId, p, plen );
-  else
-    handle( op, reqId, p, plen );
+    return defer_file( op, reqId, p, plen );
+  handle( op, reqId, p, plen );
+  return 0;
 }
 
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a file
@@ -620,9 +645,18 @@ void resident_idle( void )
   uint8_t op = g_pend_op;
   files_idle( );
   if ( !op ) return;
-  g_link = g_pend_link;
-  handle( op, g_pend_req, g_pend_buf, g_pend_len );
-  g_pend_op = 0;
+  {
+    linkbuf *lb = &g_lb[ g_pend_link ];
+    unsigned fl = 8 + g_pend_len;                 /* the frame it is in, first in the link's buffer */
+    g_link = g_pend_link;
+    handle( op, g_pend_req, g_pend_p, g_pend_len );
+    if ( lb->len >= fl ) {
+      lb->len -= fl;
+      if ( lb->len ) _fmemmove( lb->buf, lb->buf + fl, lb->len );
+    } else lb->len = 0;
+    g_pend_op = 0;
+    parse_frames( g_pend_link );                  /* what came in behind it */
+  }
 }
 
 /* ---------------------------------------------------------- frame parse */
@@ -632,6 +666,7 @@ static void parse_frames( uint8_t link )
   linkbuf *lb = &g_lb[ link ];
   uint8_t __far *b = lb->buf;
   unsigned i = 0;
+  if ( HELD( link ) ) return;                     /* its first frame waits for DOS */
   g_link = link;
   while ( i < lb->len ) {
     unsigned plen, framelen;
@@ -652,7 +687,10 @@ static void parse_frames( uint8_t link )
 
     op    = b[ i + 1 ];
     reqId = rd16( b + i + 2 );
-    dispatch( op, reqId, b + i + 6, plen );
+    if ( dispatch( op, reqId, b + i + 6, plen ) ) {
+      g_pend_p -= i;                              /* it waits: it will be the buffer's first frame */
+      break;
+    }
     i += framelen;
   }
   /* drop everything we consumed / skipped past */
@@ -679,6 +717,7 @@ void link_feed( uint8_t link, const uint8_t __far *p, unsigned n )
 void link_reset( uint8_t link )
 {
   if ( g_fkeep ) g_fkeep = 2;                     /* whoever was reading or writing is gone */
+  if ( HELD( link ) ) g_pend_op = 0;              /* and so is who asked for what waits */
   g_lb[ link ].len = 0;
 }
 
@@ -706,6 +745,7 @@ void resident_set_net_inbuf( uint8_t __far *p, unsigned size )
 static void serial_service( void )
 {
   linkbuf *lb = &g_lb[ LINK_SERIAL ];
+  if ( HELD( LINK_SERIAL ) ) return;              /* what comes in stays in the ring meanwhile */
   if ( serial_rx_count( ) ) {
     /* The BIOS's count at 40:6Ch, not core_ticks(): that one only runs in
        network mode. */
@@ -729,7 +769,7 @@ void core_service( void )
     if ( g_serial_on ) serial_service( );
     if ( g_net_on ) net_poll( );
     _disable( );
-    if ( !( g_serial_on && serial_rx_count( ) ) && !( g_net_on && net_rx_pending( ) ) ) {
+    if ( !( g_serial_on && serial_rx_count( ) && !HELD( LINK_SERIAL ) ) && !( g_net_on && net_rx_pending( ) ) ) {
       g_core_busy = 0;
       return;                                     /* interrupts stay off */
     }

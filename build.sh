@@ -74,7 +74,7 @@ done
 wlink system dos \
   option map="$BUILD/comrade.map" \
   option eliminate \
-  option stack=2048 \
+  option stack=4480 \
   name "$BUILD/COMRADE.EXE" \
   file "$FILES" \
   order clname CODE clname FAR_CONST clname FAR_DATA clname BEGDATA \

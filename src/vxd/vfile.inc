@@ -41,7 +41,7 @@ WF_TRUNC        equ 1
 WF_APPEND       equ 2
 
 BLK_PSP         equ 8               ; word: the resident part's PSP
-VF_CHUNK        equ 1024            ; CHUNK_MAX (resident.cpp)
+VF_CHUNK        equ 4096            ; FILE_RMAX (resident.cpp)
 VF_PATH_MAX     equ 259
 VF_RECORD         equ 320             ; room for what a search fills in (a DTA, or the long-name record)
 VF_HASH         equ 4096            ; a file is hashed in pieces of this, at most
@@ -664,7 +664,8 @@ vrd_7:  add     eax, vf_offset
 vrd_full:
         mov     eax, vc_pos
         cmp     eax, vc_size
-        jbe     vrd_cl
+        jb      vrd_cl
+        je      vrd_nk                          ; that was the last of it
         mov     al, 2                           ; it grew: how long is it now
         xor     edx, edx
         call    vf_seek
@@ -672,6 +673,9 @@ vrd_full:
         xor     al, al
         mov     edx, vc_pos
         call    vf_seek
+        mov     eax, vc_pos
+        cmp     eax, vc_size
+        jae     vrd_nk
         jmp     vrd_cl
 vrd_err:
         call    vf_err

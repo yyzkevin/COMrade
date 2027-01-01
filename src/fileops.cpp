@@ -141,6 +141,7 @@ unsigned fileops_read( const char *path, uint32_t offset, unsigned maxlen,
       fc.size = dosSeek( fc.handle, SEEK_END, 0 );
       dosSeek( fc.handle, SEEK_BEG, fc.pos );
     }
+    if ( fc.pos >= fc.size ) keep = 0;            /* that was the last of it */
   } else keep = 0;
   *total = fc.size;
 
