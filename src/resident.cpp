@@ -752,7 +752,6 @@ void resident_idle( void )
   files_idle( );
   if ( !op ) return;
   if ( g_pend_dev ) { dev_fetch( ); return; }
-  if ( !file_safe_now( ) ) return;                /* (we are also called from elsewhere: pend_try) */
   g_link = g_pend_link;
   g_can_hold = 1;
   if ( handle( op, g_pend_req, g_pend_p, g_pend_len ) == 2 ) { g_pend_dev = 1; return; }
@@ -761,7 +760,7 @@ void resident_idle( void )
 
 static void pend_try( void )
 {
-  if ( g_pend_op ) resident_idle( );
+  if ( g_pend_op && ( g_pend_dev || file_safe_now( ) ) ) resident_idle( );
 }
 
 /* ---------------------------------------------------------- frame parse */
