@@ -211,7 +211,7 @@ class Machine:
     async def terminal_status(self) -> dict:
         """What a midrange machine is and how it is, as its terminal's relay says."""
         scr = await self.screen.probe() if self.active else self.screen.status()
-        return {"kind": "midrange", "system": getattr(self.screen.driver, "system", "") or "IBM midrange system (AS/400 or System/38)", "screen": scr,
+        return {"kind": "midrange", "connected": bool(scr.get("session")), "system": getattr(self.screen.driver, "system", "") or "IBM midrange system (AS/400 or System/38)", "screen": scr,
                 "health": {"held": self.active, "route": "terminal" if self.active else None, "routes": {"terminal": {
                     "state": "lost" if not scr.get("answers") else "ok" if scr.get("session") else "none",
                     "ms": scr.get("ms")}} if self.active else {}}}

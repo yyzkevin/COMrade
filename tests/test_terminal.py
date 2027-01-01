@@ -47,7 +47,7 @@ def test_keys():
 
 async def test_sign_on_and_a_command(relay):
     out = await scr(fill={"User": "QSECOFR", "password": "HUSH"}, keys="{Enter}")
-    assert "answered {enter}" in out and "Main Menu" in out and "Keyboard: unlocked" in out and "HUSH" not in out
+    assert "answered {Enter}" in out and "Main Menu" in out and "Keyboard: unlocked" in out and "HUSH" not in out
     assert '1. ===> [20/7] 153: ""' in out
     assert relay.sent[0] == ("signon", "enter", {1: "QSECOFR", 2: "HUSH"})
     out = await scr(fill={"command": "NOPE"}, keys="{Enter}")
@@ -91,6 +91,9 @@ async def test_lists(relay):
     assert relay.fields[1]["value"] == "5"
     with pytest.raises(ValueError, match="say which by number"):
         await scr(fill={"Opt": "5"})
+    relay.show("menu")
+    relay.text[23] = "A message that goes on".ljust(77) + "+  "
+    assert "earlier page" not in await scr(pages=3) and not relay.sent[2:]      # not a list
     relay.page = 0
     relay.show("list")
     out = await scr(pages=2)
@@ -142,7 +145,7 @@ async def test_system_request_and_power_down(relay):
 
 async def test_what_kind_of_machine_it_is(relay):
     m = (await server.machines_list())["machines"][0]
-    assert m["mode"] == "terminal" and m["kind"] == "midrange" and m["system"] == "IBM 9402 A02"
+    assert m["mode"] == "terminal" and m["connected"] and m["kind"] == "midrange" and m["system"] == "IBM 9402 A02"
     assert m["health"]["routes"]["terminal"]["state"] == "ok" and m["screen"]["keyboard"] == "unlocked"
     assert (await server.status())["kind"] == "midrange"
     got = await server.screen_read(annotate_cursor=True, include_cells=True)
@@ -163,7 +166,7 @@ async def test_what_kind_of_machine_it_is(relay):
 async def test_the_agents_tools_say_what_to_do_instead(relay, name):
     fn = {**vars(server)}[name]
     some = {"address": "0:0", "length": 1, "port": 1, "value": 1, "data": "00", "steps": [{"do": "keys", "keys": "a"}]}
-    args = {k: some.get(k, "x") for k, p in inspect.signature(fn).parameters.items() if p.default is inspect.Parameter.empty}
+    args = {k: some.get(k, "x") for k, p in inspect.signature(fn).parameters.items() if p.default is inspect.Parameter.empty or k == "steps"}
     with pytest.raises(Exception, match="IBM midrange system, which has no COMRADE agent.*FTP or on a tape"):
         await fn(**args)
     assert not relay.got

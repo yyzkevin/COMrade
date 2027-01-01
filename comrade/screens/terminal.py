@@ -343,8 +343,8 @@ class Work:
         words = bool(gone) or until not in ("", "settle", "change")
         if not words and until != "change":
             await self.ready(start + limit)
-            return f"The system answered {{{self.asked}}} in {took()}" if self.asked and self.form.get("seq") != self.before.get("seq") \
-                else f"Nothing came of {{{self.asked}}}" if self.asked else "The screen now"
+            return f"The system answered {_named(('key', self.asked))} in {took()}" if self.asked and self.form.get("seq") != self.before.get("seq") \
+                else f"Nothing came of {_named(('key', self.asked))}" if self.asked else "The screen now"
         while True:
             how, now = keyboard(self.form), time.monotonic()
             fresh = not self.asked or self.form.get("text") != self.before.get("text") or (how == "ready" and self._answered())
@@ -403,8 +403,9 @@ async def step(channel, fill: dict | None = None, at="", steps: list | None = No
 
 
 def more(form: dict) -> bool:
-    """Does a list on the screen go on below?"""
-    return any(re.search(r"(More\.\.\.|\s\+)$", r) for r in rows(form))
+    """Does a list on the screen go on below? (A + on the last line is a message that goes on, not a list.)"""
+    rs = rows(form)
+    return any(re.search(r"(More\.\.\.|\s\+)$", r) for r in rs[:(form.get("rows") or len(rs)) - 1])
 
 
 async def _pages(w: Work, most: int, until: float) -> list[str]:
@@ -422,7 +423,7 @@ async def _pages(w: Work, most: int, until: float) -> list[str]:
     out = []
     for i, p in enumerate(pages):
         nxt = pages[i + 1] if i + 1 < len(pages) else last
-        keep = [r for n, r in enumerate(p) if r.strip() and (i == 0 and n < 8 or n >= len(nxt) or r != nxt[n])
+        keep = [r for n, r in enumerate(p) if r.strip() and (i == 0 or n >= len(nxt) or r != nxt[n])
                 and not re.fullmatch(r"\s*(More\.\.\.|\+)", r)]
         out.append("\n".join(keep))
     return out
