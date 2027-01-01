@@ -64,6 +64,7 @@ RQ_OUT          equ 8               ; far pointer: where the answer's payload go
 RQ_CAP          equ 12              ; word: room there
 RQ_ROP          equ 14              ; word: the answer's opcode, 0 = not ours
 RQ_RLEN         equ 16              ; word: the answer's length
+RQ_FH           equ 18              ; word: a file the device keeps open (vfile.inc, vc_tell)
 
 VGA_BYTES       equ 20000h          ; A0000-BFFFF
 RLE_BYTES       equ 8192            ; display memory packed in one request, at most

@@ -53,6 +53,7 @@ static INTVEC oldUartVec;
 #define IER_TX   0x02
 
 /* Implemented in resident.cpp. */
+extern uint8_t g_fkeep;                          /* nonzero: a file is kept open (resident.cpp) */
 extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waiting */
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
@@ -85,7 +86,7 @@ extern void call_old28( void );
 extern "C" void idle_isr_c( void )
 {
   keys_pump( );                                  /* drain deferred keystrokes safely */
-  if ( g_pend_op ) {
+  if ( g_pend_op || g_fkeep ) {
     _disable( );
     if ( !g_core_busy ) {
       g_core_busy = 1;

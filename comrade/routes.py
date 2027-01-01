@@ -61,6 +61,18 @@ class DualLink:
         return self.pick().chunk_max
 
     @property
+    def read_max(self):
+        return self.pick().read_max
+
+    @property
+    def write_max(self):
+        return self.pick().write_max
+
+    @property
+    def file_keep(self):
+        return self.pick().file_keep
+
+    @property
     def hello(self):
         return self.pick().hello
 

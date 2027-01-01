@@ -129,6 +129,8 @@ class Status(IntEnum):
 # FILE_WRITE flag bits
 WF_TRUNC = 0x01    # create / truncate before writing this (first) chunk
 WF_APPEND = 0x02   # open for append
+WF_KEEP = 0x04     # more chunks of this file follow: the machine may keep it open (HELLO's files.keep_open)
+RF_KEEP = 0x01     # the same for FILE_READ, in its flags byte
 
 
 SYNC = 0xAA       # legacy frame start byte: 8-bit additive checksum trailer (1 byte)
@@ -389,8 +391,10 @@ def unpack_keys_raw_ok(p: bytes) -> int:
     return struct.unpack_from("<H", p, 0)[0]
 
 
-def pack_file_read(path: str, offset: int, max_len: int) -> bytes:
-    return _pack_str(path) + struct.pack("<IH", offset, max_len)
+def pack_file_read(path: str, offset: int, max_len: int, flags: int = 0) -> bytes:
+    """flags (RF_KEEP) go in a byte after the length, only when set: a machine that does not know it
+    never sees it."""
+    return _pack_str(path) + struct.pack("<IH", offset, max_len) + (bytes([flags & 0xFF]) if flags else b"")
 
 
 def pack_file_hash(path: str) -> bytes:
@@ -1267,6 +1271,12 @@ def unpack_hello(p: bytes):
             # has stopped (a blue screen) and the driver answers from inside the stop.
             k = p[off + 14] if len(p) > off + 14 else 0
             out["windows"].update(device=False, kernel=True, held=bool(k & 1), stopped=bool(k & 2))
+        elif mode < WIN_MODE_NT and len(p) >= off + 19:
+            # Newer still: file transfers. The most bytes a FILE_READ may ask for and a FILE_WRITE may carry on the
+            # link this answer came over (in the mode the machine is in now), and bit 0: it keeps a file open
+            # between chunks when asked (RF_KEEP / WF_KEEP).
+            rmax, wmax, caps = struct.unpack_from("<HHB", p, off + 14)
+            out["files"] = {"read_max": rmax, "write_max": wmax, "keep_open": bool(caps & 1)}
     return out
 
 

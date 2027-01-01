@@ -154,6 +154,9 @@ static void send_error( unsigned reqId, uint8_t code )
   send_payload( OP_ERROR, reqId, 3 );
 }
 
+static unsigned file_rmax( void ) { return CHUNK_MAX; }
+static unsigned file_wmax( void ) { return CHUNK_MAX; }
+
 static void send_hello( unsigned reqId )
 {
   uint8_t *p = outbuf + 6;
@@ -195,7 +198,12 @@ static void send_hello( unsigned reqId )
      version (030Ah, 0400h) when our device is loaded and answering there. */
   p[11] = win_blk.mode;
   wr16( p + 12, win_blk.vmm );
-  send_payload( OP_HELLO, reqId, 7 + ml + 14 );
+  /* Then files: the most a FILE_READ may ask for and a FILE_WRITE may carry
+     on this link, and 1: a file is kept open between chunks when asked. */
+  wr16( p + 14, file_rmax( ) );
+  wr16( p + 16, file_wmax( ) );
+  p[18] = 1;
+  send_payload( OP_HELLO, reqId, 7 + ml + 19 );
 }
 
 /* ---------------------------------------------------------- dispatch */
@@ -228,7 +236,7 @@ static void copy_path( const uint8_t *p, unsigned pl, char *path, unsigned cap )
   path[pl] = 0;
 }
 
-static void emit_file_read( unsigned reqId, const uint8_t *p )
+static void emit_file_read( unsigned reqId, const uint8_t *p, unsigned plen )
 {
   char path[ 80 ];
   unsigned pl = rd16( p );
@@ -240,7 +248,9 @@ static void emit_file_read( unsigned reqId, const uint8_t *p )
   unsigned n;
   if ( maxlen > CHUNK_MAX ) maxlen = CHUNK_MAX;
   copy_path( p + 2, pl, path, sizeof( path ) );
-  n = fileops_read( path, offset, maxlen, pay + 11, &total, &st );
+  /* (a flags byte may follow the length: RF_KEEP, more chunks follow) */
+  n = fileops_read( path, offset, maxlen, pay + 11, &total, &st,
+                    plen > 2 + pl + 6 && ( p[ 2 + pl + 6 ] & RF_KEEP ) );
   pay[0] = st; wr32( pay + 1, total ); wr32( pay + 5, offset ); wr16( pay + 9, n );
   send_payload( OP_FILE_DATA, reqId, 11 + n );
 }
@@ -405,6 +415,8 @@ static struct {
   const uint8_t __far *in;
   uint8_t __far *out;
   uint16_t cap, rop, rlen;
+  uint16_t fh;                    /* the device's: a file it keeps open (0 none; handle + 1, ours to close
+                                     if Windows goes away; FFFFh one that ends with Windows) */
 } g_vxd;
 
 static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
@@ -436,6 +448,47 @@ static void win_tx( unsigned n )
 }
 
 static void parse_frames( uint8_t link );
+
+/* A file kept open between the chunks of a transfer (fileops.cpp here, vfile.inc
+   in the Windows device) is closed again: before any other request, when no
+   chunk has come for FKEEP_TICKS, and when the network link drops.  Only when
+   DOS can be called. */
+#define FKEEP_TICKS  36u                         /* 2 s */
+#define BIOS_TICKS( ) ( *(volatile unsigned __far *)MK_FP( 0x40, 0x6C ) )
+uint8_t         g_fkeep = 0;                     /* 1: a file may be open; 2: and is to be closed now */
+static unsigned g_ftick = 0;
+
+static void files_note( void )
+{
+  g_fkeep = ( fileops_open( ) || g_vxd.fh ) ? 1 : 0;
+  g_ftick = BIOS_TICKS( );
+}
+
+static void files_release( void )
+{
+  fileops_release( );
+  if ( g_vxd.fh ) {
+    uint16_t fh = g_vxd.fh;
+    g_vxd.op   = OP_FILE_READ;                    /* with no payload: close it */
+    g_vxd.plen = 0;
+    g_vxd.in   = outbuf;
+    g_vxd.out  = outbuf + 6;
+    g_vxd.cap  = 16;
+    g_vxd.rop  = 0;
+    g_vxd.rlen = 0;
+    if ( ( !vxd_call( &g_vxd ) || !g_vxd.rop ) && fh != 0xFFFFu )
+      fileops_close_handle( fh - 1 );             /* Windows has gone: DOS's handle is still in our table */
+    g_vxd.fh = 0;
+  }
+  g_fkeep = 0;
+}
+
+void files_idle( void )
+{
+  if ( g_fkeep && ( g_fkeep == 2 || BIOS_TICKS( ) - g_ftick > FKEEP_TICKS ) && file_safe_now( ) )
+    files_release( );
+}
+
 
 /* The device's call (isr.asm, win_event_stub), with the core lock held.
    What came in on its own connection (/win) is fetched and answered as on
@@ -480,6 +533,7 @@ void resident_event( void )
     if ( lent ) { lb->buf = 0; lb->cap = 0; lb->len = 0; }
   }
 no_room:
+  files_idle( );
   g_link = g_evt_link;
   vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
 }
@@ -503,7 +557,16 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
     send_payload( OP_WIN_NET_OK, reqId, 16 );
     return;
   }
-  if ( vxd_pass( op, reqId, p, plen ) ) return;
+  if ( g_fkeep ) {
+    if ( op != OP_FILE_READ && op != OP_FILE_WRITE ) {
+      if ( file_safe_now( ) ) files_release( );   /* anything else: the transfer is over, or must not find it open */
+    } else if ( fileops_open( ) && win_blk.vmm ) fileops_release( );   /* Windows started under it */
+  }
+  if ( vxd_pass( op, reqId, p, plen ) ) {
+    if ( op == OP_FILE_READ || op == OP_FILE_WRITE ) files_note( );
+    return;
+  }
+  if ( g_vxd.fh && ( op == OP_FILE_READ || op == OP_FILE_WRITE ) ) files_release( );   /* the device left it to us */
   switch ( op ) {
     case OP_PING:       send_hello( reqId );        break;   /* PING -> HELLO probe */
     case OP_SCREEN_GET: emit_screen( reqId );       break;
@@ -524,8 +587,8 @@ static void handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen 
       break;
     }
     case OP_CONSOLE_GET: emit_console( reqId, p );   break;
-    case OP_FILE_READ:   emit_file_read( reqId, p );  break;
-    case OP_FILE_WRITE:  emit_file_write( reqId, p ); break;
+    case OP_FILE_READ:   emit_file_read( reqId, p, plen ); files_note( ); break;
+    case OP_FILE_WRITE:  emit_file_write( reqId, p );      files_note( ); break;
     case OP_DIR_LIST:    emit_dir_list( reqId, p );   break;
     case OP_FILE_ATTR:   emit_file_attr( reqId, p );  break;
     case OP_FILE_HASH:   emit_file_hash( reqId, p );  break;
@@ -555,6 +618,7 @@ static void dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned ple
 void resident_idle( void )
 {
   uint8_t op = g_pend_op;
+  files_idle( );
   if ( !op ) return;
   g_link = g_pend_link;
   handle( op, g_pend_req, g_pend_buf, g_pend_len );
@@ -614,6 +678,7 @@ void link_feed( uint8_t link, const uint8_t __far *p, unsigned n )
 
 void link_reset( uint8_t link )
 {
+  if ( g_fkeep ) g_fkeep = 2;                     /* whoever was reading or writing is gone */
   g_lb[ link ].len = 0;
 }
 
@@ -659,6 +724,7 @@ static void serial_service( void )
 /* Called with the core lock held, from any of its holders. */
 void core_service( void )
 {
+  files_idle( );
   for ( ;; ) {
     if ( g_serial_on ) serial_service( );
     if ( g_net_on ) net_poll( );

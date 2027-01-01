@@ -97,6 +97,17 @@ vf_crc_tab      dd      000000000h, 01DB71064h, 03B6E20C8h, 026D930ACh
                 dd      076DC4190h, 06B6B51F4h, 04DB26158h, 05005713Ch
                 dd      0EDB88320h, 0F00F9344h, 0D6D6A3E8h, 0CB61B38Ch
                 dd      09B64C2B0h, 086D3D2D4h, 0A00AE278h, 0BDBDF21Ch
+vf_pathp        dd      0           ; -> the path in the request, vf_plen bytes
+vf_plen         dd      0
+vc_vm           dd      0           ; the file kept open between chunks (doc/PROTOCOL.md, "One file kept open"):
+vc_pos          dd      0           ;   the VM it was opened in, where its next byte is, how long it is,
+vc_size         dd      0
+vc_plen         dd      0
+vc_handle       dw      0           ;   DOS's handle (in the resident part's table)
+vc_mode         db      0           ;   0 none, 1 open to read, 2 to write
+vf_keep         db      0           ; this request: 1 the file may stay open
+vf_share        dw      0           ; 40h: open it denying nothing
+vc_path         db      VF_PATH_MAX+1 dup (0)
 vf_state        db      128 dup (0)         ; the caller's registers, kept over the DOS calls
 
 _LDATA  ends
@@ -201,6 +212,9 @@ vf_path proc near
         ja      vfp_bad
         lea     esi, [edx+ebx+2]
         mov     vf_tail, esi
+        mov     vf_plen, ebx
+        lea     esi, [edx+2]
+        mov     vf_pathp, esi
         mov     ax, vf_in_off
         add     ax, 2
         mov     vf_path_off, ax
@@ -363,6 +377,7 @@ vf_open proc near
         mov     vf_si, ax
         mov     vf_di, 0
         mov     bx, vf_lfn_bx[esi*2]
+        or      bx, vf_share
         mov     dx, vf_lfn_dx[esi*2]
         xor     cx, cx
         mov     ax, 716Ch
@@ -380,11 +395,13 @@ vfo_plain:
         cmp     esi, 0
         je      vfo_p1
         mov     ax, 3D02h
-vfo_p1: call    vf_dos
+vfo_p1: or      ax, vf_share
+        call    vf_dos
         jnc     vfo_got
         cmp     esi, 0
         je      vfo_fail
 vfo_make:
+        mov     vf_keep, 0                      ; (made the old way: not one to keep)
         mov     dx, vf_path_off
         xor     cx, cx
         mov     ah, 3Ch
@@ -401,12 +418,142 @@ vfo_fail:
         ret
 vf_open endp
 
+;----------------------------------------------------------------------
+; One file kept open between the chunks of a transfer.  All of these run
+; between vf_psp_in and vf_psp_out.
+
+; vf_open for a request that may keep its file (vf_keep): opened denying
+; nothing, and if DOS will not have that, the old way and not kept.
+vf_open_k proc near
+        push    ecx
+        movzx   ecx, al
+        mov     vf_share, 0
+        cmp     vf_keep, 0
+        je      vok_1
+        mov     vf_share, 40h
+vok_1:  call    vf_open
+        jnc     vok_ok
+        cmp     vf_share, 0
+        je      vok_bad
+        mov     vf_share, 0
+        mov     vf_keep, 0
+        mov     eax, ecx
+        call    vf_open
+        jnc     vok_ok
+vok_bad:
+        pop     ecx
+        stc
+        ret
+vok_ok: pop     ecx
+        clc
+        ret
+vf_open_k endp
+
+; AL = 1 to read, 2 to write.  Zero flag: the open file is this request's
+; (same way, same VM, same path), and vf_handle is its handle.
+vc_same proc near
+        push    esi
+        push    edi
+        push    ecx
+        cmp     al, vc_mode
+        jne     vcs_x
+        mov     ecx, vf_vm
+        cmp     ecx, vc_vm
+        jne     vcs_x
+        mov     ecx, vf_plen
+        cmp     ecx, vc_plen
+        jne     vcs_x
+        mov     esi, vf_pathp
+        mov     edi, offset vc_path
+        cld
+        repe    cmpsb
+        jne     vcs_x
+        mov     cx, vc_handle
+        mov     vf_handle, cx
+        cmp     al, al
+vcs_x:  pop     ecx
+        pop     edi
+        pop     esi
+        ret
+vc_same endp
+
+; The file just opened (vf_handle) is the one kept: AL = 1 or 2.
+vc_note proc near
+        push    esi
+        push    edi
+        push    ecx
+        mov     vc_mode, al
+        mov     cx, vf_handle
+        mov     vc_handle, cx
+        mov     ecx, vf_vm
+        mov     vc_vm, ecx
+        mov     vc_pos, 0
+        mov     ecx, vf_plen
+        mov     vc_plen, ecx
+        mov     esi, vf_pathp
+        mov     edi, offset vc_path
+        cld
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        ret
+vc_note endp
+
+; Close the kept file, if there is one.
+vc_drop proc near
+        cmp     vc_mode, 0
+        je      vcd_x
+        mov     vc_mode, 0
+        mov     bx, vc_handle
+        mov     ah, 3Eh
+        call    vf_dos
+vcd_x:  ret
+vc_drop endp
+
+; Tell the resident part what is kept (RQ_FH): 0 nothing; on Windows 3.1
+; the handle + 1, which is DOS's own and the resident part can close when
+; Windows has gone; FFFFh on Windows 95, whose handles end with it.
+vc_tell proc near
+        push    eax
+        push    esi
+        xor     eax, eax
+        cmp     vc_mode, 0
+        je      vct_1
+        mov     ax, 0FFFFh
+        cmp     vmm_ver, 0400h
+        jae     vct_1
+        mov     ax, vc_handle
+        inc     ax
+vct_1:  mov     esi, vf_blk
+        mov     [esi+RQ_FH], ax
+        pop     esi
+        pop     eax
+        ret
+vc_tell endp
+
 vf_close proc near
         mov     bx, vf_handle
         mov     ah, 3Eh
         call    vf_dos
         ret
 vf_close endp
+
+; FILE_READ with no payload at all, from the resident part alone: close the
+; kept file (the transfer stopped coming, or another request is here).
+vf_release proc near
+        call    vf_setup
+        cmp     vc_mode, 0
+        je      vrl_1
+        call    vf_begin
+        call    vf_psp_in
+        call    vc_drop
+        call    vf_psp_out
+        call    vf_end
+vrl_1:  call    vc_tell
+        xor     eax, eax
+        ret
+vf_release endp
 
 ; Move the file's position: AL = from where (0 start, 2 end), EDX = offset.
 ; EAX = the new position, 0 if DOS refused.
@@ -429,12 +576,22 @@ vf_seek endp
 ; FILE_READ [path length:2][path][offset:4][max:2]
 ;        -> [status][file size:4][offset:4][n:2][n bytes]
 vf_do_read proc near
+        or      ecx, ecx
+        jz      vf_release
         call    vf_setup
         mov     eax, 6
         call    vf_path
         jc      vf_not_mine
         mov     esi, vf_tail
-        mov     eax, [esi]
+        mov     vf_keep, 0
+        lea     eax, [esi+7]
+        sub     eax, edx
+        cmp     eax, ecx
+        ja      vrd_0                           ; no flags byte: an older bridge
+        mov     al, [esi+6]
+        and     al, 1                           ; RF_KEEP
+        mov     vf_keep, al
+vrd_0:  mov     eax, [esi]
         mov     vf_offset, eax
         movzx   eax, word ptr [esi+4]
         cmp     eax, VF_CHUNK
@@ -451,24 +608,38 @@ vrd_2:  mov     vf_len, eax
         call    vf_zterm
         call    vf_begin
         call    vf_psp_in
+        mov     al, 1
+        call    vc_same
+        je      vrd_have
+        call    vc_drop
         xor     al, al
-        call    vf_open
+        call    vf_open_k
         jnc     vrd_3
         call    vf_err
         mov     vf_st, al
         jmp     vrd_out
-vrd_3:  mov     al, 2
+vrd_3:  mov     al, 1
+        call    vc_note
+        mov     al, 2
         xor     edx, edx
         call    vf_seek                         ; the end: the file's size
-        mov     vf_total, eax
+        mov     vc_size, eax
+        mov     vc_pos, eax
+vrd_have:
+        mov     eax, vf_offset
+        cmp     eax, vc_pos
+        je      vrd_5
         xor     al, al
         mov     edx, vf_offset
         call    vf_seek
-        mov     vf_st, ST_OK
+        mov     vc_pos, eax
+vrd_5:  mov     vf_st, ST_OK
         mov     eax, vf_offset
-        cmp     eax, vf_total
-        jae     vrd_cl                          ; at or past the end: no bytes
-        mov     ax, vf_out_seg
+        cmp     eax, vc_size
+        jb      vrd_6
+        cmp     vf_keep, 0
+        je      vrd_nk                          ; at or past the end: no bytes (kept open, it may have grown: ask)
+vrd_6:  mov     ax, vf_out_seg
         mov     vf_ds, ax
         mov     dx, vf_out_off
         add     dx, 11
@@ -479,15 +650,43 @@ vrd_3:  mov     al, 2
         jc      vrd_err
         movzx   eax, ax
         mov     vf_n, eax
+        add     vc_pos, eax
+        cmp     eax, vf_len
+        jae     vrd_full
+        or      eax, eax                        ; fewer than asked: the end, as it is now
+        jnz     vrd_7
+        mov     ecx, vf_offset
+        cmp     ecx, vc_size
+        jae     vrd_nk
+vrd_7:  add     eax, vf_offset
+        mov     vc_size, eax
+        jmp     vrd_nk
+vrd_full:
+        mov     eax, vc_pos
+        cmp     eax, vc_size
+        jbe     vrd_cl
+        mov     al, 2                           ; it grew: how long is it now
+        xor     edx, edx
+        call    vf_seek
+        mov     vc_size, eax
+        xor     al, al
+        mov     edx, vc_pos
+        call    vf_seek
         jmp     vrd_cl
 vrd_err:
         call    vf_err
         mov     vf_st, al
-vrd_cl: call    vf_close
+vrd_nk: mov     vf_keep, 0
+vrd_cl: mov     eax, vc_size
+        mov     vf_total, eax
+        cmp     vf_keep, 0
+        jne     vrd_out
+        call    vc_drop
 vrd_out:
         call    vf_psp_out
         call    vf_end
         call    vf_unterm
+        call    vc_tell
         mov     edi, vf_outp
         mov     al, vf_st
         mov     [edi], al
@@ -531,27 +730,44 @@ vf_do_write proc near
         add     ax, si
         mov     vf_data_off, ax
         mov     vf_n, 0
+        mov     al, vf_flags
+        shr     al, 2
+        and     al, 1                           ; WF_KEEP
+        mov     vf_keep, al
         call    vf_zterm
         call    vf_begin
         call    vf_psp_in
+        test    vf_flags, WF_TRUNC
+        jnz     vwr_new
+        mov     al, 2
+        call    vc_same
+        je      vwr_have
+vwr_new:
+        call    vc_drop
         mov     al, 1
         test    vf_flags, WF_TRUNC
         jz      vwr_1
         mov     al, 2
-vwr_1:  call    vf_open
+vwr_1:  call    vf_open_k
         jnc     vwr_2
         call    vf_err
         mov     vf_st, al
         jmp     vwr_out
-vwr_2:  test    vf_flags, WF_APPEND
+vwr_2:  mov     al, 2
+        call    vc_note
+vwr_have:
+        test    vf_flags, WF_APPEND
         jz      vwr_3
         mov     al, 2
         xor     edx, edx
         jmp     vwr_4
-vwr_3:  xor     al, al
-        mov     edx, vf_offset
+vwr_3:  mov     edx, vf_offset
+        cmp     edx, vc_pos
+        je      vwr_5
+        xor     al, al
 vwr_4:  call    vf_seek
-        mov     vf_st, ST_OK
+        mov     vc_pos, eax
+vwr_5:  mov     vf_st, ST_OK
         cmp     vf_len, 0
         je      vwr_cl                          ; no bytes: the file is made, or cut, and that is all
         mov     ax, vf_in_seg
@@ -564,15 +780,23 @@ vwr_4:  call    vf_seek
         jc      vwr_err
         movzx   eax, ax
         mov     vf_n, eax
+        add     vc_pos, eax
+        cmp     eax, vf_len
+        jae     vwr_cl
+        mov     vf_keep, 0                      ; the disk is full
         jmp     vwr_cl
 vwr_err:
         call    vf_err
         mov     vf_st, al
-vwr_cl: call    vf_close
+        mov     vf_keep, 0
+vwr_cl: cmp     vf_keep, 0
+        jne     vwr_out
+        call    vc_drop                         ; the last chunk: on the disk before the answer goes
 vwr_out:
         call    vf_psp_out
         call    vf_end
         call    vf_unterm
+        call    vc_tell
         mov     edi, vf_outp
         mov     al, vf_st
         mov     [edi], al

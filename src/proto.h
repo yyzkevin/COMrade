@@ -160,5 +160,8 @@
 /* FILE_WRITE flag bits */
 #define WF_TRUNC   0x01
 #define WF_APPEND  0x02
+#define WF_KEEP    0x04     /* more chunks follow: the machine may keep the file open (FILE_READ: a
+                               flags byte after the length, RF_KEEP) */
+#define RF_KEEP    0x01
 
 #endif
