@@ -56,10 +56,10 @@ static uint8_t map_err( unsigned dos_err ) {
 #define FC_READ   1
 #define FC_WRITE  2
 static struct {
-  uint8_t  mode;                 /* 0: nothing open */
   int      handle;
   uint32_t pos, size;
-  char     path[ 80 ];
+  char     path[ 81 ];
+  uint8_t  mode;                 /* 0: nothing open */
 } fc;
 
 static int fc_same( const char *path, uint8_t mode )
