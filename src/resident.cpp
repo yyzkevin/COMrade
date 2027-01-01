@@ -486,7 +486,7 @@ static void win_tx( unsigned n )
 }
 
 static void parse_frames( uint8_t link );
-static void dev_fetch( void );
+static void pend_try( void );
 
 /* A file kept open between the chunks of a transfer (fileops.cpp here, vfile.inc
    in the Windows device) is closed again: before any other request, when no
@@ -584,8 +584,7 @@ void resident_event( void )
     if ( lent ) { lb->buf = 0; lb->cap = 0; lb->len = 0; }
   }
 no_room:
-  files_idle( );
-  dev_fetch( );
+  pend_try( );
   g_link = g_evt_link;
   vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
 }
@@ -740,6 +739,10 @@ static void dev_fetch( void )
   }
 }
 
+/* (A request that waits for DOS need not wait for DOS's idle call, which a
+   VM of Windows may never make: whenever we come by and DOS can be called,
+   it is run: pend_try.) */
+
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a
    file request waits: DOS is waiting on console input here, so the file
    functions can be called. */
@@ -749,10 +752,16 @@ void resident_idle( void )
   files_idle( );
   if ( !op ) return;
   if ( g_pend_dev ) { dev_fetch( ); return; }
+  if ( !file_safe_now( ) ) return;                /* (we are also called from elsewhere: pend_try) */
   g_link = g_pend_link;
   g_can_hold = 1;
   if ( handle( op, g_pend_req, g_pend_p, g_pend_len ) == 2 ) { g_pend_dev = 1; return; }
   pend_done( );
+}
+
+static void pend_try( void )
+{
+  if ( g_pend_op ) resident_idle( );
 }
 
 /* ---------------------------------------------------------- frame parse */
@@ -864,7 +873,7 @@ static void serial_service( void )
 void core_service( void )
 {
   files_idle( );
-  dev_fetch( );
+  pend_try( );
   for ( ;; ) {
     if ( g_serial_on ) serial_service( );
     if ( g_net_on ) net_poll( );
