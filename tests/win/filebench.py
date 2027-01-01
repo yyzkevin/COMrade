@@ -90,7 +90,7 @@ async def main(argv):
         for kb in sizes:
             data = os.urandom(kb * 1024)
             crc = zlib.crc32(data)
-            name = d + "FB%d.BIN" % kb
+            name = d + "%s%d.BIN" % (opt.get("name", "FB"), kb)
             t = time.monotonic()
             await cm.write_file(name, data)
             tw = time.monotonic() - t
@@ -111,7 +111,7 @@ async def main(argv):
 
             ck = getattr(cm, "write_max", None) or cm.chunk_max
             rk = getattr(cm, "read_max", None) or cm.chunk_max
-            n = d + "FBT.BIN"
+            n = d + opt.get("name", "FB") + "T.BIN"
             await cm.write_file(n, b"")
             g, tot, _ = await cm.read_file(n)
             hh = await cm.file_hash(n)
@@ -166,6 +166,37 @@ async def main(argv):
             check("write to a drive that is not there", nd)
             hh = await cm.file_hash(n)
             check("hash", hh["crc32"] == zlib.crc32(b"again") and hh["length"] == 5)
+            # transfers that stop half way: the machine holds the file open, and must let go of it
+            # for whatever comes next (at once, and after its two seconds)
+            big = os.urandom(3 * rk + 100)
+            m = d + opt.get("name", "FB") + "U.BIN"
+            await cm.write_file(m, big)
+            keepr = protocol.pack_file_read(m, 0, rk, protocol.RF_KEEP)
+            await cm.request(protocol.Op.FILE_READ, keepr)
+            hh = await cm.file_hash(m)
+            check("half a read, then its hash", hh["crc32"] == zlib.crc32(big))
+            await cm.request(protocol.Op.FILE_READ, keepr)
+            await cm.write_file(m, big[:50])
+            g, tot, _ = await cm.read_file(m)
+            check("half a read, then written over", g == big[:50] and tot == 50)
+            await cm.request(protocol.Op.FILE_WRITE, protocol.pack_file_write(
+                m, protocol.WF_TRUNC | protocol.WF_KEEP, 0, big[:ck]))
+            hh = await cm.file_hash(m)
+            check("half a write, then its hash", hh["length"] == ck and hh["crc32"] == zlib.crc32(big[:ck]))
+            await cm.request(protocol.Op.FILE_WRITE, protocol.pack_file_write(
+                m, protocol.WF_TRUNC | protocol.WF_KEEP, 0, big[:ck]))
+            g, tot, _ = await cm.read_file(m)
+            check("half a write, then read", g == big[:ck])
+            await cm.request(protocol.Op.FILE_WRITE, protocol.pack_file_write(m, protocol.WF_KEEP, ck, big[ck:2 * ck]))
+            await asyncio.sleep(3.5)
+            g, tot, _ = await cm.read_file(n)
+            g2, tot, _ = await cm.read_file(m)
+            check("half a write, left for 3 s", g == b"again" and g2 == big[:2 * ck])
+            await cm.request(protocol.Op.FILE_READ, keepr)
+            await cm.request(protocol.Op.FILE_READ, protocol.pack_file_read(m, rk, rk, protocol.RF_KEEP))
+            g, _, _ = await cm.read_file(m, offset=7, length=20)          # not where the last one ended
+            check("a read from elsewhere", g == big[7:27])
+            await cm.probe(10)
             if vmm >= 0x400:
                 ln = d + "Fast Files long name.text"
                 await cm.write_file(ln, b"long" * 700)
