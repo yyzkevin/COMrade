@@ -902,6 +902,8 @@ async def status(machine: MachineArg = None) -> dict:
 def _nt(machine) -> ConnectionManager:
     """The machine's link, if it is a Windows NT one (the service, or its kernel driver alone)."""
     cm = _cm(machine)
+    if isinstance(cm, NoAgent):
+        cm.refuse()
     mode = ((cm.hello or {}).get("windows") or {}).get("mode")
     if mode not in ("nt", "nt-kernel"):
         raise RuntimeError("this is for Windows NT 4 / 2000 / XP with COMRADE's NT agent (COMRADNT): this machine "
@@ -1718,6 +1720,8 @@ def _win_helper(machine: str | None = None, *need: str):
     else:
         m = _machine(machine)
         m.gate()
+        if m.is_terminal():
+            m.cm.refuse()
         if m.win is None:
             raise RuntimeError("Windows isn't running with COMRADE's device on this machine (status says how it "
                                "stands): these tools work in Windows 3.1 in 386 enhanced mode and in Windows 95, with "

@@ -78,7 +78,6 @@ class Relay:
                 self.page = 0
                 return self.show("list")
             if key == "enter" and said == "HANG":
-                time.sleep(3)
                 return self.show("menu", "Done.")
             if key == "enter" and said == "SIGNOFF":
                 return self.show("signon")
@@ -140,8 +139,10 @@ class Relay:
             elif re.fullmatch(r"enter|f\d+|page(up|down)|help|clear|print", k):
                 self.locked = True
 
+                hang = self.name == "menu" and self.value("===>") == "HANG"
+
                 def answer():
-                    time.sleep(self.delay)
+                    time.sleep(3 if hang else self.delay)
                     with self.lock:
                         self.host(k)
                         self.locked = False

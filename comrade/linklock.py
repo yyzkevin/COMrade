@@ -32,6 +32,7 @@ import re
 import secrets
 import tempfile
 import time
+import zlib
 
 log = logging.getLogger("comrade.linklock")
 
@@ -44,7 +45,9 @@ except ImportError:                       # non-POSIX (Windows): no real locking
 def _slug(target: str) -> str:
     """A filesystem-safe, stable slug for a transport target."""
     s = re.sub(r"[^A-Za-z0-9]+", "_", target).strip("_").lower()
-    return s[:64] or "default"
+    if len(s) > 64:                     # two long paths with one beginning are two machines
+        s = f"{s[:55]}_{zlib.crc32(target.encode()):08x}"
+    return s or "default"
 
 
 def _pid_alive(pid: int) -> bool:
