@@ -73,6 +73,7 @@ static uint8_t far *inDosPtr = (uint8_t far *)0;
    file functions).  Only one outstanding at a time. */
 static const uint8_t *g_pend_p = 0;             /* its payload: it waits where it came in (parse_frames) */
 static uint8_t  g_nohold = 0;                    /* 1: the parse buffer is a borrowed one, nothing may wait in it */
+static uint8_t  g_dos_ok = 0;                    /* 1: we are in DOS's idle call (INT 28h): DOS can be called whatever InDOS says */
 static uint8_t  g_can_hold = 0;                  /* the request in hand may wait where it is (for the Windows device) */
 static uint8_t  g_pend_dev = 0;                  /* 1: what waits, waits for the Windows device (dev_fetch) */
 static uint8_t  g_pend_drop = 0;                 /* 1: and its link has dropped meanwhile: no answer, no frame */
@@ -166,20 +167,21 @@ static void send_error( unsigned reqId, uint8_t code )
    Windows' own, the device's 4096 for what comes in), with room for the
    longest path. */
 #define FILE_RMAX 4096u
-#define FILE_TSR  2048u                          /* our own TCP: four of its segments, which its peer acknowledges in pairs */
 static unsigned file_rmax( void )
 {
-  return g_link == LINK_SERIAL ? CHUNK_MAX : NET_WIN( ) ? FILE_RMAX : FILE_TSR;
+  /* Our own TCP (a packet driver's link) stays at CHUNK_MAX too: two of its
+     segments, which the other side acknowledges at once.  More made it
+     slower, not faster (measured: the wait for the acknowledgement). */
+  return g_link != LINK_SERIAL && NET_WIN( ) ? FILE_RMAX : CHUNK_MAX;
 }
 static unsigned file_wmax( void )
 {
   unsigned lim;
-  if ( g_link == LINK_SERIAL ) return CHUNK_MAX;
+  if ( g_link == LINK_SERIAL || !NET_WIN( ) ) return CHUNK_MAX;
   lim = g_lb[ LINK_NET ].cap;
   if ( !lim ) lim = g_lb[ LINK_SERIAL ].cap;      /* a link begun by a command borrows that one */
-  if ( NET_WIN( ) && lim > 4096u ) lim = 4096u;
+  if ( lim > 4096u ) lim = 4096u;                 /* what the device takes in at once */
   lim = ( lim - 300u ) & ~0xFFu;
-  if ( !NET_WIN( ) && lim > FILE_TSR ) lim = FILE_TSR;
   return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
 }
 
@@ -531,7 +533,7 @@ static int files_release( void )
 
 void files_idle( void )
 {
-  if ( g_fkeep && !g_pend_dev && ( g_fkeep == 2 || BIOS_TICKS( ) - g_ftick > FKEEP_TICKS ) && file_safe_now( ) ) {
+  if ( g_fkeep && !g_pend_dev && ( g_fkeep == 2 || BIOS_TICKS( ) - g_ftick > FKEEP_TICKS ) && ( g_dos_ok || file_safe_now( ) ) ) {
     g_can_hold = 0;
     files_release( );
     if ( g_fkeep ) g_ftick = BIOS_TICKS( );       /* the device was busy: again in a while */
@@ -612,7 +614,9 @@ static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
   }
   if ( g_fkeep ) {
     if ( op != OP_FILE_READ && op != OP_FILE_WRITE ) {
-      if ( file_safe_now( ) && files_release( ) == 2 ) return 2;   /* anything else: the transfer is over, or must not find it open */
+      /* (a file request is only here when DOS can be called) */
+      if ( ( g_dos_ok || file_safe_now( ) || ( op >= OP_DIR_LIST && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH )
+           && files_release( ) == 2 ) return 2;   /* anything else: the transfer is over, or must not find it open */
     } else if ( fileops_open( ) && win_blk.vmm ) fileops_release( );   /* Windows started under it */
   }
   r = vxd_pass( op, reqId, p, plen );
@@ -746,10 +750,9 @@ static void dev_fetch( void )
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a
    file request waits: DOS is waiting on console input here, so the file
    functions can be called. */
-void resident_idle( void )
+static void resident_pend( void )
 {
   uint8_t op = g_pend_op;
-  files_idle( );
   if ( !op ) return;
   if ( g_pend_dev ) { dev_fetch( ); return; }
   g_link = g_pend_link;
@@ -758,9 +761,17 @@ void resident_idle( void )
   pend_done( );
 }
 
+void resident_idle( void )
+{
+  g_dos_ok = 1;
+  files_idle( );
+  resident_pend( );
+  g_dos_ok = 0;
+}
+
 static void pend_try( void )
 {
-  if ( g_pend_op && ( g_pend_dev || file_safe_now( ) ) ) resident_idle( );
+  if ( g_pend_op && ( g_pend_dev || file_safe_now( ) ) ) resident_pend( );
 }
 
 /* ---------------------------------------------------------- frame parse */
