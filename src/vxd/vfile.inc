@@ -44,7 +44,7 @@ BLK_PSP         equ 8               ; word: the resident part's PSP
 VF_CHUNK        equ 4096            ; FILE_RMAX (resident.cpp)
 IFSMgr_Ring0_FileIO equ 00400032h   ; Windows 95's own file service, from ring 0 (v0_*, below)
 R0_OPEN         equ 0D500h          ;   BX how (as INT 21h 6Ch), CX attributes, DL what to do, DH 0, ESI -> path: EAX = handle
-R0_READ         equ 0D600h          ;   EBX handle, ECX bytes, EDX position, ESI -> buffer: ECX = bytes done
+R0_READ         equ 0D600h          ;   EBX handle, ECX bytes, EDX position, ESI -> buffer: EAX = bytes done
 R0_WRITE        equ 0D601h
 R0_CLOSE        equ 0D700h          ;   EBX handle
 R0_SIZE         equ 0D800h          ;   EBX handle: EAX = the file's size
@@ -922,8 +922,7 @@ v0r_1:  mov     j_st, ST_OK
         mov     esi, offset j_buf + 11
         VxDcall IFSMgr_Ring0_FileIO
         jc      v0r_err
-        mov     j_n, ecx
-        mov     eax, ecx
+        mov     j_n, eax                        ; (the count comes back in EAX)
         cmp     eax, j_len
         jae     v0r_full
         or      eax, eax                        ; fewer than asked: the end, as it is now
@@ -991,8 +990,8 @@ v0w_2:  cmp     j_len, 0
         mov     esi, offset j_buf
         VxDcall IFSMgr_Ring0_FileIO
         jc      v0w_err
-        mov     j_n, ecx
-        cmp     ecx, j_len
+        mov     j_n, eax
+        cmp     eax, j_len
         jae     v0w_cl
         mov     j_keep, 0                       ; the disk is full
         jmp     v0w_cl
