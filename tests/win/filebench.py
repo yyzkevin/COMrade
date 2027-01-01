@@ -172,7 +172,7 @@ async def main(argv):
                 g, _, _ = await cm.read_file(ln)
                 check("long file name", g == b"long" * 700)
             if hasattr(cm, "list_dir"):
-                ents = await cm.list_dir(d)
+                ents = await cm.list_dir(d + "*.*")
                 names = [e["name"].upper() for e in ents]
                 check("directory list", "FBT.BIN" in names and (vmm < 0x400
                       or "FAST FILES LONG NAME.TEXT" in names))
