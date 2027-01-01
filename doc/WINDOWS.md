@@ -293,6 +293,42 @@ packet driver's link (the card is COMRADE's), a second link while one is there, 
 - **Plain DOS, or a COMRADE without this**: the tool reads the first megabyte over the link and searches it on the
   bridge's side, by the same rules.
 
+## Files inside Windows
+
+FILE_READ and FILE_WRITE keep one file open between the chunks of a transfer (doc/PROTOCOL.md, "One file
+kept open"), in the device as in the resident part.
+
+- **Windows 3.1**: DOS is the file system, so the device calls it (INT 21h run in the VM the request came in
+  on, as before), with the handle in the resident part's own table. If Windows ends with a file still open,
+  the resident part closes that handle itself.
+- **Windows 95**: the device uses Windows' own file service for ring 0 (`IFSMgr_Ring0_FileIO`: open or
+  create, read, write, close, size) in place of INT 21h in the VM: no VM's registers to save and no switch
+  into the VM and back for each call, long names as they are. That service may block, and a request arrives
+  on an interrupt, in the middle of whatever the VM was doing (called from there it stopped Windows within a
+  minute), so the device only notes the request and says "later"; the work is done at application time (the
+  shell's `CallAtAppyTime`, as for the link through Windows' TCP/IP), and the resident part, called as for
+  an event, fetches the answer and sends it. Meanwhile it keeps the request's frame where it came in, parses
+  nothing more on that link, and answers `BUSY` to file requests on the other (the bridge tries those again).
+  The way through ring 0 is taken for whole paths (`X:\...`) on C: and above, in plain ASCII; a path without
+  a drive, a floppy, and a name with other characters go the INT 21h way as before, and so do FILE_HASH,
+  FILE_ATTR and the directory list. If application time does not come (Windows itself is stuck), the request
+  gets no answer until it does.
+- A request that has to wait for DOS (the resident part asks the InDOS flag) no longer waits for DOS's idle
+  call alone, which a VM of Windows may never make: it is run as soon as the resident part is called again
+  and DOS is free.
+
+Measured on the test machines (86Box Pentium, QEMU), 1 MB of random bytes, KB/s write / read:
+
+| | before | file kept open | + larger chunks | + ring 0 (95) |
+|---|---|---|---|---|
+| Windows 95, link through Windows (`/win`) | 186 / 186 | 205 / 203 | 221 / 219 | 287 / 284 |
+| Windows 3.1 + Trumpet, `/win` | 58 / 96 | | 75 / 177 | |
+| Windows 95, serial 115200 (100 KB) | 9.8 / 9.9 | 10.1 / 10.1 | | 10.2 / 10.1 |
+
+The serial line is the wire's speed (11.5 KB/s at most) before and after. With two links in use at once,
+the serial one loses incoming bytes while Windows is busy with the other (a 1000-byte request of any kind:
+7 of 60 went unanswered): the UART overruns; that is the link, not the files.
+
 ## Not done yet
 
 - **Running it**: see "Where this stands" above. Windows 95 and real hardware come before this is merged.
@@ -304,6 +340,13 @@ packet driver's link (the card is COMRADE's), a second link while one is there, 
 - **`window_wait`'s trigger on more than windows**: the text of a field changing. It is one at a time; a window
   is matched by its title and class only, and the hook's own quick match only when the title is the one the window
   was made with. (Pixels, memory, ports, eight at once and acting by themselves: the triggers of doc/TRIGGERS.md.)
+- **The serial link while another link is busy** (Windows 95, measured on 86Box at 115200): the serial port's
+  interrupt is answered by the resident part in V86 mode, and Windows holds that off while it works in ring 0.
+  With the `/win` link carrying a file transfer at the same time, the UART's 16-byte FIFO overran now and then
+  (14 overruns, 11 requests of 1000 bytes unanswered out of 180; 5 of 180 with the build before the faster
+  transfers, 4 of 180 with this one held to 1 KB chunks). Serial by itself loses nothing: its bytes only come
+  while COMRADE waits for them. The cure is the device taking the port's interrupt in ring 0 and filling the
+  resident part's ring from there; not built. Until then a request lost that way times out at the bridge.
 - **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 

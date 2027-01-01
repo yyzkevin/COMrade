@@ -456,6 +456,12 @@ static void tcp_out( uint32_t rip, uint16_t lport, uint16_t rport, uint32_t seq,
   uint32_t s;
   unsigned room = link_room( LINK_NET );
 
+  /* Never offer more than the receive ring holds as frames of our MSS with
+     two to spare: a peer that sends a whole large request at once (a
+     FILE_WRITE of several kilobytes) would lose the ring's overflow and wait
+     out a retransmission. */
+  if ( room > mem.rxsize - 1200u ) room = mem.rxsize - 1200u;
+
   p16( t, lport ); p16( t + 2, rport );
   p32( t + 4, seq ); p32( t + 8, ( flags & F_ACK ) ? ack : 0 );
   t[12] = (uint8_t)( ( hl / 4 ) << 4 ); t[13] = flags;

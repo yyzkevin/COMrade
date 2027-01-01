@@ -41,7 +41,17 @@ WF_TRUNC        equ 1
 WF_APPEND       equ 2
 
 BLK_PSP         equ 8               ; word: the resident part's PSP
-VF_CHUNK        equ 1024            ; CHUNK_MAX (resident.cpp)
+VF_CHUNK        equ 4096            ; FILE_RMAX (resident.cpp)
+IFSMgr_Ring0_FileIO equ 00400032h   ; Windows 95's own file service, from ring 0 (v0_*, below)
+R0_OPEN         equ 0D500h          ;   BX how (as INT 21h 6Ch), CX attributes, DL what to do, DH 0, ESI -> path: EAX = handle
+R0_READ         equ 0D600h          ;   EBX handle, ECX bytes, EDX position, ESI -> buffer: EAX = bytes done
+R0_WRITE        equ 0D601h
+R0_CLOSE        equ 0D700h          ;   EBX handle
+R0_SIZE         equ 0D800h          ;   EBX handle: EAX = the file's size
+J_READ          equ 1                ; a job for application time (v0_*)
+J_WRITE         equ 2
+J_CLOSE         equ 3
+J_MAX           equ 4096
 VF_PATH_MAX     equ 259
 VF_RECORD         equ 320             ; room for what a search fills in (a DTA, or the long-name record)
 VF_HASH         equ 4096            ; a file is hashed in pieces of this, at most
@@ -97,6 +107,37 @@ vf_crc_tab      dd      000000000h, 01DB71064h, 03B6E20C8h, 026D930ACh
                 dd      076DC4190h, 06B6B51F4h, 04DB26158h, 05005713Ch
                 dd      0EDB88320h, 0F00F9344h, 0D6D6A3E8h, 0CB61B38Ch
                 dd      09B64C2B0h, 086D3D2D4h, 0A00AE278h, 0BDBDF21Ch
+vf_pathp        dd      0           ; -> the path in the request, vf_plen bytes
+vf_plen         dd      0
+vc_vm           dd      0           ; the file kept open between chunks (doc/PROTOCOL.md, "One file kept open"):
+vc_pos          dd      0           ;   the VM it was opened in, where its next byte is, how long it is,
+vc_size         dd      0
+vc_plen         dd      0
+vc_h0           dd      0           ;   Windows 95's handle, when vc_r0 (v0_*)
+vf_datap        dd      0           ; -> FILE_WRITE's bytes
+vc_handle       dw      0           ;   DOS's handle (in the resident part's table)
+vc_r0           db      0           ;   1: opened with Windows 95's ring 0 file service, not through DOS
+vf_r0n          db      0,0,0       ; (counts, for WIN_INFO's reader: requests answered that way)
+vc_mode         db      0           ;   0 none, 1 open to read, 2 to write
+vf_keep         db      0           ; this request: 1 the file may stay open
+vf_share        dw      0           ; 40h: open it denying nothing
+vc_path         db      VF_PATH_MAX+1 dup (0)
+j_state         db      0           ; 0 none, 1 waiting for application time or running, 2 done: to be fetched
+j_op            db      0
+j_nowait        db      0           ; a close nobody waits for
+j_keep          db      0
+j_flags         db      0
+j_st            db      0
+j_kicks         dw      0
+j_offset        dd      0
+j_len           dd      0
+j_n             dd      0
+j_total         dd      0
+j_rlen          dd      0
+j_plen          dd      0
+j_timer         dd      0
+j_path          db      VF_PATH_MAX+1 dup (0)
+j_buf           db      J_MAX+16 dup (0)    ; FILE_WRITE's bytes; then the answer (FILE_READ's bytes from +11)
 vf_state        db      128 dup (0)         ; the caller's registers, kept over the DOS calls
 
 _LDATA  ends
@@ -201,6 +242,9 @@ vf_path proc near
         ja      vfp_bad
         lea     esi, [edx+ebx+2]
         mov     vf_tail, esi
+        mov     vf_plen, ebx
+        lea     esi, [edx+2]
+        mov     vf_pathp, esi
         mov     ax, vf_in_off
         add     ax, 2
         mov     vf_path_off, ax
@@ -363,6 +407,7 @@ vf_open proc near
         mov     vf_si, ax
         mov     vf_di, 0
         mov     bx, vf_lfn_bx[esi*2]
+        or      bx, vf_share
         mov     dx, vf_lfn_dx[esi*2]
         xor     cx, cx
         mov     ax, 716Ch
@@ -380,11 +425,13 @@ vfo_plain:
         cmp     esi, 0
         je      vfo_p1
         mov     ax, 3D02h
-vfo_p1: call    vf_dos
+vfo_p1: or      ax, vf_share
+        call    vf_dos
         jnc     vfo_got
         cmp     esi, 0
         je      vfo_fail
 vfo_make:
+        mov     vf_keep, 0                      ; (made the old way: not one to keep)
         mov     dx, vf_path_off
         xor     cx, cx
         mov     ah, 3Ch
@@ -401,12 +448,605 @@ vfo_fail:
         ret
 vf_open endp
 
+;----------------------------------------------------------------------
+; One file kept open between the chunks of a transfer.  All of these run
+; between vf_psp_in and vf_psp_out.
+
+; vf_open for a request that may keep its file (vf_keep): opened denying
+; nothing, and if DOS will not have that, the old way and not kept.
+vf_open_k proc near
+        push    ecx
+        movzx   ecx, al
+        mov     vf_share, 0
+        cmp     vf_keep, 0
+        je      vok_1
+        mov     vf_share, 40h
+vok_1:  call    vf_open
+        jnc     vok_ok
+        cmp     vf_share, 0
+        je      vok_bad
+        mov     vf_share, 0
+        mov     vf_keep, 0
+        mov     eax, ecx
+        call    vf_open
+        jnc     vok_ok
+vok_bad:
+        pop     ecx
+        stc
+        ret
+vok_ok: pop     ecx
+        clc
+        ret
+vf_open_k endp
+
+; AL = 1 to read, 2 to write.  Zero flag: the open file is this request's
+; (same way, same VM, same path), and vf_handle is its handle.
+vc_same proc near
+        push    esi
+        push    edi
+        push    ecx
+        cmp     vc_r0, 0
+        jne     vcs_x
+        cmp     al, vc_mode
+        jne     vcs_x
+        mov     ecx, vf_vm
+        cmp     ecx, vc_vm
+        jne     vcs_x
+        mov     ecx, vf_plen
+        cmp     ecx, vc_plen
+        jne     vcs_x
+        mov     esi, vf_pathp
+        mov     edi, offset vc_path
+        cld
+        repe    cmpsb
+        jne     vcs_x
+        mov     cx, vc_handle
+        mov     vf_handle, cx
+        cmp     al, al
+vcs_x:  pop     ecx
+        pop     edi
+        pop     esi
+        ret
+vc_same endp
+
+; The file just opened (vf_handle) is the one kept: AL = 1 or 2.
+vc_note proc near
+        push    esi
+        push    edi
+        push    ecx
+        mov     vc_mode, al
+        mov     vc_r0, 0
+        mov     cx, vf_handle
+        mov     vc_handle, cx
+        mov     ecx, vf_vm
+        mov     vc_vm, ecx
+        mov     vc_pos, 0
+        mov     ecx, vf_plen
+        mov     vc_plen, ecx
+        mov     esi, vf_pathp
+        mov     edi, offset vc_path
+        cld
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        ret
+vc_note endp
+
+; Close the kept file, if there is one.
+vc_drop proc near
+        cmp     vc_mode, 0
+        je      vcd_x
+        mov     vc_mode, 0
+        cmp     vc_r0, 0
+        jne     v0_close
+        mov     bx, vc_handle
+        mov     ah, 3Eh
+        call    vf_dos
+vcd_x:  ret
+vc_drop endp
+
+; Tell the resident part what is kept (RQ_FH): 0 nothing; on Windows 3.1
+; the handle + 1, which is DOS's own and the resident part can close when
+; Windows has gone; FFFFh on Windows 95, whose handles end with it.
+vc_tell proc near
+        push    eax
+        push    esi
+        xor     eax, eax
+        cmp     vc_mode, 0
+        je      vct_1
+        mov     ax, 0FFFFh
+        cmp     vmm_ver, 0400h
+        jae     vct_1
+        mov     ax, vc_handle
+        inc     ax
+vct_1:  mov     esi, vf_blk
+        mov     [esi+RQ_FH], ax
+        pop     esi
+        pop     eax
+        ret
+vc_tell endp
+
+;----------------------------------------------------------------------
+; Windows 95 only: FILE_READ and FILE_WRITE with Windows' own file service
+; for ring 0 (IFSMgr_Ring0_FileIO) in place of INT 21h run in the VM: no
+; VM's registers to keep and no switch into it and back for every call,
+; long names as they are, and a handle that is no VM's, so the file kept
+; between chunks is there wherever the next request comes in.
+;
+; The service may block, and a request comes in on an interrupt in whatever
+; the VM was doing - possibly a file call of its own, half done.  (Called
+; from there it stopped Windows within a minute.)  So the request is only
+; noted here (v0_queue) and the resident part told "later" (RQ_LATER); the
+; work is done at application time (v0_appy, through the shell, as wnet.inc
+; gets its own), and the resident part, called as for an event (ev_tsr),
+; fetches the answer with FILE_READ and a payload of one byte (v0_fetch).
+; It keeps the request's frame where it is meanwhile and answers nothing
+; else that touches files.  The handle is closed the same way (a job with
+; no answer); a request that must wait for that is run again when it is
+; done (RQ_LATER = 2).
+;
+; Tried when the resident part can wait (RQ_HOLD), the path is a whole one
+; ("X:\..."; ring 0 has no current drive or directory), on C: or above (a
+; floppy with no disk in it asks questions better asked in the VM), and
+; plain ASCII (the service takes Windows' character set, the request has
+; DOS's).  Everything else goes the INT 21h way as before.
+
+
+; Carry clear: this request may go to ring 0.  (vf_len is set.)
+v0_ok   proc near
+        push    esi
+        push    ecx
+        cmp     vmm_ver, 0400h
+        jb      v0k_no
+        cmp     j_state, 0
+        jne     v0k_no
+        mov     esi, vf_blk
+        cmp     word ptr [esi+RQ_HOLD], 0
+        je      v0k_no
+        cmp     vf_len, J_MAX
+        ja      v0k_no
+        cmp     vc_mode, 0                      ; a file kept open through DOS: that way goes on
+        je      v0k_1
+        cmp     vc_r0, 0
+        je      v0k_no
+v0k_1:  mov     esi, vf_pathp
+        mov     ecx, vf_plen
+        cmp     ecx, 4
+        jb      v0k_no
+        mov     al, [esi]
+        and     al, 0DFh
+        cmp     al, 'C'
+        jb      v0k_no
+        cmp     al, 'Z'
+        ja      v0k_no
+        cmp     word ptr [esi+1], 5C3Ah         ; ":\"
+        jne     v0k_no
+v0k_2:  test    byte ptr [esi], 80h
+        jnz     v0k_no
+        inc     esi
+        loop    v0k_2
+        pop     ecx
+        pop     esi
+        clc
+        ret
+v0k_no: pop     ecx
+        pop     esi
+        stc
+        ret
+v0_ok   endp
+
+; Ask for application time for the job.  Carry: Windows gives none (yet).
+v0_ask  proc near
+        pushad
+        mov     j_state, 1
+        push    0
+        push    0
+        push    0
+        push    offset v0_appy
+        VxDcall SHELL_CallAtAppyTime
+        add     esp, 16
+        or      eax, eax
+        popad
+        jnz     v0a_ok
+        mov     j_state, 0
+        stc
+        ret
+v0a_ok: clc
+        ret
+v0_ask  endp
+
+; Note the request (AL = J_READ or J_WRITE) and ask for its time.  Carry:
+; not taken.
+v0_queue proc near
+        push    esi
+        push    edi
+        push    ecx
+        mov     j_op, al
+        mov     j_nowait, 0
+        mov     cl, vf_keep
+        mov     j_keep, cl
+        mov     cl, vf_flags
+        mov     j_flags, cl
+        mov     ecx, vf_offset
+        mov     j_offset, ecx
+        mov     ecx, vf_len
+        mov     j_len, ecx
+        mov     ecx, vf_plen
+        mov     j_plen, ecx
+        mov     esi, vf_pathp
+        mov     edi, offset j_path
+        cld
+        rep     movsb
+        mov     byte ptr [edi], 0
+        cmp     al, J_WRITE
+        jne     v0q_1
+        mov     ecx, vf_len
+        mov     esi, vf_datap
+        mov     edi, offset j_buf
+        rep     movsb
+v0q_1:  pop     ecx
+        pop     edi
+        pop     esi
+        call    v0_ask
+        ret
+v0_queue endp
+
+; The answer to a request that was queued, or must wait for a close: none
+; now (RQ_LATER = 1).
+v0_later proc near
+        push    esi
+        mov     esi, vf_blk
+        mov     word ptr [esi+RQ_LATER], 1
+        pop     esi
+        call    vc_tell
+        or      eax, -1
+        ret
+v0_later endp
+
+; A request for the INT 21h way finds a file open the ring 0 way: that is
+; closed first, at its time, and the request run again (or, if the resident
+; part cannot wait, left to its own DOS calls).
+v0_bump proc near
+        cmp     j_state, 0
+        jne     v0b_no
+        mov     esi, vf_blk
+        cmp     word ptr [esi+RQ_HOLD], 0
+        je      v0b_no
+        mov     j_op, J_CLOSE
+        mov     j_nowait, 0
+        call    v0_ask
+        jc      v0b_no
+        jmp     v0_later
+v0b_no: call    vc_tell
+        or      eax, -1
+        ret
+v0_bump endp
+
+; Application time (the shell's call: C, our registers kept).
+v0_appy proc near
+        pushad
+        cmp     j_state, 1
+        jne     v0y_x
+        cmp     j_op, J_READ
+        je      v0y_r
+        cmp     j_op, J_WRITE
+        je      v0y_w
+        call    vc_drop                         ; J_CLOSE
+        mov     j_rlen, 0
+        cmp     j_nowait, 0
+        je      v0y_d
+        mov     j_state, 0
+        jmp     v0y_x
+v0y_r:  mov     j_n, 0
+        mov     j_total, 0
+        call    v0_read
+        mov     edi, offset j_buf
+        mov     al, j_st
+        mov     [edi], al
+        mov     eax, j_total
+        mov     [edi+1], eax
+        mov     eax, j_offset
+        mov     [edi+5], eax
+        mov     eax, j_n
+        mov     [edi+9], ax
+        add     eax, 11
+        mov     j_rlen, eax
+        jmp     v0y_d
+v0y_w:  mov     j_n, 0
+        call    v0_write
+        mov     edi, offset j_buf
+        mov     al, j_st
+        mov     [edi], al
+        mov     eax, j_n
+        mov     [edi+1], eax
+        mov     j_rlen, 5
+v0y_d:  mov     j_kicks, 0
+        mov     j_state, 2
+        call    v0_kick
+v0y_x:  popad
+        ret
+v0_appy endp
+
+; Have the resident part come for the answer; and again every 10 ms until it
+; has (its core may be busy when we call).
+v0_kick proc near
+        pushad
+        mov     esi, offset ev_tsr
+        call    sys_event
+        cmp     j_timer, 0
+        jne     v0i_x
+        mov     eax, 10
+        xor     edx, edx
+        mov     esi, offset v0_tick
+        VxDcall VMM_Set_Global_Time_Out
+        mov     j_timer, esi
+v0i_x:  popad
+        ret
+v0_kick endp
+
+v0_tick proc near
+        mov     j_timer, 0
+        cmp     j_state, 2
+        jne     v0t_x
+        inc     j_kicks
+        call    v0_kick
+v0t_x:  ret
+v0_tick endp
+
+; FILE_READ with a payload of one byte, from the resident part alone: the
+; job's answer, if it is done.  RQ_LATER = 3 with an answer to send, 2 with
+; none (a close: the request that waited is to be run again).
+v0_fetch proc near
+        cmp     j_state, 2
+        jne     v0f_no
+        mov     ecx, j_rlen
+        cmp     ecx, ebp
+        ja      v0f_no
+        push    esi
+        mov     esi, vf_blk
+        mov     word ptr [esi+RQ_LATER], 3
+        or      ecx, ecx
+        jnz     v0f_1
+        mov     word ptr [esi+RQ_LATER], 2
+v0f_1:  mov     esi, offset j_buf
+        cld
+        rep     movsb
+        pop     esi
+        mov     j_state, 0
+        call    vc_tell
+        mov     eax, j_rlen
+        ret
+v0f_no: or      eax, -1
+        ret
+v0_fetch endp
+
+; (vc_drop's other half) close Windows 95's handle.  Application time only.
+v0_close proc near
+        mov     vc_r0, 0
+        push    ebx
+        mov     eax, R0_CLOSE
+        mov     ebx, vc_h0
+        VxDcall IFSMgr_Ring0_FileIO
+        pop     ebx
+        ret
+v0_close endp
+
+; AL = 1 or 2.  Zero flag: the file kept open is the job's, opened this way.
+v0_same proc near
+        push    esi
+        push    edi
+        push    ecx
+        cmp     vc_r0, 1
+        jne     v0s_x
+        cmp     al, vc_mode
+        jne     v0s_x
+        mov     ecx, j_plen
+        cmp     ecx, vc_plen
+        jne     v0s_x
+        mov     esi, offset j_path
+        mov     edi, offset vc_path
+        cld
+        repe    cmpsb
+v0s_x:  pop     ecx
+        pop     edi
+        pop     esi
+        ret
+v0_same endp
+
+; Open the job's path: BX = how, DX = what to do, AL = 1 or 2.  Carry if
+; Windows would not (AX = why).
+v0_open proc near
+        push    esi
+        push    edi
+        push    ecx
+        push    eax
+        call    vc_drop
+        mov     eax, R0_OPEN
+        xor     ecx, ecx
+        mov     esi, offset j_path
+        VxDcall IFSMgr_Ring0_FileIO
+        jc      v0o_no
+        mov     vc_h0, eax
+        pop     eax
+        mov     vc_mode, al
+        mov     vc_r0, 1
+        mov     ecx, j_plen
+        mov     vc_plen, ecx
+        mov     esi, offset j_path
+        mov     edi, offset vc_path
+        cld
+        rep     movsb
+        pop     ecx
+        pop     edi
+        pop     esi
+        clc
+        ret
+v0o_no: pop     ecx                             ; (the mode; AX is the error)
+        pop     ecx
+        pop     edi
+        pop     esi
+        stc
+        ret
+v0_open endp
+
+; EAX = the open file's size now.
+v0_size proc near
+        push    ebx
+        mov     eax, R0_SIZE
+        mov     ebx, vc_h0
+        VxDcall IFSMgr_Ring0_FileIO
+        jnc     v0z_1
+        xor     eax, eax
+v0z_1:  pop     ebx
+        ret
+v0_size endp
+
+; The job's FILE_READ: j_st, j_total, j_n, and the bytes at j_buf + 11.
+v0_read proc near
+        mov     al, 1
+        call    v0_same
+        je      v0r_1
+        mov     al, 1
+        mov     bx, 0040h                       ; to read, denying nothing
+        mov     dx, 0001h                       ; it must be there
+        call    v0_open
+        jc      v0r_bad
+        call    v0_size
+        mov     vc_size, eax
+v0r_1:  mov     j_st, ST_OK
+        mov     eax, R0_READ
+        mov     ebx, vc_h0
+        mov     ecx, j_len
+        mov     edx, j_offset
+        mov     esi, offset j_buf + 11
+        VxDcall IFSMgr_Ring0_FileIO
+        jc      v0r_err
+        mov     j_n, eax                        ; (the count comes back in EAX)
+        cmp     eax, j_len
+        jae     v0r_full
+        or      eax, eax                        ; fewer than asked: the end, as it is now
+        jnz     v0r_2
+        mov     ecx, j_offset
+        cmp     ecx, vc_size
+        jae     v0r_nk
+v0r_2:  add     eax, j_offset
+        mov     vc_size, eax
+        jmp     v0r_nk
+v0r_full:
+        add     eax, j_offset
+        cmp     eax, vc_size
+        jb      v0r_cl
+        je      v0r_nk                          ; that was the last of it
+        push    eax
+        call    v0_size                         ; it grew
+        mov     vc_size, eax
+        pop     ecx
+        cmp     ecx, eax
+        jae     v0r_nk
+        jmp     v0r_cl
+v0r_err:
+        call    vf_err
+        mov     j_st, al
+v0r_nk: mov     j_keep, 0
+v0r_cl: mov     eax, vc_size
+        mov     j_total, eax
+        cmp     j_keep, 0
+        jne     v0r_ok
+        call    vc_drop
+v0r_ok: ret
+v0r_bad:
+        call    vf_err
+        mov     j_st, al
+        ret
+v0_read endp
+
+; The job's FILE_WRITE: j_st and j_n.
+v0_write proc near
+        test    j_flags, WF_TRUNC
+        jnz     v0w_new
+        mov     al, 2
+        call    v0_same
+        je      v0w_1
+        mov     dx, 0011h                       ; open it, or make it
+        jmp     v0w_op
+v0w_new:
+        mov     dx, 0012h                       ; cut it, or make it
+v0w_op: mov     al, 2
+        mov     bx, 0042h                       ; to read and write, denying nothing
+        call    v0_open
+        jc      v0w_bad
+v0w_1:  mov     j_st, ST_OK
+        mov     edx, j_offset
+        test    j_flags, WF_APPEND
+        jz      v0w_2
+        call    v0_size
+        mov     edx, eax
+v0w_2:  cmp     j_len, 0
+        je      v0w_cl
+        mov     eax, R0_WRITE
+        mov     ebx, vc_h0
+        mov     ecx, j_len
+        mov     esi, offset j_buf
+        VxDcall IFSMgr_Ring0_FileIO
+        jc      v0w_err
+        mov     j_n, eax
+        cmp     eax, j_len
+        jae     v0w_cl
+        mov     j_keep, 0                       ; the disk is full
+        jmp     v0w_cl
+v0w_err:
+        call    vf_err
+        mov     j_st, al
+        mov     j_keep, 0
+v0w_cl: cmp     j_keep, 0
+        jne     v0w_ok
+        call    vc_drop                         ; the last chunk: closed, so on the disk, before the answer goes
+v0w_ok: ret
+v0w_bad:
+        call    vf_err
+        mov     j_st, al
+        ret
+v0_write endp
+
 vf_close proc near
         mov     bx, vf_handle
         mov     ah, 3Eh
         call    vf_dos
         ret
 vf_close endp
+
+; FILE_READ with no payload at all, from the resident part alone: close the
+; kept file (the transfer stopped coming, or another request is here).
+vf_release proc near
+        call    vf_setup
+        cmp     vc_mode, 0
+        je      vrl_1
+        cmp     vc_r0, 0
+        je      vrl_0
+        cmp     j_state, 0                      ; Windows 95's own handle: closed at application time
+        jne     vrl_1
+        mov     j_op, J_CLOSE
+        mov     j_nowait, 1
+        mov     esi, vf_blk
+        cmp     word ptr [esi+RQ_HOLD], 0
+        je      vrl_9
+        mov     j_nowait, 0
+vrl_9:  call    v0_ask
+        jc      vrl_1
+        cmp     j_nowait, 0
+        jne     vrl_1
+        mov     word ptr [esi+RQ_LATER], 1      ; and whoever asked waits for that
+        jmp     vrl_1
+vrl_0:  call    vf_begin
+        call    vf_psp_in
+        call    vc_drop
+        call    vf_psp_out
+        call    vf_end
+vrl_1:  call    vc_tell
+        xor     eax, eax
+        ret
+vf_release endp
 
 ; Move the file's position: AL = from where (0 start, 2 end), EDX = offset.
 ; EAX = the new position, 0 if DOS refused.
@@ -429,12 +1069,24 @@ vf_seek endp
 ; FILE_READ [path length:2][path][offset:4][max:2]
 ;        -> [status][file size:4][offset:4][n:2][n bytes]
 vf_do_read proc near
+        or      ecx, ecx
+        jz      vf_release
+        cmp     ecx, 1
+        je      v0_fetch
         call    vf_setup
         mov     eax, 6
         call    vf_path
         jc      vf_not_mine
         mov     esi, vf_tail
-        mov     eax, [esi]
+        mov     vf_keep, 0
+        lea     eax, [esi+7]
+        sub     eax, edx
+        cmp     eax, ecx
+        ja      vrd_0                           ; no flags byte: an older bridge
+        mov     al, [esi+6]
+        and     al, 1                           ; RF_KEEP
+        mov     vf_keep, al
+vrd_0:  mov     eax, [esi]
         mov     vf_offset, eax
         movzx   eax, word ptr [esi+4]
         cmp     eax, VF_CHUNK
@@ -449,26 +1101,55 @@ vrd_2:  mov     vf_len, eax
         mov     vf_total, 0
         mov     vf_n, 0
         call    vf_zterm
+        call    v0_ok
+        jc      vrd_dos
+        mov     al, J_READ
+        call    v0_queue
+        jc      vrd_dos
+        call    vf_unterm
+        jmp     v0_later
+vrd_dos:
+        cmp     vc_mode, 0
+        je      vrd_go
+        cmp     vc_r0, 0
+        je      vrd_go
+        call    vf_unterm
+        jmp     v0_bump
+vrd_go:
         call    vf_begin
         call    vf_psp_in
+        mov     al, 1
+        call    vc_same
+        je      vrd_have
+        call    vc_drop
         xor     al, al
-        call    vf_open
+        call    vf_open_k
         jnc     vrd_3
         call    vf_err
         mov     vf_st, al
         jmp     vrd_out
-vrd_3:  mov     al, 2
+vrd_3:  mov     al, 1
+        call    vc_note
+        mov     al, 2
         xor     edx, edx
         call    vf_seek                         ; the end: the file's size
-        mov     vf_total, eax
+        mov     vc_size, eax
+        mov     vc_pos, eax
+vrd_have:
+        mov     eax, vf_offset
+        cmp     eax, vc_pos
+        je      vrd_5
         xor     al, al
         mov     edx, vf_offset
         call    vf_seek
-        mov     vf_st, ST_OK
+        mov     vc_pos, eax
+vrd_5:  mov     vf_st, ST_OK
         mov     eax, vf_offset
-        cmp     eax, vf_total
-        jae     vrd_cl                          ; at or past the end: no bytes
-        mov     ax, vf_out_seg
+        cmp     eax, vc_size
+        jb      vrd_6
+        cmp     vf_keep, 0
+        je      vrd_nk                          ; at or past the end: no bytes (kept open, it may have grown: ask)
+vrd_6:  mov     ax, vf_out_seg
         mov     vf_ds, ax
         mov     dx, vf_out_off
         add     dx, 11
@@ -479,15 +1160,47 @@ vrd_3:  mov     al, 2
         jc      vrd_err
         movzx   eax, ax
         mov     vf_n, eax
+        add     vc_pos, eax
+        cmp     eax, vf_len
+        jae     vrd_full
+        or      eax, eax                        ; fewer than asked: the end, as it is now
+        jnz     vrd_7
+        mov     ecx, vf_offset
+        cmp     ecx, vc_size
+        jae     vrd_nk
+vrd_7:  add     eax, vf_offset
+        mov     vc_size, eax
+        jmp     vrd_nk
+vrd_full:
+        mov     eax, vc_pos
+        cmp     eax, vc_size
+        jb      vrd_cl
+        je      vrd_nk                          ; that was the last of it
+        mov     al, 2                           ; it grew: how long is it now
+        xor     edx, edx
+        call    vf_seek
+        mov     vc_size, eax
+        xor     al, al
+        mov     edx, vc_pos
+        call    vf_seek
+        mov     eax, vc_pos
+        cmp     eax, vc_size
+        jae     vrd_nk
         jmp     vrd_cl
 vrd_err:
         call    vf_err
         mov     vf_st, al
-vrd_cl: call    vf_close
+vrd_nk: mov     vf_keep, 0
+vrd_cl: mov     eax, vc_size
+        mov     vf_total, eax
+        cmp     vf_keep, 0
+        jne     vrd_out
+        call    vc_drop
 vrd_out:
         call    vf_psp_out
         call    vf_end
         call    vf_unterm
+        call    vc_tell
         mov     edi, vf_outp
         mov     al, vf_st
         mov     [edi], al
@@ -530,28 +1243,62 @@ vf_do_write proc near
         mov     ax, vf_in_off
         add     ax, si
         mov     vf_data_off, ax
+        add     esi, edx
+        mov     vf_datap, esi
         mov     vf_n, 0
+        mov     al, vf_flags
+        shr     al, 2
+        and     al, 1                           ; WF_KEEP
+        mov     vf_keep, al
         call    vf_zterm
+        call    v0_ok
+        jc      vwr_dos
+        mov     al, J_WRITE
+        call    v0_queue
+        jc      vwr_dos
+        call    vf_unterm
+        jmp     v0_later
+vwr_dos:
+        cmp     vc_mode, 0
+        je      vwr_go
+        cmp     vc_r0, 0
+        je      vwr_go
+        call    vf_unterm
+        jmp     v0_bump
+vwr_go:
         call    vf_begin
         call    vf_psp_in
+        test    vf_flags, WF_TRUNC
+        jnz     vwr_new
+        mov     al, 2
+        call    vc_same
+        je      vwr_have
+vwr_new:
+        call    vc_drop
         mov     al, 1
         test    vf_flags, WF_TRUNC
         jz      vwr_1
         mov     al, 2
-vwr_1:  call    vf_open
+vwr_1:  call    vf_open_k
         jnc     vwr_2
         call    vf_err
         mov     vf_st, al
         jmp     vwr_out
-vwr_2:  test    vf_flags, WF_APPEND
+vwr_2:  mov     al, 2
+        call    vc_note
+vwr_have:
+        test    vf_flags, WF_APPEND
         jz      vwr_3
         mov     al, 2
         xor     edx, edx
         jmp     vwr_4
-vwr_3:  xor     al, al
-        mov     edx, vf_offset
+vwr_3:  mov     edx, vf_offset
+        cmp     edx, vc_pos
+        je      vwr_5
+        xor     al, al
 vwr_4:  call    vf_seek
-        mov     vf_st, ST_OK
+        mov     vc_pos, eax
+vwr_5:  mov     vf_st, ST_OK
         cmp     vf_len, 0
         je      vwr_cl                          ; no bytes: the file is made, or cut, and that is all
         mov     ax, vf_in_seg
@@ -564,15 +1311,23 @@ vwr_4:  call    vf_seek
         jc      vwr_err
         movzx   eax, ax
         mov     vf_n, eax
+        add     vc_pos, eax
+        cmp     eax, vf_len
+        jae     vwr_cl
+        mov     vf_keep, 0                      ; the disk is full
         jmp     vwr_cl
 vwr_err:
         call    vf_err
         mov     vf_st, al
-vwr_cl: call    vf_close
+        mov     vf_keep, 0
+vwr_cl: cmp     vf_keep, 0
+        jne     vwr_out
+        call    vc_drop                         ; the last chunk: on the disk before the answer goes
 vwr_out:
         call    vf_psp_out
         call    vf_end
         call    vf_unterm
+        call    vc_tell
         mov     edi, vf_outp
         mov     al, vf_st
         mov     [edi], al

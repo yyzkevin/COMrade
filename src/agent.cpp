@@ -70,6 +70,10 @@
 static char dg_anchor;
 static unsigned dgroup( void ) { return FP_SEG( (void __far *)&dg_anchor ); }
 
+/* The network link's parse buffer is the startup stack (build.sh: option
+   stack), as much of it as this: one FILE_WRITE of 4096 bytes with its path. */
+#define NET_INBUF_MAX 4480UL
+
 /* Lowest stack offset in DGROUP (Watcom startup): the startup stack sits
    above all static data. */
 extern "C" unsigned _STACKLOW;
@@ -824,7 +828,7 @@ int main( void )
        (dead once resident), kept as far as it is needed. */
     unsigned long st = (unsigned long)dgroup( ) * 16UL + _STACKLOW;
     unsigned long pd = (unsigned long)net_pad_seg( ) * 16UL;
-    wbuf = pd - st > 2048UL ? 2048u : (unsigned)( pd - st );
+    wbuf = pd - st > NET_INBUF_MAX ? (unsigned)NET_INBUF_MAX : (unsigned)( pd - st );
     keep = dgroup( ) + ( _STACKLOW + wbuf + 15u ) / 16u;
   }
 
@@ -980,11 +984,14 @@ int main( void )
       unsigned long pd = (unsigned long)net_pad_seg( ) * 16UL;
       net_move_rx( (uint8_t __far *)MK_FP( net_end_seg( ), 0 ), NET_RXRING );
       resident_set_net_inbuf( (uint8_t __far *)MK_FP( dgroup( ), _STACKLOW ),
-                              pd - st > 2048UL ? 2048u : (unsigned)( pd - st ) );
+                              pd - st > NET_INBUF_MAX ? (unsigned)NET_INBUF_MAX : (unsigned)( pd - st ) );
     } else {
-      unsigned n;
-      uint8_t __far *p = resident_serial_inbuf( &n );   /* idle without serial */
-      resident_set_net_inbuf( p, n );
+      /* Without serial too: the startup stack lies below the network code,
+         so it is kept anyway, and is the larger buffer. */
+      unsigned long st = (unsigned long)dgroup( ) * 16UL + _STACKLOW;
+      unsigned long pd = (unsigned long)net_pad_seg( ) * 16UL;
+      resident_set_net_inbuf( (uint8_t __far *)MK_FP( dgroup( ), _STACKLOW ),
+                              pd - st > NET_INBUF_MAX ? (unsigned)NET_INBUF_MAX : (unsigned)( pd - st ) );
     }
     net_start( );
   }

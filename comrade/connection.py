@@ -140,6 +140,9 @@ class ConnectionManager:
         self.op_timeout = op_timeout
         self.liveness_timeout = liveness_timeout   # PING deadline after a request times out
         self.chunk_max = chunk_max
+        self.read_max = None            # FILE_READ / FILE_WRITE sizes, when the machine names them (HELLO)
+        self.write_max = None
+        self.file_keep = False          # it keeps a file open between chunks when asked
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
@@ -436,8 +439,7 @@ class ConnectionManager:
         if op == Op.HELLO:
             self.hellos += 1                      # an agent announcing itself: (re)started on this line
             self.hello = protocol.unpack_hello(payload)
-            if self.hello.get("chunk_max"):
-                self.chunk_max = self.hello["chunk_max"]
+            self._note_hello()
             self.console_mode = False
             self.connected.set()
             log.info("HELLO: %s", self.hello)
@@ -614,12 +616,21 @@ class ConnectionManager:
         finally:
             self._pending.pop(rid, None)
 
+    def _note_hello(self):
+        """What the machine said it takes: per link and mode, so every HELLO is looked at."""
+        h = self.hello or {}
+        if h.get("chunk_max"):
+            self.chunk_max = h["chunk_max"]
+        f = h.get("files") or {}
+        self.read_max = f.get("read_max") or None          # None: chunk_max
+        self.write_max = f.get("write_max") or None
+        self.file_keep = bool(f.get("keep_open"))
+
     async def probe(self, timeout: float | None = None) -> dict:
         op, payload = await self.request(Op.PING, b"", timeout)   # agent replies HELLO
         if op == Op.HELLO:
             self.hello = protocol.unpack_hello(payload)
-            if self.hello.get("chunk_max"):
-                self.chunk_max = self.hello["chunk_max"]
+            self._note_hello()
             self.connected.set()
         return self.hello or {}
 
@@ -697,7 +708,7 @@ class ConnectionManager:
                 await asyncio.sleep(0.1)
         raise TimeoutError("DOS stayed busy (no safe window for file I/O)")
 
-    async def _read_chunk(self, path, off, want, timeout, tries=3):
+    async def _read_chunk(self, path, off, want, timeout, tries=3, more=False):
         """Fetch one FILE_READ chunk, retrying a corrupt/dropped reply. A frame
         damaged on a real serial link is rejected by the framer (-> request
         timeout) or by unpack (-> ProtocolError); FILE_READ is idempotent, so we
@@ -707,7 +718,8 @@ class ConnectionManager:
         for attempt in range(tries):
             try:
                 _op, payload = await self._request_retry_busy(
-                    Op.FILE_READ, protocol.pack_file_read(path, off, want), timeout)
+                    Op.FILE_READ, protocol.pack_file_read(
+                        path, off, want, protocol.RF_KEEP if (more and self.file_keep) else 0), timeout)
                 return protocol.unpack_file_data(payload)
             except (TimeoutError, protocol.ProtocolError) as exc:
                 last = exc
@@ -720,14 +732,14 @@ class ConnectionManager:
         """Read a file (length<0 = to EOF), reassembling chunk_max-sized FILE_READ
         replies. Retries on BUSY (DOS not in a safe window). Returns
         (data, total_size, eof)."""
-        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        chunk = self.read_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
         buf = bytearray()
         off = offset
         remaining = -1 if (length is None or length < 0) else length
         total = 0
         while remaining != 0:
             want = chunk if remaining < 0 else min(chunk, remaining)
-            info = await self._read_chunk(path, off, want, timeout)
+            info = await self._read_chunk(path, off, want, timeout, more=remaining < 0 or remaining > want)
             if info["status"] not in (Status.OK, Status.EOF):
                 raise DosError(info["status"], "file read failed")
             total = info["total"]
@@ -747,7 +759,7 @@ class ConnectionManager:
         """Write data in chunk_max-sized FILE_WRITE chunks. mode='overwrite' sets
         WF_TRUNC on the FIRST chunk only (truncate, then plain seeked writes for
         the rest); mode='append' sets WF_APPEND on every chunk. Retries on BUSY."""
-        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        chunk = self.write_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
         append = (mode == "append")
         written = 0
         off = 0
@@ -756,6 +768,8 @@ class ConnectionManager:
             first = False
             piece = data[off:off + chunk]
             flags = protocol.WF_APPEND if append else (protocol.WF_TRUNC if off == 0 else 0)
+            if self.file_keep and off + len(piece) < len(data):
+                flags |= protocol.WF_KEEP          # more follows: the last chunk goes without, and closes the file
             _op, payload = await self._request_retry_busy(
                 Op.FILE_WRITE, protocol.pack_file_write(path, flags, off, piece), timeout)
             info = protocol.unpack_file_wrok(payload)
@@ -787,13 +801,14 @@ class ConnectionManager:
             crc = 0
             sha = hashlib.sha256()
             written = total = 0
-            chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+            chunk = self.read_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
             off = offset
             remaining = -1 if (length is None or length < 0) else length
             with open(dest_path, "wb") as fh:
                 while remaining != 0:
                     want = chunk if remaining < 0 else min(chunk, remaining)
-                    info = await self._read_chunk(path, off, want, timeout)
+                    info = await self._read_chunk(path, off, want, timeout,
+                                                  more=remaining < 0 or remaining > want)
                     if info["status"] not in (Status.OK, Status.EOF):
                         raise DosError(info["status"], "file read failed")
                     total = info["total"]
