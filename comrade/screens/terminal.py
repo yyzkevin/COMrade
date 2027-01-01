@@ -143,7 +143,7 @@ def _label(form: dict, f: dict) -> str:
         s = re.split(r"\s{2,}", re.sub(r"[\s.:=>]+$", "", s).strip())[-1]
         if re.search(r"\w", s):
             return s
-    return _clean(re.sub(r"\*{4,}|={4,}|-{4,}", " ", str(f.get("label") or "")))[:40].rstrip()
+    return _clean(re.sub(r"\*{4,}|={4,}|-{4,}", " ", str(f.get("label") or "")))[:60].rstrip()
 
 
 def _line(form: dict, f: dict) -> str:
