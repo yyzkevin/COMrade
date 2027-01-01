@@ -90,7 +90,8 @@ screen(at="Library type", keys="{F4}")                                        th
 - **The answer** is the exact text (never OCR), the cursor, whether the keyboard is locked and why, and every input field: number, label,
   row/column, length, value. A hidden field (a password) is marked and its value is never shown. `screen_read` gives the same as JSON.
 - **`fill`** clears each field and types the value, then `text` and `keys` follow. A field is named by its number, its label (the whole, its
-  beginning or a part; `Library#2` is the second with that label; `command` is the command line), or the text on its line in a list. When a
+  beginning or a part; `Library#2` is the second with that label; `command` is the command line), `row,column`, or the text on its line in a list. A value of several lines
+  fills the fields under each other, as in an editor. When a
   name fits none or several, or a value is too long, nothing is typed and the answer lists the fields.
 - **Keys**: `{Enter}` `{F1}`..`{F24}` (also `{Shift+F1}` = `{F13}`) `{PageUp}` `{PageDown}` `{FieldExit}` `{Field+}` `{Field-}` `{Reset}`
   `{Attn}` `{SysReq}` `{Help}` `{Home}` `{Tab}` `{Backtab}` `{Dup}` `{Clear}` `{Print}` `{EraseInput}` `{Insert}` `{Delete}` `{Backspace}` and the

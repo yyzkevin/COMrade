@@ -1589,7 +1589,8 @@ def _picture(png: bytes) -> ImageContent:
                       "keyboard's state and the input fields with their numbers, labels and values. There `fill` fills in fields first "
                       "(each is cleared, so nothing old stays), by label, by number, or by the text on their line in a list: "
                       "fill={\"Library\": \"TEST\", \"Text\": \"My library\"}, keys=\"{Enter}\"; a CL command: "
-                      "fill={\"command\": \"WRKACTJOB\"}, keys=\"{Enter}\"; option 5 beside QGPL in a list: fill={\"QGPL\": \"5\"}. "
+                      "fill={\"command\": \"WRKACTJOB\"}, keys=\"{Enter}\"; option 5 beside QGPL in a list: fill={\"QGPL\": \"5\"}; a value of several lines fills the "
+                      "fields under each other (an editor's lines). "
                       "Keys: {Enter} {F1}..{F24} {PageUp} {PageDown} {FieldExit} {Tab} {Reset} {Attn} {SysReq} {Help}. It waits by "
                       "itself until the system has answered and unlocked the keyboard, between keys too (\"{F3}{F3}\" leaves two screens), so "
                       "`until` is seldom needed; `pages` reads a long list to its bottom in one step. Works through the machine's screen "
@@ -1607,7 +1608,7 @@ async def screen_step(
         picture: Annotated[bool, Field(description="The picture of a text screen too")] = False,
         words: Annotated[bool, Field(description="Also the words read from a picture")] = False,
         fast: Annotated[bool, Field(description="Full speed while waiting, on an emulator that can")] = False,
-        fill: Annotated[dict[str, str | int | None] | None, Field(description="5250 terminal: values for input fields, by label, number or "
+        fill: Annotated[dict[str, str | int | None] | None, Field(description="5250 terminal: values for input fields, by label, number, \"row,column\" or "
                                                                   "the text on their line, filled in before text and keys")] = None,
         at: Annotated[str, Field(description="5250 terminal: put the cursor in this field (label or number as a word), or at \"row,column\", "
                                              "before text and keys")] = "",

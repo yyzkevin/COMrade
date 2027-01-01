@@ -143,7 +143,7 @@ def _label(form: dict, f: dict) -> str:
         s = re.split(r"\s{2,}", re.sub(r"[\s.:=>]+$", "", s).strip())[-1]
         if re.search(r"\w", s):
             return s
-    return _clean(f.get("label"))
+    return _clean(re.sub(r"\*{4,}|={4,}|-{4,}", " ", str(f.get("label") or "")))[:40].rstrip()
 
 
 def _line(form: dict, f: dict) -> str:
@@ -178,8 +178,11 @@ def find(form: dict, what) -> dict:
     """The field meant by a number, a label, or the text on its line. ValueError says which there are."""
     fs = fields(form)
     w = str(what).strip()
+    place = re.fullmatch(r"(\d+)\s*[,/]\s*(\d+)", w)
     if w.isdigit():
         hit = [f for f in fs if f["n"] == int(w)]
+    elif place:
+        hit = [f for f in fs if f["row"] == int(place[1]) and f["col"] <= int(place[2]) < f["col"] + f["length"]]
     else:
         flat = _flat(_clean(w))
         base = lambda f: _flat(f["label"])      # noqa: E731
@@ -201,8 +204,31 @@ def find(form: dict, what) -> dict:
     return hit[0]
 
 
+def under(form: dict, what, value: str) -> list[dict]:
+    """What to fill in for one value: the field, and for a value of several lines the fields right under it too (an editor's
+    lines). ValueError when it doesn't fit; nothing is typed then."""
+    f = find(form, what)
+    lines = value.replace("\r\n", "\n").split("\n")
+    if len(lines) > 1 and not lines[-1]:
+        lines.pop()
+    col = {g["row"]: g for g in fields(form) if g["col"] == f["col"]}
+    out = []
+    for i, line in enumerate(lines):
+        g = col.get(f["row"] + i)
+        if g is None:
+            raise ValueError(f'"{what}" has {len(lines)} lines, and only {i} fields stand under each other here. Nothing was filled in')
+        if len(line) > g["length"]:
+            raise ValueError(f'field {g["n"]} ({g["label"] or what}) takes {g["length"]} characters, not {len(line)}. Nothing was filled in')
+        out.append({"field": g["n"], "value": line})
+    return out
+
+
 def _which(fs: list[dict]) -> str:
     return "Fields: " + ", ".join(f'{f["n"]} ({f["label"] or f["line"][:40] or "no label"})' for f in fs[:30]) + "."
+
+
+def _base(f: dict) -> str:
+    return re.sub(r"#\d+$", "", f["label"])
 
 
 def show(form: dict) -> str:
@@ -220,15 +246,27 @@ def show(form: dict) -> str:
                    "{Reset} closes it.")
     if fs:
         out.append("Input fields (number, label, row/column, length, value):")
-        labels = [f["label"].split("#")[0] for f in fs]
-        for f in fs[:80]:
-            many = not f["label"] or labels.count(f["label"].split("#")[0]) > 1
-            out.append(f'{f["n"]}. {f["label"] or "-"} [{f["row"]}/{f["col"]}] {f["length"]}'
-                       + (" numbers" if f.get("numeric") else "")
-                       + (" hidden" if f.get("hidden") else f': "{f["value"]}"')
+        labels = [_base(f) for f in fs]
+        alike: dict[tuple, list] = {}           # a list's options, an editor's lines: said once for all
+        for f in fs:
+            alike.setdefault((_base(f), f["col"], f["length"], f["value"], bool(f.get("hidden"))), []).append(f)
+        said = 0
+        for f in fs:
+            same = alike[(_base(f), f["col"], f["length"], f["value"], bool(f.get("hidden")))]
+            kind = (" numbers" if f.get("numeric") else "") + (" hidden" if f.get("hidden") else f': "{f["value"]}"')
+            if len(same) >= 4:
+                if f is same[0]:
+                    out.append(f'{", ".join(str(g["n"]) for g in same)}. {_base(f) or "-"} [{f["row"]} to {same[-1]["row"]}/{f["col"]}] '
+                               f'{f["length"]}{kind} each, one on a line: name one by the text on its line')
+                continue
+            said += 1
+            if said > 60:
+                continue
+            many = not f["label"] or labels.count(_base(f)) > 1
+            out.append(f'{f["n"]}. {f["label"] or "-"} [{f["row"]}/{f["col"]}] {f["length"]}{kind}'
                        + (f'   on the line: {f["line"][:45].rstrip()}' if many and f["line"] and f["line"] != f["label"] else ""))
-        if len(fs) > 80:
-            out.append(f"... and {len(fs) - 80} more")
+        if said > 60:
+            out.append(f"... and {said - 60} more")
     return "\n".join(out)
 
 
@@ -316,11 +354,7 @@ class Work:
             if fill:
                 want = []
                 for name, value in fill.items():
-                    f, v = find(self.form, name), "" if value is None else str(value)
-                    if len(v) > f["length"]:
-                        raise ValueError(f'field {f["n"]} ({f["label"] or name}) takes {f["length"]} characters, not {len(v)}. '
-                                         "Nothing was filled in")
-                    want.append({"field": f["n"], "value": v})
+                    want += under(self.form, name, "" if value is None else str(value))
                 await self.ch.call("fill", want)
                 await self.look()
             if at:

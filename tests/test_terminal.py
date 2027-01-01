@@ -86,6 +86,19 @@ def test_a_changed_value_keeps_its_label():
     assert t.find(form, "qdb")["n"] == 3 and t.find(form, "QDB2")["n"] == 4
 
 
+def test_an_editor():
+    """Many fields that are alike are said once, and lines of text go into the fields under each other."""
+    form = {"rows": 24, "cols": 80, "text": ["", " SEU==>", " *************** Beginning of data ****"] + [""] * 21, "cursor": [4, 9],
+            "fields": [{"n": 1, "row": 2, "col": 9, "length": 20, "label": "SEU", "value": ""}]
+            + [{"n": 2 * r + k - 6, "row": r, "col": c, "length": w, "label": label, "value": v} for r in range(4, 10)
+               for k, (c, w, label, v) in enumerate([(1, 7, "FMT **", "'''"), (9, 70, "*************** Beginning of data ******", "")])]}
+    out = t.show(form)
+    assert "3, 5, 7, 9, 11, 13. Beginning of data [4 to 9/9] 70: \"\" each" in out and len(out.split("\n")) < 32
+    assert t.under(form, "4,9", "PGM\n  CALL X\nENDPGM\n") == [{"field": 3, "value": "PGM"}, {"field": 5, "value": "  CALL X"}, {"field": 7, "value": "ENDPGM"}]
+    with pytest.raises(ValueError, match="7 lines, and only 6 fields"):
+        t.under(form, 3, "\n".join("ABCDEFG"))
+
+
 async def test_keys_wait_for_the_system_between_them(relay):
     relay.show("menu")
     out = await scr(text="CRTLIB\n", keys="AB{Tab}*TEST{Enter}WRKTHING{Enter}")
