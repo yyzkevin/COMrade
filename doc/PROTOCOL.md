@@ -138,6 +138,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   the build tag `COMRADE/<git-hash>[-dirty].<UTC>` (stamped by `build.sh`); the
   host's `check_update` extracts the same string from a `COMRADE.EXE` on disk to
   decide whether the running agent is up to date.
+  After the Windows fields (below: `windows:1 | vmm:2`), agents that know it add `read_max:2 | write_max:2 |
+  filecaps:1` (the bridge's `files`): the most bytes a FILE_READ may ask for and a FILE_WRITE may carry on
+  this link, and bit 0 of `filecaps`: a file is kept open between chunks when asked ("One file kept open").
+  (Not when `windows` is 3 or 4, Windows NT's agents: the byte there is the kernel driver's.)
   Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
   bridges stop reading at `machine`; an older agent ends there). flags: 1 the
   network code is in this build, 2 the network link is on, 4 the serial link is
@@ -168,6 +172,27 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   `WF_TRUNC 0x01` (create/truncate — set on the first chunk), `WF_APPEND 0x02`
   (append at EOF, offset ignored). Both clear ⇒ seek to `offset`.
 - **FILE_WROK** `status:1 | written:4`.
+
+  **One file kept open.** Without more, every chunk is an open, a seek, a read or write and a close on the
+  machine. An agent whose HELLO says so (`files.keep_open`, below) keeps the file open between the chunks of
+  one transfer when the bridge marks every chunk but the last: `WF_KEEP 0x04` in FILE_WRITE's flags, and for
+  FILE_READ one more byte after `maxlen`, `RF_KEEP 0x01` (sent only when set: an older agent never sees it).
+  The next chunk of the same file then costs one DOS call (a seek more if it is not where the last one
+  ended). The agent closes the file: on a chunk without the flag; at the end of the file on a read; when a
+  write fails or comes up short (disk full); before it answers any other request; when Windows starts; when
+  the network link drops; and when no chunk has come for 2 s. So a write is closed, and on the disk, before
+  the last chunk's FILE_WROK goes, and a transfer that stops half way leaves nothing open. The file is
+  opened denying other programs nothing; if DOS will only open it the old way, it is not kept. The size a
+  FILE_DATA reports is the one the file has at that chunk (asked again if the file grows under the read).
+  Where it cannot close at once (DOS busy inside a program that makes no idle call, no request coming), the
+  file stays open until the next request or idle call: the bridge's idle PING (15 s) is one.
+
+  **Sizes.** `chunk_max` (1024) stays what it was, for every request. HELLO's `files` names what FILE_READ
+  may ask for and FILE_WRITE may carry on the link the HELLO came over: 1024 on the serial line (the wire is
+  what is slow there: 115200 baud is 11 KB/s whatever the chunk) and on the agent's own TCP (a packet
+  driver's link: its 536-byte segments made larger requests slower, not faster); 4096 to read and 3584 to
+  write on the link Windows' TCP/IP carries (`/win`). The bridge uses them per route. A FILE_READ may ask
+  for up to 4096 on any link.
 - **DIR_LIST** `path:str | start:2` — wildcard path (e.g. `A:\*.*`); `start` is
   the continuation index (see below). An exact name is a stat.
 - **DIR_DATA** `count:2 | more:1 | count × entry`, where
