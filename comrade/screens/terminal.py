@@ -128,6 +128,21 @@ def _clean(label) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[\s.:]+$", "", s)).strip()
 
 
+def _label(form: dict, f: dict) -> str:
+    """What stands before the field on its line; the relay's own idea of a label (a list's heading, say) when nothing does.
+    A prompt marks a changed value with "Library . . . . > ": the mark is no label."""
+    all_rows = form.get("text") or []
+    if f["row"] == form.get("rows") and f["col"] == 2 and f["length"] >= 77:
+        return "System request"                 # the line {SysReq} opens
+    if 0 < f["row"] <= len(all_rows):
+        left = max((g["col"] + g["length"] - 1 for g in form["fields"] if g["row"] == f["row"] and g["col"] < f["col"]), default=0)
+        s = re.sub(r"(\s*\.){2,}", "  ", str(all_rows[f["row"] - 1])[left:f["col"] - 1])
+        s = re.split(r"\s{2,}", re.sub(r"[\s.:=>]+$", "", s).strip())[-1]
+        if re.search(r"\w", s):
+            return s
+    return _clean(f.get("label"))
+
+
 def _line(form: dict, f: dict) -> str:
     """The text on a field's line, without what fields hold: what tells one line of a list from another."""
     all_rows = form.get("text") or []
@@ -146,7 +161,7 @@ def fields(form: dict) -> list[dict]:
     seen: dict[str, int] = {}
     out = []
     for f in form.get("fields") or ():
-        name = _clean(f.get("label"))
+        name = _label(form, f)
         n = seen[name.lower()] = seen.get(name.lower(), 0) + 1
         g = {"n": f["n"], "label": f"{name}#{n}" if n > 1 and name else name, "row": f["row"], "col": f["col"],
              "length": f["length"], "value": None if f.get("hidden") else str(f.get("value") or "").rstrip()}
@@ -173,7 +188,8 @@ def find(form: dict, what) -> dict:
             hit = [f for f in fs if base(f) == flat[:-2]]
         if not hit and flat in ("command", "command line"):
             hit = [f for f in fs if "===>" in f["line"] or "===>" in f["label"]]
-        for test in (lambda f: base(f).startswith(flat), lambda f: flat in base(f), lambda f: flat in f["line"].lower()):
+        for test in (lambda f: base(f).startswith(flat), lambda f: flat in base(f),
+                     lambda f: re.search(rf"(?<!\w){re.escape(flat)}(?!\w)", f["line"].lower()), lambda f: flat in f["line"].lower()):
             hit = hit or ([f for f in fs if test(f)] if flat else [])
     if not hit:
         raise ValueError(f'no input field here is called "{w}"' + (f". {_which(fs)}" if fs else ": this screen has none"))
@@ -207,7 +223,7 @@ def show(form: dict) -> str:
             out.append(f'{f["n"]}. {f["label"] or "-"} [{f["row"]}/{f["col"]}] {f["length"]}'
                        + (" numbers" if f.get("numeric") else "")
                        + (" hidden" if f.get("hidden") else f': "{f["value"]}"')
-                       + (f'   on the line: {f["line"][:70]}' if many and f["line"] and f["line"] != f["label"] else ""))
+                       + (f'   on the line: {f["line"][:45].rstrip()}' if many and f["line"] and f["line"] != f["label"] else ""))
         if len(fs) > 80:
             out.append(f"... and {len(fs) - 80} more")
     return "\n".join(out)

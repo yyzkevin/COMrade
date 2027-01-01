@@ -74,6 +74,18 @@ async def test_a_prompt_by_label_number_and_second_of_a_name(relay):
     assert "Library MINE created." in out and relay.libs == {"MINE": "*TEST"}
 
 
+def test_a_changed_value_keeps_its_label():
+    """A prompt puts "> " before what was changed. A relay that reads labels from above then says the line before."""
+    form = {"rows": 24, "cols": 80, "text": ["", " Type choices, press Enter.", " Library  . . . . . . > 1BAD", " Library type . . . . > *NO",
+                                             "      QDB       one", "      QDB2      two"] + [""] * 18,
+            "fields": [{"n": n, "row": r, "col": c, "length": w, "label": label, "value": v} for n, (r, c, w, label, v) in enumerate([
+                (3, 25, 10, "Type choices, press Enter", "1BAD"), (4, 25, 5, "Library", "*NO"), (5, 2, 1, "Opt", ""), (6, 2, 1, "Opt", ""),
+                (24, 2, 79, "F3=Exit", "")], 1)]}
+    assert [f["label"] for f in t.fields(form)] == ["Library", "Library type", "Opt", "Opt#2", "System request"]
+    assert t.find(form, "Library")["n"] == 1 and t.find(form, "library type . . :")["n"] == 2
+    assert t.find(form, "qdb")["n"] == 3 and t.find(form, "QDB2")["n"] == 4
+
+
 async def test_keys_wait_for_the_system_between_them(relay):
     relay.show("menu")
     out = await scr(text="CRTLIB\n", keys="AB{Tab}*TEST{Enter}WRKTHING{Enter}")
