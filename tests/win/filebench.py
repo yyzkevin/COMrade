@@ -79,7 +79,7 @@ async def main(argv):
     try:
         h = await cm.probe(10)
         w = h.get("windows") or {}
-        vmm = int(w.get("vmm") or 0) if not isinstance(w.get("vmm"), str) else int(w["vmm"], 16)
+        vmm = int(float(w["version"])) << 8 if w.get("version") else 0
         if "chunk" in opt:
             cm.chunk_max = int(opt["chunk"])
             for k in ("read_max", "write_max"):
