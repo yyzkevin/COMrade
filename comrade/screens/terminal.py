@@ -111,8 +111,9 @@ def rows(form: dict) -> list[str]:
 
 def keyboard(form: dict) -> str:
     """ready, error (an operator error: Reset), busy (the host is working) or off (no session with a host: the relay says so,
-    or the console does, on an otherwise blank screen)."""
-    away = form.get("locked") and sum(map(bool, rows(form))) == 1 and re.search(r"(?m)^.{0,3}System not available", "\n".join(rows(form)))
+    or the console does on an otherwise blank screen, or there is nothing at all on it, as when it is going down)."""
+    said = [x for x in rows(form) if x]
+    away = form.get("locked") and not form.get("error") and (not said or len(said) == 1 and "System not available" in said[0][:30])
     return ("off" if not form.get("session", True) or away else "error" if form.get("error") else
             "busy" if form.get("locked") else "ready")
 
@@ -294,7 +295,7 @@ class Work:
                 return
             if how == "error":
                 raise _Stop(f"The terminal shows an operator error: {self.form['error']}. {{Reset}} unlocks the keyboard")
-            if how == "off" and time.monotonic() - self.away >= 3:
+            if how == "off" and time.monotonic() - self.away >= (3 if any(rows(self.form)) else 8):
                 raise _Stop("There is no session with the system (it is off, going down or still starting). To wait for its start: "
                             "until=\"Sign On\", seconds=600")
             if time.monotonic() >= until:
