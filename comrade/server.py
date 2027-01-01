@@ -56,7 +56,9 @@ from .connection import ConnectionManager, Listener
 from .routes import DualLink
 from .linklock import LinkLock
 from .screens import look as look_mod
+from .screens import ScreenError
 from .screens import strokes as strokes_mod
+from .screens import terminal as terminal_mod
 from .screens.winagent import WinAgent
 from . import windows as windows_mod
 from . import script as script_mod
@@ -105,17 +107,24 @@ def _who(d: dict) -> str:
 class NoAgent:
     """Stands in for the connection on a machine that has only a screen channel: there is no COMRADE to ask."""
 
-    def __init__(self, name: str):
-        self._name = name
+    def __init__(self, name: str, terminal=lambda: False):
+        self._name, self._terminal = name, terminal
         self.connected = asyncio.Event()        # never set
         self.hello = None
 
     def status(self) -> dict:
-        return {"connected": False, "mode": "screen", "dos": None}
+        return {"connected": False, "mode": "terminal" if self._terminal() else "screen", "dos": None}
 
     def __getattr__(self, attr):
         if attr.startswith("__"):
             raise AttributeError(attr)
+        self.refuse()
+
+    def refuse(self):
+        if self._terminal():
+            raise RuntimeError(f"machine {self._name!r} is an IBM midrange system, which has no COMRADE agent, so this tool can't work on "
+                               "it: work it at its terminal with the screen tool (a command: fill={\"command\": \"...\"}, "
+                               "keys=\"{Enter}\"), and move files with FTP or on a tape.")
         raise RuntimeError(f"machine {self._name!r} has only a screen channel, no COMRADE agent, so this tool can't work on "
                            "it. screen, keys_send, key_down, key_up, screenshot and the mouse tools do.")
 
@@ -147,7 +156,7 @@ class Machine:
             (net_sp, net_cm), (ser_sp, ser_cm) = self.routes
             self.cm = DualLink(net_cm, ser_cm, self.agent_endpoint(net_sp), self.agent_endpoint(ser_sp))
         elif spec["transport"] == "none":
-            self.cm, self.routes = NoAgent(name), []
+            self.cm, self.routes = NoAgent(name, self.is_terminal), []
         else:
             self.cm = new_cm()
             self.routes = [(spec, self.cm)]
@@ -186,6 +195,26 @@ class Machine:
         if self.both is None or self.both.first is not self.win or self.both.second is not self.screen:
             self.both = look_mod.Preferred(self.win, self.screen)
         return self.both
+
+    def is_terminal(self) -> bool:
+        """Is the machine's screen a 5250 terminal (an IBM midrange system)? Known once its channel has been open."""
+        return self.screen is not None and "fields" in self.screen.driver.can
+
+    async def know(self) -> None:
+        """Ask a machine that has only a screen what kind it is, if that isn't known yet."""
+        if self.active and not self.routes and self.screen is not None and not self.screen.driver.can:
+            try:
+                await self.screen.can()
+            except (ScreenError, OSError):
+                pass                            # away: the tool says so itself
+
+    async def terminal_status(self) -> dict:
+        """What a midrange machine is and how it is, as its terminal's relay says."""
+        scr = await self.screen.probe() if self.active else self.screen.status()
+        return {"kind": "midrange", "system": getattr(self.screen.driver, "system", "") or "IBM midrange system (AS/400 or System/38)", "screen": scr,
+                "health": {"held": self.active, "route": "terminal" if self.active else None, "routes": {"terminal": {
+                    "state": "lost" if not scr.get("answers") else "ok" if scr.get("session") else "none",
+                    "ms": scr.get("ms")}} if self.active else {}}}
 
     def channels(self) -> list[str]:
         specs = self.spec["routes"] if self.spec["transport"] == "dual" else [self.spec]
@@ -663,6 +692,7 @@ def _box_op(critical: bool = False, patience: float = _BUSY_WAIT):
             try:
                 await m.use(patience)
                 epoch = m.epoch
+                await m.know()
                 if fn.__name__ in _SCREEN_TOOLS:
                     await _windows(m)
                 return await fn(*args, **kwargs)
@@ -818,7 +848,8 @@ mcp = FastMCP("comrade", lifespan=_lifespan)
                       "(screen size, protocol version, machine). Includes a "
                       "round-trip ping when connected. `channels` says how the "
                       "machine is reached (network, serial, screen), and `screen` whether its "
-                      "screen channel answers. `build` is which COMRADE the machine runs (source commit, when "
+                      "screen channel answers; for an IBM midrange system whether its terminal has a session and its keyboard is "
+                      "locked. `build` is which COMRADE the machine runs (source commit, when "
                       "it was built) beside the copy this bridge has ($COMRADE_EXE): `older: true` means the "
                       "machine's was built before the one here, so newer requests are refused there until the "
                       "new file is copied on and COMRADE restarted (`note` says it in a sentence).")
@@ -861,7 +892,9 @@ async def status(machine: MachineArg = None) -> dict:
         except Exception as exc:  # noqa: BLE001
             st["rtt_ms"] = None
             st["ping_error"] = str(exc)
-    if m is not None and m.screen is not None:
+    if m is not None and m.is_terminal():
+        st.update(await m.terminal_status())
+    elif m is not None and m.screen is not None:
         st["screen"] = await m.screen.probe()
     return st
 
@@ -1087,12 +1120,13 @@ async def nt_hold(action: Annotated[Literal["status", "release", "catch", "stop_
 
 
 @mcp.tool(name="machines_list",
-          description="List the DOS machines this bridge is connected to (or trying to reach): name, "
+          description="List the machines this bridge is connected to (or trying to reach): name, "
                       "endpoint, and mode -- 'comrade' (COMRADE.EXE answering: every tool works), "
                       "'console' (a plain DOS prompt is on the line after CTTY COMx: use "
                       "bootstrap_agent to install and start COMRADE), or 'waiting' (nothing "
                       "answering yet), or 'parked' (another session owns that machine's link: "
-                      "see link_toggle), or 'screen' (a screen channel only, no agent). `channels` lists "
+                      "see link_toggle), or 'screen' (a screen channel only, no agent), or 'terminal' (an IBM midrange system, AS/400 or "
+                      "System/38: work it with the screen tool; `system` is its model and `health` whether it is up). `channels` lists "
                       "how each is reached: network, serial, screen; `build` which COMRADE each runs and "
                       "whether it is older than the copy here (see status). Pass a name as `machine` to the "
                       "other tools.")
@@ -1112,7 +1146,11 @@ async def machines_list() -> dict:
         if m.active and _build(m.cm):
             st["build"] = _build(m.cm)
         if m.screen is not None:
+            await m.know()
             st["screen"] = m.screen.status()
+        if m.is_terminal():
+            st.update(m.cm.status())
+            st.update(await m.terminal_status())
         if not m.active and (m.routes or not m.listed):
             st["mode"] = "parked"
         out.append(st)
@@ -1120,7 +1158,7 @@ async def machines_list() -> dict:
 
 
 @mcp.tool(name="machine_add",
-          description="Connect to another DOS machine. endpoint is tcp:HOST:PORT (an emulator's COM "
+          description="Connect to another machine. endpoint is tcp:HOST:PORT (an emulator's COM "
                       "port, a ser2net/Wi-Fi serial relay, an agent started with COMRADE /listen PORT), "
                       "listen:[HOST:]PORT (wait for an agent started with COMRADE /connect), rfc2217:HOST:PORT "
                       "(a serial server whose speed can be changed, e.g. ser2net) or "
@@ -1147,6 +1185,9 @@ async def machine_add(name: str, endpoint: str) -> dict:
     st.update(name=name, endpoint=m.endpoint(), channels=m.channels(), **m.link_info())
     if m.screen is not None:
         st["screen"] = await m.screen.probe() if m.active else m.screen.status()
+        if m.is_terminal():
+            st.update(m.cm.status())
+            st.update(await m.terminal_status())
     return st
 
 
@@ -1155,7 +1196,7 @@ async def machine_add(name: str, endpoint: str) -> dict:
                       "so BIOS setup, boot menus, Windows and games can be seen and driven, agent or not. endpoint: "
                       "86box:SOCKET (86Box's --automation socket), qemu:SOCKET (QEMU's -monitor or -qmp socket), "
                       "x11:DISPLAY/WINDOW NAME (a window on an X display, e.g. x11::1/dosbox) or screen:SOCKET (a "
-                      "program that offers a screen itself); SOCKET is a path or HOST:PORT. Replaces the one it has. For "
+                      "program that offers a screen itself, such as the 5250 terminal of an IBM midrange system); SOCKET is a path or HOST:PORT. Replaces the one it has. For "
                       "a machine that has nothing else, use machine_add with this endpoint.")
 @_box_op()
 async def screen_attach(endpoint: str, machine: MachineArg = None) -> dict:
@@ -1330,11 +1371,22 @@ async def bootstrap_agent(machine: MachineArg = None, com: int = 1, directory: s
           description="Read the current DOS text screen (the painted 80x25 "
                       "window) and cursor. Use this for full-screen / TUI "
                       "programs (editors). For scrolling command output use "
-                      "console_read instead.")
+                      "console_read instead. On a 5250 terminal (an IBM midrange system): its text, "
+                      "the cursor and the keyboard's state, and the input fields with label and value.")
 @_box_op()
 async def screen_read(annotate_cursor: bool = False, include_cells: bool = False, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     ch = _screen(machine)
+    if await _terminal(ch):
+        form = await ch.call("form")
+        out = terminal_mod.as_dict(form)
+        if annotate_cursor:
+            lines, (r, c) = [x.ljust(c0) for x in form["text"] for c0 in [form["cols"]]], form["cursor"]
+            lines[r - 1] = lines[r - 1][:c - 1] + "\u2588" + lines[r - 1][c:]
+            out["text"] = "\n".join(x.rstrip() for x in lines)
+        if include_cells:
+            out["attrs"] = form.get("attrs")
+        return out
     in_windows = ch is not None and isinstance(ch.driver, WinAgent)     # the agent's own screen is the system VM's there
     if ch is not None and (in_windows or not cm.connected.is_set()):
         lines = await ch.call("text") if "text" in await ch.can() else None
@@ -1399,18 +1451,34 @@ def _typing_lock(cm) -> asyncio.Lock:
                       "keyboard (via='auto'), which works everywhere -- BIOS setup, "
                       "Windows, before the agent runs -- and takes {Alt+N} {Ctrl+Alt+Del} "
                       "too; via='agent' or 'screen' picks one. To see what comes of the "
-                      "keys in the same step, use the screen tool.")
+                      "keys in the same step, use the screen tool. On a 5250 terminal "
+                      "(an IBM midrange system) the keys are its own: see the screen tool.")
 @_box_op()
 async def keys_send(keys: str, method: str = "bios",
                     delay_ms: float | None = None, via: str = "auto", machine: MachineArg = None) -> dict:
     cm = _cm(machine)
     ch = await _keyboard(machine, via, "keys")
+    if await _terminal(ch):
+        steps = terminal_mod.parse(keys)
+        async with _typing_lock(cm):
+            w = terminal_mod.Work(ch, _beat(machine))
+            await w.look()
+            try:
+                await w.act({}, "", steps, time.monotonic() + terminal_mod.LIMIT)
+            except terminal_mod._Stop as exc:
+                raise RuntimeError(str(exc)) from exc
+        return {"ok": True, "method": "terminal", "keys": len(steps), "keyboard": terminal_mod.says(w.form)}
     async with _typing_lock(cm):
         if ch is not None:
             st = strokes_mod.parse(keys)
             await ch.call("keys", st)
             return {"ok": True, "method": "screen", "keys": len(st)}
         return await _keys_send(cm, keys, method, delay_ms)
+
+
+async def _terminal(ch: look_mod.Channel | None) -> bool:
+    """Is this channel a terminal with input fields (a 5250)?"""
+    return ch is not None and "fields" in await ch.can()
 
 
 async def _keyboard(machine: str | None, via: str, what: str) -> look_mod.Channel | None:
@@ -1514,7 +1582,15 @@ def _picture(png: bytes) -> ImageContent:
                       "until or gone; at most 600). Waiting for words, it also comes back when nothing on the screen has "
                       "changed for a minute (`stall`): then look at what it shows before you wait again. On a picture, wait for whole words, not for C:\\>. picture=true gives the "
                       "picture of a text screen too; words=true adds the words read from a picture; fast=true runs an "
-                      "emulator that can (86Box) at full speed while waiting. Works through the machine's screen "
+                      "emulator that can (86Box) at full speed while waiting. "
+                      "On a 5250 terminal (an IBM midrange system: AS/400, System/38) it gives the exact text, the cursor, the "
+                      "keyboard's state and the input fields with their numbers, labels and values. There `fill` fills in fields first "
+                      "(each is cleared, so nothing old stays), by label, by number, or by the text on their line in a list: "
+                      "fill={\"Library\": \"TEST\", \"Text\": \"My library\"}, keys=\"{Enter}\"; a CL command: "
+                      "fill={\"command\": \"WRKACTJOB\"}, keys=\"{Enter}\"; option 5 beside QGPL in a list: fill={\"QGPL\": \"5\"}. "
+                      "Keys: {Enter} {F1}..{F24} {PageUp} {PageDown} {FieldExit} {Tab} {Reset} {Attn} {SysReq} {Help}. It waits by "
+                      "itself until the system has answered and unlocked the keyboard, between keys too (\"{F3}{F3}\" leaves two screens), so "
+                      "`until` is seldom needed; `pages` reads a long list to its bottom in one step. Works through the machine's screen "
                       "channel, and on text screens through the COMRADE agent alone.")
 @_box_op()
 async def screen_step(
@@ -1529,9 +1605,24 @@ async def screen_step(
         picture: Annotated[bool, Field(description="The picture of a text screen too")] = False,
         words: Annotated[bool, Field(description="Also the words read from a picture")] = False,
         fast: Annotated[bool, Field(description="Full speed while waiting, on an emulator that can")] = False,
+        fill: Annotated[dict[str, str | int | None] | None, Field(description="5250 terminal: values for input fields, by label, number or "
+                                                                  "the text on their line, filled in before text and keys")] = None,
+        at: Annotated[str, Field(description="5250 terminal: put the cursor in this field (label or number as a word), or at \"row,column\", "
+                                             "before text and keys")] = "",
+        pages: Annotated[int, Field(description="5250 terminal: read a list on with Page Down, at most this many pages in all")] = 1,
         machine: MachineArg = None):
     cm = _cm(machine)
     ch = _screen(machine)
+    if await _terminal(ch):
+        steps = terminal_mod.text(text) + terminal_mod.parse(keys)
+        async with _typing_lock(cm):
+            _ok, what, form, read = await terminal_mod.step(ch, fill, at, steps, until, gone, seconds, still, stall, max(1, min(int(pages), 50)),
+                                                            _beat(machine))
+        out = [TextContent(type="text", text="\n".join([f"{what}.", *(f"(page {n + 1})\n{p}" for n, p in enumerate(read)),
+                                                        *(["(last page read)"] if read else []), terminal_mod.show(form)]))]
+        return out + [_picture(await ch.call("grab"))] if picture and "picture" in await ch.can() else out
+    if fill or at or pages != 1:
+        raise ValueError("fill, at and pages are for a 5250 terminal (an IBM midrange system); this machine isn't one. Nothing was done")
     agent = cm if cm.connected.is_set() else None
     source = look_mod.Source(ch, agent, picture)
     press = None
@@ -2419,6 +2510,8 @@ def _exe_version(path: str):
 @_box_op()
 async def check_update(host_path: str | None = None, machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    if isinstance(cm, NoAgent):
+        cm.refuse()
     running = (cm.hello or {}).get("machine")
     nt = ((cm.hello or {}).get("windows") or {}).get("mode") == "nt"
     if nt:

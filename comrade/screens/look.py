@@ -329,6 +329,8 @@ class Channel:
 
     async def need(self, what: str, sentence: str) -> None:
         if what not in await self.can():
+            if "fields" in self.driver.can:
+                raise ScreenError(f"this machine is worked at a 5250 terminal, which can't {sentence}: use the screen tool's text, keys and fill")
             raise ScreenError(f"this screen channel ({self.endpoint}) can't {sentence}")
 
     async def close(self) -> None:
@@ -341,6 +343,15 @@ class Channel:
         try:
             can = await self.can()
             out["can"] = sorted(can)
+            if "fields" in can:
+                from . import terminal
+                t0 = time.monotonic()
+                f = await self.call("form")
+                how = terminal.keyboard(f)
+                out.update(answers=True, ms=round((time.monotonic() - t0) * 1000), session=how != "off", keyboard=terminal.says(f),
+                           showing=f"5250 terminal, {f.get('rows')}x{f.get('cols')}")
+                out.pop("error", None)
+                return out
             lines = await self.call("text") if "text" in can else None
             if lines is not None:
                 out.update(answers=True, showing=f"text, {len(lines)} rows")
