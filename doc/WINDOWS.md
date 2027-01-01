@@ -323,7 +323,7 @@ Measured on the test machines (86Box Pentium, QEMU), 1 MB of random bytes, KB/s 
 |---|---|---|---|---|
 | Windows 95, link through Windows (`/win`) | 186 / 186 | 205 / 203 | 221 / 219 | 287 / 284 |
 | Windows 3.1 + Trumpet, `/win` | 58 / 96 | | 75 / 177 | |
-| Windows 95, serial 115200 | 9.8 / 9.9 | 10.1 / 10.1 | | 10.2 / 10.1 |
+| Windows 95, serial 115200 (100 KB) | 9.8 / 9.9 | 10.1 / 10.1 | | 10.2 / 10.1 |
 
 The serial line is the wire's speed (11.5 KB/s at most) before and after. With two links in use at once,
 the serial one loses incoming bytes while Windows is busy with the other (a 1000-byte request of any kind:
