@@ -393,6 +393,9 @@ With 20 ms put into the link each way (a relay in front of it: `filebench.py ...
 
 (DOS on the resident part's own TCP, 300 KB, 20 ms each way: chunks 22 / 23, stream 41 / 327.)
 
+What it costs: the resident part is 52,624 bytes with the serial link alone (49,712 before) and 77,664
+with a packet driver's link as well (74,720); COMRADE.EXE is 161,505 bytes (158,140).
+
 That is the case streams are for: with chunks the round trip is the speed (4 KB per 40 ms), a read stream
 does not notice it, and a written one has its window's worth of pieces in flight per round trip: six on
 Windows 95, where the device asks for a 32 KB receive buffer for the connection (with Windows 95's own 8 KB,
