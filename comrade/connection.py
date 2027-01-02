@@ -991,6 +991,8 @@ class ConnectionManager:
                 self._pending.pop(rid, None)
                 if not fut.done():
                     fut.cancel()
+                elif not fut.cancelled():
+                    fut.exception()                            # (seen: nobody else will look at it)
             if not finished and self._writer is not None and self.connected.is_set():
                 try:                                           # the machine closes the file and forgets the stream
                     await asyncio.shield(self.stream_stop(3.0))
