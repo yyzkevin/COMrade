@@ -1225,6 +1225,7 @@ wl_drop proc near
         ws      WS_close
 wd_1:   mov     wl_c, 0FFFFh
         xor     eax, eax
+        mov     wl_pump, al
         mov     wl_rxn, eax
         mov     wl_txn, eax
         cmp     byte ptr wl_mode, 1

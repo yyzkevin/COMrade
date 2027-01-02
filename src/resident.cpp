@@ -620,7 +620,12 @@ void resident_event( void )
       lb->len = 0;
       lent = 1;
     }
-    if ( gen != win_blk.ngen ) { gen = win_blk.ngen; lb->len = 0; }   /* a new connection: not the old one's half frame */
+    if ( gen != win_blk.ngen ) {                  /* a new connection: not the old one's half frame, or its stream */
+      gen = win_blk.ngen; lb->len = 0;
+      if ( g_rs_on && g_rs.link == LINK_NET ) g_rs_on = 0;
+      if ( g_ws.on && g_ws.link == LINK_NET ) g_ws.on = 0;
+      if ( g_fkeep ) g_fkeep = 2;
+    }
     if ( lb->cap - lb->len < 64 ) lb->len = 0;     /* full of what is no frame: start over */
     g_vxd.op   = OP_WIN_LINK;
     g_vxd.plen = 0;
@@ -985,7 +990,9 @@ static void stream_op( unsigned reqId, const uint8_t *p, unsigned plen )
   }
   if ( plen >= 6 && p[0] == 0 ) {                 /* send a file */
     unsigned pl = rd16( p + 4 ), fr = rd16( p + 2 );
-    if ( plen < 6 + pl + 8 || pl > RS_PATH || !pl || g_rs_on ) {
+    /* (One at a time.  A new one on the same link takes the old one's place:
+       whoever asked for that has let it go.) */
+    if ( plen < 6 + pl + 8 || pl > RS_PATH || !pl || ( g_rs_on && g_rs.link != g_link ) ) {
       send_error( reqId, g_rs_on ? ST_BUSY : ST_BAD_ARGS );
       return;
     }
