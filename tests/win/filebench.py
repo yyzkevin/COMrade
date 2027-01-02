@@ -319,8 +319,12 @@ async def main(argv):
             except (asyncio.CancelledError, Exception):
                 pass
             hh = await cm.file_hash(m)
-            check("write stopped half way: a prefix", 0 < hh["length"] < len(big)
-                  and hh["crc32"] == zlib.crc32(big[:hh["length"]]))
+            okp = 0 < hh["length"] < len(big) and hh["crc32"] == zlib.crc32(big[:hh["length"]])
+            check("write stopped half way: a prefix", okp)
+            if not okp:
+                print("    (the file has %d of %d bytes, %d were answered; its CRC %s a prefix's)" % (
+                    hh["length"], len(big), cm._stream_put,
+                    "is" if hh["crc32"] == zlib.crc32(big[:hh["length"]]) else "is not"))
             await cm.write_file(m, big[:7 * rk])
             g, tot, _ = await cm.read_file(m)
             check("... then written and read at once", g == big[:7 * rk] and tot == 7 * rk)
