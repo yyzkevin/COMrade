@@ -55,6 +55,7 @@ static INTVEC oldUartVec;
 /* Implemented in resident.cpp. */
 extern uint8_t g_fkeep;                          /* nonzero: a file is kept open (resident.cpp) */
 extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waiting */
+volatile uint8_t g_uart_ovr = 0;                 /* the UART lost a byte since this was last cleared */
 extern uint8_t g_rs_on;                          /* nonzero: a file is being sent as a stream */
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
@@ -136,6 +137,7 @@ static void __interrupt __far uart_isr( void )
     uint8_t lsr = (uint8_t)inp( R_LSR );
     if ( lsr & 0x01 ) {                          /* received data available */
       uint8_t c = (uint8_t)inp( R_RBR );         /* read RBR to clear DR + line errors */
+      if ( lsr & 0x02 ) g_uart_ovr = 1;          /* overrun: we came too late for a byte (resident.cpp holds the network back) */
       if ( !( lsr & 0x1E ) ) {                   /* no Overrun/Parity/Framing/Break -> keep */
         unsigned n = ( rxHead + 1 ) & RX_MASK;
         if ( n != rxTail ) { rxbuf[ rxHead ] = c; rxHead = n; }   /* else drop (full) */

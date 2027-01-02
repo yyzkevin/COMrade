@@ -110,6 +110,9 @@ static struct {
    request in ten with chunks on the network, one in three with a stream
    (measured, Windows 95; doc/WINDOWS.md); held back, on none. */
 static unsigned g_pace_tick[ 2 ] = { 0, 0 };
+extern volatile uint8_t g_uart_ovr;              /* serial.cpp: the UART lost a byte */
+static unsigned g_ovr_tick = 0;                  /* ... and when: held back for ten seconds from then, so that */
+static uint8_t  g_ovr_hold = 0;                  /* the request that was damaged gets through when it comes again */
 static int      win_paced( int what );
 static uint8_t  g_pend_syn = 0;                  /* 1: what waits is the stream's own request (rq), no frame of a link's */
 static unsigned g_win_room = 0;                  /* what the device's send buffer has free (/win), as it last said */
@@ -947,7 +950,10 @@ static void stream_after( void )
 static int win_paced( int what )                  /* 0 a fetch, 1 a stream's piece */
 {
   unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
-  if ( !g_serial_on || !NET_WIN( ) || now - lastRxTick > 18u ) return 0;
+  if ( !g_serial_on || !NET_WIN( ) ) return 0;
+  if ( g_uart_ovr ) { g_uart_ovr = 0; g_ovr_tick = now; g_ovr_hold = 1; }
+  if ( g_ovr_hold && now - g_ovr_tick > 182u ) g_ovr_hold = 0;
+  if ( !g_ovr_hold && now - lastRxTick > 18u ) return 0;
   if ( now == g_pace_tick[ what ] ) return 1;     /* this tick's has gone */
   g_pace_tick[ what ] = now;
   return 0;
