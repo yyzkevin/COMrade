@@ -237,6 +237,18 @@ static const uint32_t crc32_tab[16] = {
   0x9B64C2B0UL, 0x86D3D2D4UL, 0xA00AE278UL, 0xBDBDF21CUL
 };
 
+/* The same, for bytes as they pass (a stream's, resident.cpp): begin with
+   FFFFFFFFh, and the result's complement is the CRC. */
+uint32_t fileops_crc32_more( uint32_t crc, const uint8_t __far *p, unsigned n )
+{
+  while ( n-- ) {
+    crc ^= *p++;
+    crc = ( crc >> 4 ) ^ crc32_tab[ crc & 0x0F ];
+    crc = ( crc >> 4 ) ^ crc32_tab[ crc & 0x0F ];
+  }
+  return crc;
+}
+
 #define HASH_BUF 1024u
 static uint8_t hashbuf[ HASH_BUF ];
 

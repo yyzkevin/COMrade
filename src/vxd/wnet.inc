@@ -193,6 +193,8 @@ wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
 wl_evq          db      0                       ; the event that calls the resident part is set
+wl_rxwas        dd      0                       ; what had come in when recv() was called
+wl_pump         db      0                       ; the resident part has a stream to send: it is called when there is room
 wl_inask        db      0                       ; wl_more is asking
 wl_sync         db      0                       ; and was answered inside the asking
 wl_mark         db      0                       ; (for finding faults) how far the last look got
@@ -492,8 +494,14 @@ wy_0:   cmp     wl_txn, 0                       ; what is to go out
         call    wl_send
 wy_1:   call    wl_step                         ; the sockets: what came in
         cmp     wl_rxn, 0                       ; the resident part is to fetch it and answer: called
-        je      wy_3                            ; from an event (wl_ev), not from here (it takes nested
-        cmp     byte ptr wl_evq, 0              ; execution, which application time does not allow)
+        jne     wy_2                            ; from an event (wl_ev), not from here (it takes nested
+        cmp     byte ptr wl_pump, 0             ; execution, which application time does not allow)
+        je      wy_3                            ; (or a stream of its has more, and there is room for two
+        cmp     byte ptr wl_st, WL_UP           ; pieces)
+        jne     wy_3
+        cmp     wl_txn, WL_TXMAX-2400h
+        ja      wy_3
+wy_2:   cmp     byte ptr wl_evq, 0
         jne     wy_3
         mov     byte ptr wl_evq, 1
         mov     esi, offset wl_ev
@@ -837,6 +845,12 @@ wl_server31 endp
 wl_ev   proc near
         mov     byte ptr wl_evq, 0
         mov     ecx, 4
+        cmp     wl_rxn, 0                       ; nothing came in, but a stream has more to send
+        jne     wv_1
+        cmp     byte ptr wl_pump, 0
+        je      wv_2
+        call    wl_tsr
+        jmp     wv_2
 wv_1:   mov     eax, wl_rxn
         or      eax, eax
         jz      wv_2
@@ -892,6 +906,12 @@ do_link proc near
         cmp     wl_lin, 0
         je      dl_no
         cld
+        push    esi                             ; a stream is being sent: the resident part wants to be
+        mov     esi, vf_blk                     ; called whenever there is room for more of it
+        mov     al, [esi+RQ_WANT]
+        mov     wl_pump, al
+        pop     esi
+        call    dl_room
         or      ecx, ecx
         jz      dl_pull
         cmp     byte ptr wl_st, WL_UP           ; nobody there to send it to
@@ -910,7 +930,21 @@ do_link proc near
         pop     edi
         pop     esi
         mov     wl_txn, eax
+        call    dl_room
         xor     eax, eax
+        ret
+; Tell the resident part what the send buffer has free (its block, RQ_ROOM).
+dl_room: push    eax
+        push    esi
+        mov     eax, WL_TXMAX
+        sub     eax, wl_txn
+        cmp     byte ptr wl_st, WL_UP
+        je      dr_1
+        xor     eax, eax
+dr_1:   mov     esi, vf_blk
+        mov     [esi+RQ_ROOM], ax
+        pop     esi
+        pop     eax
         ret
 dl_lost:
         inc     wl_lost
@@ -1117,6 +1151,15 @@ wl_isup proc near
         mov     esi, wl_c
         call    wl_nowait
         mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 32767
+        apush   wl_c                            ; setsockopt(c, SOL_SOCKET, SO_RCVBUF, &32767, 2): room for
+        apush   0FFFFh                          ; the pieces of a written stream that are on their way
+        apush   1002h                           ; (Windows 95's own 8 KB filled up with four of them, and
+        apushw  wl_sel                          ; the link stalled)
+        apush   WL_ONE
+        apush   2
+        ws      WS_setopt
+        mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 1
         apush   wl_c                            ; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &1, 2): an
         apush   6                               ; answer leaves at once
@@ -1192,6 +1235,7 @@ wl_drop proc near
         ws      WS_close
 wd_1:   mov     wl_c, 0FFFFh
         xor     eax, eax
+        mov     wl_pump, al
         mov     wl_rxn, eax
         mov     wl_txn, eax
         cmp     byte ptr wl_mode, 1
@@ -1835,6 +1879,7 @@ st_u0:  mov     ecx, WL_RXMAX
         sub     ecx, wl_rxn
         jbe     st_u9
         mov     esi, wl_rxn
+        mov     wl_rxwas, esi
         add     esi, WL_RX
         apush   wl_c                            ; recv(c, room, its size, 0)
         apushw  wl_sel
@@ -1847,7 +1892,26 @@ st_u0:  mov     ecx, WL_RXMAX
         jz      st_u8                           ; the other side closed
         cmp     eax, 0FFFFh
         je      st_u5
-        add     wl_rxn, eax
+        ; Windows Sockets lets events and this VM's interrupts through while
+        ; it works, and the resident part may have fetched frames meanwhile
+        ; (do_link): what was here moved down, and what recv() brought lies
+        ; where the end was when it was called.  Down with it too - or the
+        ; next frame has a hole, fails its CRC and is never answered (seen as
+        ; soon as frames came without waiting for answers: a stream's pieces).
+        mov     ecx, wl_rxwas
+        cmp     ecx, wl_rxn
+        je      st_u1
+        push    eax
+        mov     esi, wl_lin
+        add     esi, WL_RX
+        mov     edi, esi
+        add     esi, ecx
+        add     edi, wl_rxn
+        mov     ecx, eax
+        cld
+        rep     movsb
+        pop     eax
+st_u1:  add     wl_rxn, eax
         add     wl_in, eax
         mov     byte ptr wl_moved, 1
         VxDcall VMM_Get_System_Time

@@ -77,6 +77,7 @@ frame and one brief DOS-safe window.
 | 0x0D | KEYS_RAW    | host→DOS | KEYS_RAW_OK |
 | 0x0E | REBOOT      | host→DOS | *(none — the box warm-boots; no reply)* |
 | 0x10 | FILE_HASH   | host→DOS | FILE_HASH_OK |
+| 0x11 | STREAM      | host→DOS | a file without a request for each piece: see *Streams* |
 | 0x20 | WIN_INFO    | host→DOS | WIN_INFO_OK (0x20-0x25: answered by COMRADE's device in Windows, see below) |
 | 0x21 | WIN_KEYS    | host→DOS | WIN_KEYS_OK |
 | 0x22 | WIN_VGA     | host→DOS | WIN_VGA_OK |
@@ -113,6 +114,8 @@ frame and one brief DOS-safe window.
 | 0x8D | KEYS_RAW_OK | DOS→host | |
 | 0x8F | ERROR       | DOS→host | (any request can fail with this) |
 | 0x90 | FILE_HASH_OK| DOS→host | |
+| 0x91 | STREAM_OK   | DOS→host | a written stream may begin |
+| 0x92 | STREAM_END  | DOS→host | a stream is over (or was stopped) |
 | 0xA0-0xAD, 0xB0 | WIN_*_OK | DOS→host | the request's opcode \| 0x80 |
 | 0xAF | WIN_EVENT | DOS→host | unsolicited (reqId 0): the device has something to say |
 
@@ -126,6 +129,8 @@ frame and one brief DOS-safe window.
 | 3 | EOF | at/after end of file |
 | 4 | BAD_ARGS | malformed request / unknown opcode |
 | 5 | BUSY | DOS not in a safe window for this op — **retry** (see *DOS-safe window*) |
+| 6 | CANCELLED | a stream was stopped, or the piece belongs to no stream |
+| 7 | SHORT | a stream's write took fewer bytes than it was given: the disk is full |
 | 0xFF | OTHER | other DOS error |
 
 ## Payload layouts
@@ -141,6 +146,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   After the Windows fields (below: `windows:1 | vmm:2`), agents that know it add `read_max:2 | write_max:2 |
   filecaps:1` (the bridge's `files`): the most bytes a FILE_READ may ask for and a FILE_WRITE may carry on
   this link, and bit 0 of `filecaps`: a file is kept open between chunks when asked ("One file kept open").
+  And after those, agents that have streams: `streamcaps:1 | stream_frame:2 | stream_window:1` - bit 0 a file
+  is sent as a stream, bit 1 taken as one; the most bytes a piece has on this link; how many written pieces
+  may be unanswered at a time ("Streams"). An agent that ends before them has no streams, and the bridge
+  moves files in chunks.
   (Not when `windows` is 3 or 4, Windows NT's agents: the byte there is the kernel driver's.)
   Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
   bridges stop reading at `machine`; an older agent ends there). flags: 1 the
@@ -193,6 +202,50 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   driver's link: its 536-byte segments made larger requests slower, not faster); 4096 to read and 3584 to
   write on the link Windows' TCP/IP carries (`/win`). The bridge uses them per route. A FILE_READ may ask
   for up to 4096 on any link.
+
+  **Streams.** Chunks cost a request and an answer for each piece: the wire stands still for a round trip
+  every kilobyte or four, which is most of a transfer's time as soon as the link has some delay (a machine
+  that dials a gateway across the internet). An agent whose HELLO says so (`files.stream_read`,
+  `files.stream_write`) also moves a file as a stream, with the same frames and no new kind of data frame:
+
+  - **STREAM** `0 | flags:1 | frame:2 | path len:2 | path | offset:4 | length:4` — *send the file*. `frame`:
+    the most bytes a piece (0, or more than the link takes: the agent's own size for the link, HELLO's
+    `files.stream_frame`); `length` FFFFFFFFh: to the end; `flags` bit 0 (`SF_CRC`): keep a CRC-32 of the
+    bytes. There is no answer as such: **FILE_DATA** frames follow by themselves, under this request's
+    number, each as a FILE_READ's answer is (`total`, `offset` and all, so a piece that went missing shows),
+    and then one **STREAM_END** `status:1 | bytes:4 | crc32:4 | has crc:1`. A file that cannot be read gives
+    one FILE_DATA with its status and a STREAM_END with the same. The agent sends the next piece whenever it
+    comes by, DOS can be called and the link has room for it (the serial TX ring, its TCP's send ring, the
+    device's buffer for Windows' TCP/IP): nothing is sent that the link cannot take. A path longer than 128
+    bytes is refused (BAD_ARGS): the bridge reads that file in chunks. One read stream at a time; a new one
+    on the same link takes the old one's place.
+  - **STREAM** `1 | flags:1` — *a write begins*; answered **STREAM_OK** `status:1 | 1 | frame:2 | window:2`.
+    Its pieces are plain **FILE_WRITE** frames with `WF_STREAM 0x08` and `WF_KEEP` in their flags (and
+    `WF_TRUNC` on the first, or `WF_APPEND` on all), each with its own offset, sent **without waiting for the
+    answers** - at most `window` of them unanswered at a time: that is the flow control. On a network link 2
+    (one being written, one waiting behind it in TCP's window), or 6 on Windows 95's own TCP/IP, where the
+    device asks for a 32 KB receive buffer (with the 8 KB it has by itself, four 3.5 KB pieces in flight
+    stalled the link); on the serial line 1 (a piece arriving while the last is
+    written to the disk overran the UART inside Windows 3.1), which makes a written stream there a chunked
+    write under another name: the wire is the limit on that line either way. Each is answered with FILE_WROK as ever. Once a piece
+    fails or comes up short, every later piece is answered `CANCELLED` and writes nothing, so what is on the
+    disk is a clean prefix of what was sent.
+  - **STREAM** `2` — *the write is over*: the file is closed first, then **STREAM_END** `status | bytes |
+    crc32 | has crc` (the bytes written, the first failure's status, `SHORT` for a full disk). An OK here
+    means the bytes are in a closed file on the machine's disk.
+  - **STREAM** `3` — *stop*, either way: answered at once with STREAM_END `CANCELLED`, DOS free or not. A read
+    stream sends nothing more (what already lies in the link's buffer still arrives: up to 8 KB on the serial
+    line, under a second); a written one refuses the pieces still on their way. The file is closed at the
+    agent's next chance. A stop frame waits behind a piece that is being written, for as long as that takes.
+
+  Other requests are answered while a stream runs, between its pieces; a request that is not a file's closes
+  the stream's file under it (as for chunks), which the next piece opens again. A link that drops ends its
+  streams. The bridge (`file_read` / `file_write`, `transfer`): `auto` streams when the agent offers it and
+  the transfer is more than two pieces long, and goes on in chunks - from the byte it had reached - when a
+  stream breaks off (a piece out of place, nothing for the request's timeout); `stream` and `chunk` force
+  one or the other. When nothing has come for 1.5 s it sends a PING: an agent that waits for DOS with an
+  empty line does not come by unless a byte arrives. The bridge's idle PING keeps off a link with a stream
+  on it.
 - **DIR_LIST** `path:str | start:2` — wildcard path (e.g. `A:\*.*`); `start` is
   the continuation index (see below). An exact name is a stat.
 - **DIR_DATA** `count:2 | more:1 | count × entry`, where

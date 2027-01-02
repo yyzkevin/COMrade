@@ -329,6 +329,79 @@ The serial line is the wire's speed (11.5 KB/s at most) before and after. With t
 the serial one loses incoming bytes while Windows is busy with the other (a 1000-byte request of any kind:
 7 of 60 went unanswered): the UART overruns; that is the link, not the files.
 
+### Streams, and where the time went
+
+A 4 KB FILE_READ on Windows 95's `/win` link took 10.9 ms (86Box Pentium), taken apart by timing requests
+of different sizes:
+
+| | ms |
+|---|---|
+| a request and its answer with nothing in them (PING): the bridge, the wire, Windows' turn for the device, Windows Sockets | 0.65 |
+| the file call (ring 0, at application time) | 0.25 |
+| the frame's CRC-16 on the machine, a bit at a time | about 2.5 |
+| the same CRC in the bridge, a bit at a time in Python | about 2.7 |
+| the 4 KB themselves through the machine: two copies, Windows Sockets, TCP/IP, the NE2000 | about 4.8 |
+
+So the waiting for Windows was never the limit, nor Nagle (TCP_NODELAY is set on both ends): half of every
+chunk was the two CRC loops. They are now a byte at a time on the machine (no table: the shifts of the
+polynomial) and C's in the bridge, which alone took that chunk from 10.9 to 5.7 ms and a 3.5 KB write from
+8.8 to 3.2 ms, on every link and system.
+
+A stream (doc/PROTOCOL.md, "Streams") then takes away the request and the answer for each piece. The
+resident part makes the pieces itself: whenever it is called, DOS can be called and the link has room, it
+runs a FILE_READ of its own making through the same path a chunk takes (the device's, and ring 0 on
+Windows 95), and the answer goes out under the stream's request number. On the `/win` link the device
+calls the resident part for more whenever its send buffer (26 KB) has room for two pieces, and says how
+much room there is with every frame it takes. A written stream is FILE_WRITE frames sent without waiting,
+two in flight on a network link.
+
+Found on the way, in the device: the resident part could fetch frames out of the receive buffer while
+Windows Sockets was inside `recv()` with the place after them as its buffer (it lets events through while
+it works); what `recv()` brought then lay where the end had been, the next frame had a hole, failed its
+CRC and was never answered. It needed frames arriving without a pause to show (the second megabyte of a
+written stream, every time). What `recv()` brings is now moved to where the end is.
+
+Measured (1 MB of random bytes, three runs, the median; KB/s write / read; every file compared byte for
+byte and by the machine's CRC-32):
+
+| system and link | chunks, before | chunks, now | stream |
+|---|---|---|---|
+| Windows 95, through Windows (`/win`), 86Box | 287 / 284 | 1013 / 676 | 1134 / 1073 |
+| the same, 10 MB (one run) | | 944 / 692 | 1069 / 1076 |
+| Windows 3.1 + Trumpet, `/win`, QEMU | 75 / 177 | 163 / 480 | 157 / 595 |
+| Windows 3.1, packet driver (the resident part's TCP), QEMU | 97 / 64 | 136 / 205 | 165 / 211 |
+| DOS, packet driver, QEMU | 204 / 157 | 206 / 270 | 202 / 345 |
+| Windows 95, serial 115200 (100 KB) | 10.2 / 10.1 | 10.6 / 10.4 | 10.6 / 11.1 |
+| DOS, serial (100 KB; QEMU, held to 115200 by a relay) | 9.9 / 11.0 | 11.0 / 11.1 | 11.0 / 11.1 |
+| Windows 3.1, serial (the same way) | 10.9 / 10.8 | 5.4 / 11.1 | 5.4 / 11.1 |
+
+("Before" is the build this began from, as measured then. The chunks' gain is the CRC. Windows 3.1's serial
+write under QEMU swings between boots with that emulator's receive side - 3.3, 8.6 and 10.9 were measured
+on one build before; on the boot measured here this build gave 5.5 and the build before it 5.1, and chunk
+and stream were the same.)
+
+The serial line is the wire, before and after: a stream saves the requests, a few percent of a read. A
+written stream there is one piece at a time, which is a chunked write.
+
+With 20 ms put into the link each way (a relay in front of it: `filebench.py ... delay=20`), Windows 95,
+`/win`, 1 MB:
+
+| | chunks | stream |
+|---|---|---|
+| 20 ms each way | 80 / 90 | 394 / 1034 |
+| 50 ms each way | 32 / 36 | 172 / 961 |
+
+(DOS on the resident part's own TCP, 300 KB, 20 ms each way: chunks 22 / 23, stream 41 / 327.)
+
+What it costs: the resident part is 52,624 bytes with the serial link alone (49,712 before) and 77,664
+with a packet driver's link as well (74,720); COMRADE.EXE is 161,505 bytes (158,140).
+
+That is the case streams are for: with chunks the round trip is the speed (4 KB per 40 ms), a read stream
+does not notice it, and a written one has its window's worth of pieces in flight per round trip: six on
+Windows 95, where the device asks for a 32 KB receive buffer for the connection (with Windows 95's own 8 KB,
+four pieces in flight stalled the link, and two gave 148 KB/s at 20 ms); two on Windows 3.1 and on the
+resident part's own TCP.
+
 ## Not done yet
 
 - **Running it**: see "Where this stands" above. Windows 95 and real hardware come before this is merged.
@@ -347,6 +420,22 @@ the serial one loses incoming bytes while Windows is busy with the other (a 1000
   transfers, 4 of 180 with this one held to 1 KB chunks). Serial by itself loses nothing: its bytes only come
   while COMRADE waits for them. The cure is the device taking the port's interrupt in ring 0 and filling the
   resident part's ring from there; not built. Until then a request lost that way times out at the bridge.
+  The loss grows with what the network carries: with transfers four times as fast it was 17 of 180 under
+  chunks and 67 of 180 under a stream. So the resident part now **holds the link through Windows back while
+  the serial line is in use** (heard from within the last second, or for ten seconds after the UART reported
+  an overrun): one fetch of what came in, and one piece of a stream, a timer tick - about 70 KB/s in place
+  of 1 MB/s. Held back, none of 180 serial requests was lost under chunks; under a stream none while the
+  serial line was in steady use. What stays: a serial request of more than 16 bytes that arrives cold, in
+  the middle of a transfer at full speed, can still be damaged (about one in three under a stream); the
+  ten seconds are there so that it gets through when it is sent again. A bridge that keeps both routes to
+  one machine PINGs the idle serial one every 15 s, which is eight bytes and holds the network back for a
+  second each time.
+- **Trumpet Winsock and a link dropped in the middle of a transfer** (Windows 3.1, `/win`): when the other side
+  closes the connection while file data is moving (the bridge restarted, say), Trumpet's TCPMAN stops with
+  "Runtime error 202" and the link does not come back until Trumpet is started again. Chunks or a stream, this
+  build or the one before it (a 600 KB transfer cut off half a second in: gone after the first to the fourth
+  cut, every time it was tried). A link dropped while nothing moves is taken up again as before. Not looked
+  into further; Windows 95's own TCP/IP and the resident part's TCP take the same cuts without harm.
 - **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 

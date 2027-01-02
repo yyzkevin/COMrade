@@ -55,6 +55,8 @@ static INTVEC oldUartVec;
 /* Implemented in resident.cpp. */
 extern uint8_t g_fkeep;                          /* nonzero: a file is kept open (resident.cpp) */
 extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waiting */
+volatile uint8_t g_uart_ovr = 0;                 /* the UART lost a byte since this was last cleared */
+extern uint8_t g_rs_on;                          /* nonzero: a file is being sent as a stream */
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
 static INTVEC oldInt28 = 0;
@@ -86,7 +88,7 @@ extern void call_old28( void );
 extern "C" void idle_isr_c( void )
 {
   keys_pump( );                                  /* drain deferred keystrokes safely */
-  if ( g_pend_op || g_fkeep ) {
+  if ( g_pend_op || g_fkeep || g_rs_on ) {
     _disable( );
     if ( !g_core_busy ) {
       g_core_busy = 1;
@@ -135,6 +137,7 @@ static void __interrupt __far uart_isr( void )
     uint8_t lsr = (uint8_t)inp( R_LSR );
     if ( lsr & 0x01 ) {                          /* received data available */
       uint8_t c = (uint8_t)inp( R_RBR );         /* read RBR to clear DR + line errors */
+      if ( lsr & 0x02 ) g_uart_ovr = 1;          /* overrun: we came too late for a byte (resident.cpp holds the network back) */
       if ( !( lsr & 0x1E ) ) {                   /* no Overrun/Parity/Framing/Break -> keep */
         unsigned n = ( rxHead + 1 ) & RX_MASK;
         if ( n != rxTail ) { rxbuf[ rxHead ] = c; rxHead = n; }   /* else drop (full) */
@@ -374,6 +377,12 @@ int serial_rx_get( void )
   c = rxbuf[ rxTail ];
   rxTail = ( rxTail + 1 ) & RX_MASK;
   return c;
+}
+
+/* Room in the TX ring (a stream sends its next piece when there is some). */
+unsigned serial_tx_room( void )
+{
+  return ( TX_SZ - 1u ) - ( ( txHead - txTail ) & TX_MASK );
 }
 
 unsigned serial_tx( const uint8_t *buf, unsigned len )

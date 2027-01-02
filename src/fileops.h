@@ -34,4 +34,6 @@ void fileops_attr( const char *path, int doSet, uint8_t newAttr,
 unsigned fileops_crc32( const char *path, uint32_t *out_crc, uint32_t *out_len,
                         uint8_t *status );
 
+uint32_t fileops_crc32_more( uint32_t crc, const uint8_t __far *p, unsigned n );
+
 #endif

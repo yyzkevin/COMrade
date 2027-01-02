@@ -82,6 +82,43 @@ static unsigned g_pend_req = 0;
 static uint8_t  g_pend_link = LINK_SERIAL;
 volatile uint8_t g_pend_op = 0;                  /* read by the INT 28h hook (serial.cpp) */
 
+/* A file sent as a stream (OP_STREAM [0]): no request comes for its pieces.
+   Whenever we come by, DOS can be called and the stream's link has room for
+   one, the next piece is read as a FILE_READ of our own making (rq) would be -
+   by fileops here, by the Windows device there - and goes out as that
+   request's FILE_DATA, under the stream's request number.  STREAM_END closes
+   it.  A file taken as a stream (OP_STREAM [1]) comes as FILE_WRITE frames,
+   each answered as ever; only the count, the CRC and a failure are kept here. */
+#define RS_PATH  128u
+static struct {
+  uint8_t  link, flags, fin, st, got, pad;
+  unsigned req, frame, asked, rqlen;
+  uint32_t off, left, sent, crc;
+  uint8_t  rq[ 2 + RS_PATH + 8 ];
+} g_rs;
+uint8_t         g_rs_on = 0;                     /* read by the INT 28h hook (serial.cpp) */
+static struct {
+  uint8_t  on, fail, link, flags, cur, pad;
+  unsigned dn, doff;
+  const uint8_t *p;
+  uint32_t bytes, crc;
+} g_ws;
+/* The link through Windows' TCP/IP is held back while the serial line is in
+   use (heard from in the last second): one fetch of what came in, and one
+   piece of a stream, a timer tick.  The network's work in Windows keeps the
+   serial interrupt waiting, and the UART overran on one incoming serial
+   request in ten with chunks on the network, one in three with a stream
+   (measured, Windows 95; doc/WINDOWS.md); held back, on none. */
+static unsigned g_pace_tick[ 2 ] = { 0, 0 };
+extern volatile uint8_t g_uart_ovr;              /* serial.cpp: the UART lost a byte */
+static unsigned g_ovr_tick = 0;                  /* ... and when: held back for ten seconds from then, so that */
+static uint8_t  g_ovr_hold = 0;                  /* the request that was damaged gets through when it comes again */
+static int      win_paced( int what );
+static uint8_t  g_pend_syn = 0;                  /* 1: what waits is the stream's own request (rq), no frame of a link's */
+static unsigned g_win_room = 0;                  /* what the device's send buffer has free (/win), as it last said */
+static void rs_note( void );
+static void ws_note( void );
+
 /* ---------------------------------------------------------- LE accessors */
 
 static unsigned rd16( const uint8_t *p ) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
@@ -104,15 +141,16 @@ static void wr32( uint8_t *p, uint32_t v ) {
    real serial-link errors pass as silently-wrong data.  Bitwise (no table) keeps
    the resident small; ~8*1042 shifts per max frame is nothing next to 115200 baud.
    Must match comrade/protocol.py crc16(). */
+/* Byte at a time, with no table (the shifts are the polynomial 0x1021 worked
+   out for a whole byte): a sixth of the work of the bit loop this replaces,
+   which was most of what a 4 KB frame cost on the network. */
 static uint16_t crc16( const uint8_t *p, unsigned n )
 {
   uint16_t crc = 0xFFFF;
-  unsigned i, b;
-  for ( i = 0; i < n; i++ ) {
-    crc ^= (uint16_t)( (uint16_t)p[i] << 8 );
-    for ( b = 0; b < 8; b++ )
-      crc = ( crc & 0x8000 ) ? (uint16_t)( ( crc << 1 ) ^ 0x1021 )
-                             : (uint16_t)( crc << 1 );
+  while ( n-- ) {
+    uint8_t x = (uint8_t)( (uint8_t)( crc >> 8 ) ^ *p++ );
+    x ^= (uint8_t)( x >> 4 );
+    crc = (uint16_t)( ( crc << 8 ) ^ ( (uint16_t)x << 12 ) ^ ( (uint16_t)x << 5 ) ^ x );
   }
   return crc;
 }
@@ -124,7 +162,11 @@ static void send_payload( uint8_t op, unsigned reqId, unsigned plen )
   unsigned i;
   uint16_t crc;
 
-  if ( plen >= COMPRESS_MIN && cbuf ) {
+  if ( op == OP_FILE_DATA && g_rs_on && reqId == g_rs.req && g_link == g_rs.link ) rs_note( );
+  if ( op == OP_FILE_WROK && g_ws.cur ) ws_note( );
+  /* (File data on a network link goes as it is: there the wire is faster
+     than the compressing.) */
+  if ( plen >= COMPRESS_MIN && cbuf && !( op == OP_FILE_DATA && g_link != LINK_SERIAL ) ) {
     unsigned clen = lzss_compress( outbuf + 6, plen, cbuf, plen );  /* cap=plen: bail if no win */
     if ( clen && clen + 2 < plen ) {
       wr16( outbuf + 6, plen );                  /* original length */
@@ -185,6 +227,24 @@ static unsigned file_wmax( void )
   return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
 }
 
+/* Written pieces that may be on their way unanswered.  On a network link
+   two: one being written (it may wait for DOS in the parse buffer), one
+   coming in behind it, in TCP's window.  On Windows 95's own TCP/IP six: the
+   device asks for a receive buffer of 32 KB there (wnet.inc; with Windows
+   95's own 8 KB, four pieces of 3.5 KB stalled the link), and with a delay on
+   the link the pieces in flight are the speed (measured: 148 KB/s with two,
+   394 with six, at 20 ms each way).  On the serial line one: a piece that
+   comes in while the last is being written to the disk overran the UART
+   inside Windows 3.1 (measured), and the line is what is slow there anyway. */
+#ifndef WS_WIN95
+#define WS_WIN95 6
+#endif
+static uint8_t ws_window( void )
+{
+  if ( g_link == LINK_SERIAL ) return 1;
+  return (uint8_t)( NET_WIN( ) && win_blk.vmm >= 0x0400 ? WS_WIN95 : 2 );   /* (Windows 95: a receive buffer of 32 KB is asked for) */
+}
+
 static void send_hello( unsigned reqId )
 {
   uint8_t *p = outbuf + 6;
@@ -231,7 +291,13 @@ static void send_hello( unsigned reqId )
   wr16( p + 14, file_rmax( ) );
   wr16( p + 16, file_wmax( ) );
   p[18] = 1;
-  send_payload( OP_HELLO, reqId, 7 + ml + 19 );
+  /* Then streams (OP_STREAM): 1 a file is sent as one, 2 taken as one; the
+     most bytes a piece has on this link; how many written pieces may be
+     unanswered at a time. */
+  p[19] = 3;
+  wr16( p + 20, file_rmax( ) );
+  p[22] = ws_window( );
+  send_payload( OP_HELLO, reqId, 7 + ml + 23 );
 }
 
 /* ---------------------------------------------------------- dispatch */
@@ -453,6 +519,8 @@ static struct {
   uint16_t hold;                  /* ours: 1 = this request can wait for an answer later */
   uint16_t later;                 /* the device's: 1 = the answer comes later (Windows 95's file service, at its
                                      time: vfile.inc); to a fetch: 3 = here it is, 2 = done, run the request again */
+  uint16_t room;                  /* the device's, with OP_WIN_LINK: what its send buffer has free */
+  uint16_t want;                  /* ours, with OP_WIN_LINK: 1 = call again when there is room (a stream has more) */
 } g_vxd;
 
 static int vxd_pass( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
@@ -484,7 +552,10 @@ static void win_tx( unsigned n )
   g_vxd.cap  = 64;
   g_vxd.rop  = 0;
   g_vxd.rlen = 0;
+  g_vxd.want = g_rs_on && g_rs.link == LINK_NET;
+  g_vxd.room = 0;
   vxd_call( &g_vxd );
+  g_win_room = g_vxd.room;
 }
 
 static void parse_frames( uint8_t link );
@@ -546,12 +617,14 @@ void files_idle( void )
    any link.  Then its event, if it has one: it answers OP_WIN_EVENT with the
    event's frame type, and that is sent with reqId 0 on the link the trigger
    was set on (handle() notes it). */
+static void stream_pump( void );
+
 void resident_event( void )
 {
   /* (Only while DOS can be called: a file request that had to wait for DOS's
      idle call would wait long in Windows' own VM, which hardly makes one.
      What came in stays with the device till then; it calls again in a moment.) */
-  if ( NET_WIN( ) && !g_net_on && file_safe_now( ) && !g_pend_op ) {
+  if ( NET_WIN( ) && !g_net_on && file_safe_now( ) && !g_pend_op && !win_paced( 0 ) ) {
     static uint8_t gen = 0;
     linkbuf *lb = &g_lb[ LINK_NET ];
     /* A link begun by a command has no parse buffer of its own here (this
@@ -568,7 +641,12 @@ void resident_event( void )
       lb->len = 0;
       lent = 1;
     }
-    if ( gen != win_blk.ngen ) { gen = win_blk.ngen; lb->len = 0; }   /* a new connection: not the old one's half frame */
+    if ( gen != win_blk.ngen ) {                  /* a new connection: not the old one's half frame, or its stream */
+      gen = win_blk.ngen; lb->len = 0;
+      if ( g_rs_on && g_rs.link == LINK_NET ) g_rs_on = 0;
+      if ( g_ws.on && g_ws.link == LINK_NET ) g_ws.on = 0;
+      if ( g_fkeep ) g_fkeep = 2;
+    }
     if ( lb->cap - lb->len < 64 ) lb->len = 0;     /* full of what is no frame: start over */
     g_vxd.op   = OP_WIN_LINK;
     g_vxd.plen = 0;
@@ -577,7 +655,10 @@ void resident_event( void )
     g_vxd.cap  = lb->cap - lb->len;
     g_vxd.rop  = 0;
     g_vxd.rlen = 0;
-    if ( vxd_call( &g_vxd ) && g_vxd.rop && g_vxd.rlen && g_vxd.rlen <= g_vxd.cap ) {
+    g_vxd.want = g_rs_on && g_rs.link == LINK_NET;
+    g_vxd.room = 0;
+    g_win_room = vxd_call( &g_vxd ) ? g_vxd.room : 0;
+    if ( g_vxd.rop && g_vxd.rlen && g_vxd.rlen <= g_vxd.cap ) {
       lb->len += g_vxd.rlen;
       g_nohold = lent;
       parse_frames( LINK_NET );
@@ -586,7 +667,9 @@ void resident_event( void )
     if ( lent ) { lb->buf = 0; lb->cap = 0; lb->len = 0; }
   }
 no_room:
+  files_idle( );
   pend_try( );
+  stream_pump( );
   g_link = g_evt_link;
   vxd_pass( OP_WIN_EVENT, 0, outbuf, 0 );
 }
@@ -596,6 +679,8 @@ no_room:
    there, and this copy only carries the bytes.  Whatever it leaves alone, and
    everything when there is no device, is answered here. */
 /* 2: the request waits for the Windows device (g_can_hold said it can). */
+static void stream_op( unsigned reqId, const uint8_t *p, unsigned plen );
+
 static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
   int r;
@@ -612,10 +697,35 @@ static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
     send_payload( OP_WIN_NET_OK, reqId, 16 );
     return 0;
   }
+  if ( op == OP_STREAM && plen && p[0] == 3 ) {  /* stop: at once, DOS or no DOS (the file is closed when it can be) */
+    uint8_t *pay = outbuf + 6;
+    uint32_t n = g_rs_on ? g_rs.sent : g_ws.bytes;
+    if ( g_rs_on ) {
+      g_rs_on = 0;
+      if ( g_pend_syn && g_pend_op ) g_pend_drop = 1;   /* its piece in hand is not sent */
+    }
+    if ( g_ws.on ) g_ws.fail = ST_CANCELLED;
+    if ( g_fkeep ) g_fkeep = 2;
+    pay[0] = ST_CANCELLED; wr32( pay + 1, n ); wr32( pay + 5, 0 ); pay[9] = 0;
+    send_payload( OP_STREAM_END, reqId, 10 );
+    return 0;
+  }
+  if ( op == OP_FILE_WRITE && plen >= 9 && ( p[ 2 + rd16( p ) ] & WF_STREAM ) ) {
+    if ( !g_ws.on || g_ws.fail || g_ws.link != g_link ) {   /* a piece of a write that failed, was stopped, or never began */
+      uint8_t *pay = outbuf + 6;
+      pay[0] = ST_CANCELLED; wr32( pay + 1, 0 );
+      send_payload( OP_FILE_WROK, reqId, 5 );
+      return 0;
+    }
+    g_ws.dn   = rd16( p + 2 + rd16( p ) + 5 );
+    g_ws.doff = 2 + rd16( p ) + 7;
+    g_ws.p    = p;
+    g_ws.cur  = 1;                                /* its answer is noted as it goes out (ws_note) */
+  }
   if ( g_fkeep ) {
     if ( op != OP_FILE_READ && op != OP_FILE_WRITE ) {
       /* (a file request is only here when DOS can be called) */
-      if ( ( g_dos_ok || file_safe_now( ) || ( op >= OP_DIR_LIST && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH )
+      if ( ( g_dos_ok || file_safe_now( ) || ( op >= OP_DIR_LIST && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH || op == OP_STREAM )
            && files_release( ) == 2 ) return 2;   /* anything else: the transfer is over, or must not find it open */
     } else if ( fileops_open( ) && win_blk.vmm ) fileops_release( );   /* Windows started under it */
   }
@@ -653,6 +763,7 @@ static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
     case OP_DIR_LIST:    emit_dir_list( reqId, p );   break;
     case OP_FILE_ATTR:   emit_file_attr( reqId, p );  break;
     case OP_FILE_HASH:   emit_file_hash( reqId, p );  break;
+    case OP_STREAM:      stream_op( reqId, p, plen ); break;
     case OP_MEM_READ:  emit_mem_read( reqId, p );  break;
     case OP_MEM_WRITE: emit_mem_write( reqId, p ); break;
     case OP_IO_IN:     emit_io_in( reqId, p );     break;
@@ -668,11 +779,13 @@ static int handle( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
    the INT 28h idle hook. */
 static int dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen )
 {
-  if ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH ) {
+  if ( ( op >= OP_FILE_READ && op <= OP_FILE_ATTR ) || op == OP_FILE_HASH
+       || ( op == OP_STREAM && !( plen && p[0] == 3 ) ) ) {
     if ( !file_safe_now( ) ) return defer_file( op, reqId, p, plen );
     if ( g_pend_op ) { send_error( reqId, ST_BUSY ); return 0; }   /* one file request at a time */
   }
   g_can_hold = !g_pend_op && !g_nohold;
+  if ( !g_pend_op ) g_ws.cur = 0;                 /* (not while a stream's piece waits for its answer: a request on the other link) */
   if ( handle( op, reqId, p, plen ) == 2 ) {      /* it waits for the Windows device, where it is */
     g_pend_p   = p;
     g_pend_len = plen;
@@ -688,12 +801,23 @@ static int dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
 /* Called from serial.cpp's INT 28h hook (on the private ISR stack) when a file
    op was deferred.  DOS is waiting on console input here, so the file functions
    are safe to call. */
+static void stream_after( void );
+
 /* What waited is done: its frame, the first in its link's buffer, goes. */
 static void pend_done( void )
 {
   linkbuf *lb = &g_lb[ g_pend_link ];
   unsigned fl = 8 + g_pend_len;
   uint8_t link = g_pend_link;
+  if ( g_pend_syn ) {                             /* the stream's own request: no frame to take away */
+    g_pend_syn = 0;
+    g_pend_dev = 0;
+    g_pend_drop = 0;
+    g_pend_op = 0;
+    stream_after( );
+    parse_frames( link );                         /* what came in meanwhile */
+    return;
+  }
   if ( !g_pend_drop ) {
     if ( lb->len >= fl ) {
       lb->len -= fl;
@@ -703,6 +827,7 @@ static void pend_done( void )
   g_pend_dev = 0;
   g_pend_drop = 0;
   g_pend_op = 0;
+  g_ws.cur = 0;
   parse_frames( link );                           /* what came in behind it */
 }
 
@@ -766,12 +891,158 @@ void resident_idle( void )
   g_dos_ok = 1;
   files_idle( );
   resident_pend( );
+  stream_pump( );
   g_dos_ok = 0;
 }
 
 static void pend_try( void )
 {
   if ( g_pend_op && ( g_pend_dev || file_safe_now( ) ) ) resident_pend( );
+}
+
+/* ---------------------------------------------------------- streams */
+
+/* A piece of the stream goes out (send_payload, before anything is done to
+   the payload): [status][total:4][offset:4][n:2][bytes]. */
+static void rs_note( void )
+{
+  const uint8_t *pay = outbuf + 6;
+  unsigned n = rd16( pay + 9 );
+  g_rs.got = 1;
+  if ( pay[0] != ST_OK && pay[0] != ST_EOF ) { g_rs.st = pay[0]; g_rs.fin = 1; return; }
+  if ( g_rs.flags & SF_CRC ) g_rs.crc = fileops_crc32_more( g_rs.crc, pay + 11, n );
+  g_rs.off += n;
+  g_rs.sent += n;
+  if ( g_rs.left != 0xFFFFFFFFUL ) g_rs.left -= n;
+  if ( n < g_rs.asked || !g_rs.left || g_rs.off >= rd32( pay + 1 ) ) g_rs.fin = 1;
+}
+
+/* A written piece's answer goes out: [status][written:4]. */
+static void ws_note( void )
+{
+  const uint8_t *pay = outbuf + 6;
+  unsigned w = (unsigned)rd32( pay + 1 );
+  g_ws.cur = 0;
+  if ( pay[0] == ST_BUSY ) return;                /* not done at all: it comes again */
+  if ( w > g_ws.dn ) w = g_ws.dn;
+  if ( g_ws.flags & SF_CRC )                      /* (a piece that waited lies where what waits lies) */
+    g_ws.crc = fileops_crc32_more( g_ws.crc, ( g_pend_op ? g_pend_p : g_ws.p ) + g_ws.doff, w );
+  g_ws.bytes += w;
+  if ( pay[0] != ST_OK ) g_ws.fail = pay[0];
+  else if ( w < g_ws.dn ) g_ws.fail = ST_SHORT;
+}
+
+static void stream_end( uint8_t link, unsigned req, uint8_t st, uint32_t n, uint32_t crc, uint8_t has )
+{
+  uint8_t *pay = outbuf + 6;
+  g_link = link;
+  pay[0] = st; wr32( pay + 1, n ); wr32( pay + 5, crc ^ 0xFFFFFFFFUL ); pay[9] = has;
+  send_payload( OP_STREAM_END, req, 10 );
+}
+
+/* After a piece of the stream went out: was it the last? */
+static void stream_after( void )
+{
+  if ( !g_rs_on ) return;
+  if ( !g_rs.got ) {                              /* no piece went out: an error did, and that ends it */
+    g_rs_on = 0;
+    if ( g_fkeep ) g_fkeep = 2;
+    return;
+  }
+  if ( !g_rs.fin ) return;
+  g_rs_on = 0;
+  stream_end( g_rs.link, g_rs.req, g_rs.st, g_rs.sent, g_rs.crc, (uint8_t)( g_rs.flags & SF_CRC ) );
+  if ( g_fkeep ) g_fkeep = 2;                     /* its file is closed at the next chance */
+}
+
+static int win_paced( int what )                  /* 0 a fetch, 1 a stream's piece */
+{
+  unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
+  if ( !g_serial_on || !NET_WIN( ) ) return 0;
+  if ( g_uart_ovr ) { g_uart_ovr = 0; g_ovr_tick = now; g_ovr_hold = 1; }
+  if ( g_ovr_hold && now - g_ovr_tick > 182u ) g_ovr_hold = 0;
+  if ( !g_ovr_hold && now - lastRxTick > 18u ) return 0;
+  if ( now == g_pace_tick[ what ] ) return 1;     /* this tick's has gone */
+  g_pace_tick[ what ] = now;
+  return 0;
+}
+
+static unsigned stream_room( void )
+{
+  if ( g_rs.link == LINK_SERIAL ) return g_serial_on ? serial_tx_room( ) : 0;
+  if ( NET_WIN( ) ) return g_win_room;
+  return g_net_on ? net_tx_room( ) : 0;
+}
+
+/* The stream's next pieces, while DOS can be called and the link has room. */
+static void stream_pump( void )
+{
+  while ( g_rs_on && !g_pend_op && ( g_dos_ok || file_safe_now( ) ) ) {
+    unsigned want = g_rs.frame;
+    uint8_t *q = g_rs.rq + g_rs.rqlen - 7;
+    if ( g_rs.fin ) { g_rs.got = 1; stream_after( ); return; }
+    if ( g_rs.left < want ) want = (unsigned)g_rs.left;
+    if ( stream_room( ) < want + 19u + 18u ) return;   /* the piece's frame, and the end's */
+    if ( g_rs.link != LINK_SERIAL && win_paced( 1 ) ) return;
+    g_rs.asked = want;
+    wr32( q, g_rs.off ); wr16( q + 4, want ); q[6] = RF_KEEP;
+    g_link = g_rs.link;
+    g_can_hold = 1;
+    g_rs.got = 0;
+    if ( handle( OP_FILE_READ, g_rs.req, g_rs.rq, g_rs.rqlen ) == 2 ) {   /* the device answers later */
+      g_pend_p    = g_rs.rq;
+      g_pend_len  = g_rs.rqlen;
+      g_pend_req  = g_rs.req;
+      g_pend_link = g_rs.link;
+      g_pend_dev  = 1;
+      g_pend_syn  = 1;
+      g_pend_op   = OP_FILE_READ;
+      return;
+    }
+    stream_after( );
+  }
+}
+
+/* OP_STREAM, all but "stop" (handle): only when DOS can be called, and with
+   no file kept open. */
+static void stream_op( unsigned reqId, const uint8_t *p, unsigned plen )
+{
+  uint8_t *pay = outbuf + 6;
+  if ( plen >= 2 && p[0] == 1 ) {                 /* a write begins */
+    g_ws.on = 1; g_ws.fail = 0; g_ws.cur = 0;
+    g_ws.link = g_link; g_ws.flags = p[1];
+    g_ws.bytes = 0; g_ws.crc = 0xFFFFFFFFUL;
+    pay[0] = ST_OK; pay[1] = 1; wr16( pay + 2, file_wmax( ) ); wr16( pay + 4, ws_window( ) );
+    send_payload( OP_STREAM_OK, reqId, 6 );
+    return;
+  }
+  if ( plen >= 1 && p[0] == 2 ) {                 /* it is over: the file is closed by now */
+    uint8_t st = !g_ws.on ? ST_CANCELLED : g_ws.fail;
+    g_ws.on = 0;
+    stream_end( g_link, reqId, st, g_ws.bytes, g_ws.crc, (uint8_t)( g_ws.flags & SF_CRC ) );
+    return;
+  }
+  if ( plen >= 6 && p[0] == 0 ) {                 /* send a file */
+    unsigned pl = rd16( p + 4 ), fr = rd16( p + 2 );
+    /* (One at a time.  A new one on the same link takes the old one's place:
+       whoever asked for that has let it go.) */
+    if ( plen < 6 + pl + 8 || pl > RS_PATH || !pl || ( g_rs_on && g_rs.link != g_link ) ) {
+      send_error( reqId, g_rs_on ? ST_BUSY : ST_BAD_ARGS );
+      return;
+    }
+    if ( !fr || fr > file_rmax( ) ) fr = file_rmax( );
+    g_rs.link = g_link; g_rs.flags = p[1]; g_rs.fin = 0; g_rs.st = ST_OK;
+    g_rs.req = reqId; g_rs.frame = fr;
+    g_rs.off = rd32( p + 6 + pl ); g_rs.left = rd32( p + 6 + pl + 4 );
+    g_rs.sent = 0; g_rs.crc = 0xFFFFFFFFUL;
+    wr16( g_rs.rq, pl );
+    memcpy( g_rs.rq + 2, p + 6, pl );
+    g_rs.rqlen = 2 + pl + 7;
+    if ( !g_rs.left ) g_rs.fin = 1;
+    g_rs_on = 1;                                  /* the pieces follow whenever we come by (stream_pump) */
+    return;
+  }
+  send_error( reqId, ST_BAD_ARGS );
 }
 
 /* ---------------------------------------------------------- frame parse */
@@ -832,6 +1103,8 @@ void link_feed( uint8_t link, const uint8_t __far *p, unsigned n )
 void link_reset( uint8_t link )
 {
   if ( g_fkeep ) g_fkeep = 2;                     /* whoever was reading or writing is gone */
+  if ( g_rs_on && g_rs.link == link ) g_rs_on = 0;   /* and so is who the stream was for */
+  if ( g_ws.on && g_ws.link == link ) g_ws.on = 0;
   if ( HELD( link ) ) {                           /* and so is who asked for what waits */
     if ( g_pend_dev ) g_pend_drop = 1;            /* (the device still has it: fetched, then forgotten) */
     else g_pend_op = 0;
@@ -886,6 +1159,7 @@ void core_service( void )
   pend_try( );
   for ( ;; ) {
     if ( g_serial_on ) serial_service( );
+    if ( g_rs_on ) stream_pump( );                /* (before the network's turn: what it queues goes out in it) */
     if ( g_net_on ) net_poll( );
     _disable( );
     if ( !( g_serial_on && serial_rx_count( ) && !HELD( LINK_SERIAL ) ) && !( g_net_on && net_rx_pending( ) ) ) {
