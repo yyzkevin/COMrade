@@ -79,6 +79,10 @@ class Relay:
                 return self.show("list")
             if key == "enter" and said == "HANG":
                 return self.show("menu", "Done.")
+            if key == "enter" and said == "LOAD":       # a program of the machine itself: no fields, and not locked while it works
+                self.put("load", {1: "LOADING"}, [])
+                threading.Timer(1.5, lambda: self.put("load", {1: "LOADED. PRESS ENTER"}, [])).start()
+                return
             if key == "enter" and said == "SIGNOFF":
                 return self.show("signon")
             if key == "enter" and said == "PWRDWNSYS":

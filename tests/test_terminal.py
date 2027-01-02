@@ -86,6 +86,13 @@ def test_a_changed_value_keeps_its_label():
     assert t.find(form, "qdb")["n"] == 3 and t.find(form, "QDB2")["n"] == 4
 
 
+def test_a_system_38s_command_entry():
+    """Thirteen free lines under each other: a command begins on the one with the ::."""
+    form = {"rows": 24, "cols": 80, "text": [""] * 5 + ["        :: DSPLIB X", "           Library X not found.", "        ::"] + [""] * 16,
+            "cursor": [8, 12], "fields": [{"n": r - 7, "row": r, "col": 12, "length": 58, "label": "not found", "value": ""} for r in range(8, 19)]}
+    assert t.find(form, "command")["n"] == 1 and t.find(form, "9/12")["n"] == 2
+
+
 def test_an_editor():
     """Many fields that are alike are said once, and lines of text go into the fields under each other."""
     form = {"rows": 24, "cols": 80, "text": ["", " SEU==>", " *************** Beginning of data ****"] + [""] * 21, "cursor": [4, 9],
@@ -139,6 +146,16 @@ async def test_an_operator_error(relay):
     assert "0005: The cursor is not in an input field" in out
     out = await scr(fill={"Library type": "*PROD"})        # named fields: the error is in nobody's way
     assert "error was reset first" in out and "Keyboard: unlocked" in out
+
+
+async def test_waiting_where_nothing_can_be_typed(relay, monkeypatch):
+    """A System/38's service monitor works with the keyboard unlocked: that it stands still says little."""
+    monkeypatch.setattr(t, "UNASKED", 0.6)
+    relay.show("menu")
+    assert '"LOADED" is there' in await scr(fill={"command": "LOAD"}, keys="{Enter}", until="LOADED")
+    monkeypatch.setattr(t, "SHUT", 0.9)
+    out = await scr(keys="{Enter}", until="Nope")
+    assert "no input fields and hasn't changed for 1 s: the system waits for a key, or is still at work" in out
 
 
 async def test_waiting(relay):

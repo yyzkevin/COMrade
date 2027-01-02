@@ -41,6 +41,8 @@ LIMIT, LIMIT_WORDS = 60.0, 120.0    # s: for the host's answer, and for words (i
 STILL = 0.4                         # s without a change that end an answer: the host may send it in parts
 LAG = 3.0                           # s after which a key the host has to answer had no effect
 UNASKED = 5.0                       # s an unlocked screen may stand still without the words waited for
+SHUT = 30.0                         # s the same for a screen without input fields: a machine's own programs (a System/38's
+                                    # service monitor) leave the keyboard unlocked while they work
 
 
 # ---- keys ----------------------------------------------------------------------
@@ -191,7 +193,8 @@ def find(form: dict, what) -> dict:
         if not hit and flat.endswith("#1"):
             hit = [f for f in fs if base(f) == flat[:-2]]
         if not hit and flat in ("command", "command line"):
-            hit = [f for f in fs if "===>" in f["line"] or "===>" in f["label"]]
+            hit = [f for f in fs if "===>" in f["line"] or "===>" in f["label"]] or \
+                [f for f in fs if f["line"] == "::"]        # (a System/38's command entry: its free lines, the first has the ::)
         for test in (lambda f: base(f).startswith(flat), lambda f: flat in base(f),
                      lambda f: re.search(rf"(?<!\w){re.escape(flat)}(?!\w)", f["line"].lower()), lambda f: flat in f["line"].lower()):
             hit = hit or ([f for f in fs if test(f)] if flat else [])
@@ -418,10 +421,13 @@ class Work:
                 raise _Stop(f"The terminal shows an operator error: {self.form['error']}. {{Reset}} unlocks the keyboard")
             quiet = now - self.since
             missing = "nothing has changed" if until == "change" else f'"{until}" isn\'t there' if until else f'"{gone}" is still there'
-            most = stall if stall is not None else None if how in ("busy", "off") else UNASKED if self.asked else STALL_SECONDS
+            most = stall if stall is not None else None if how in ("busy", "off") else \
+                STALL_SECONDS if not self.asked else UNASKED if self.form.get("fields") else SHUT
             if most and quiet >= most:
                 raise _Stop(f"Stopped waiting after {now - start:.0f} s: {missing}, and "
-                            + ("the keyboard is unlocked: the system is waiting for you" if how == "ready" else
+                            + ("the keyboard is unlocked: the system is waiting for you" if how == "ready" and self.form.get("fields") else
+                               f"the keyboard is unlocked, but the screen has no input fields and hasn't changed for {quiet:.0f} s: the "
+                               "system waits for a key, or is still at work (stall= waits longer)" if how == "ready" else
                                f"nothing has changed for {quiet:.0f} s"))
             if now - start >= limit:
                 raise _Stop(f"Waited {now - start:.0f} s: {missing}")
