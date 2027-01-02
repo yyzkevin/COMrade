@@ -193,6 +193,7 @@ wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
 wl_evq          db      0                       ; the event that calls the resident part is set
+wl_rxwas        dd      0                       ; what had come in when recv() was called
 wl_pump         db      0                       ; the resident part has a stream to send: it is called when there is room
 wl_inask        db      0                       ; wl_more is asking
 wl_sync         db      0                       ; and was answered inside the asking
@@ -956,18 +957,7 @@ dl_pull:
         ; half frame cannot stay.  A frame: [AAh or ABh][type][id:2][length:2]
         ; [payload][sum: 1 byte after AAh, 2 after ABh].  What is no frame
         ; is dropped.
-        ; Not in the middle of a look: Windows Sockets may be inside recv() at
-        ; this moment, with the place after what is here now as its buffer (it
-        ; lets events and this VM's interrupts through while it works).  Taking
-        ; frames away under it left a hole in the next one - which then failed
-        ; its CRC and was never answered; seen as soon as frames came without
-        ; waiting for answers (a stream's written pieces).  The look asks for
-        ; the event again when it is through.
-        cmp     byte ptr wl_busy, 0
-        je      dp_0
-        xor     eax, eax
-        ret
-dp_0:   push    esi
+        push    esi
         push    ebx
         push    edx
         mov     esi, wl_lin
@@ -1880,6 +1870,7 @@ st_u0:  mov     ecx, WL_RXMAX
         sub     ecx, wl_rxn
         jbe     st_u9
         mov     esi, wl_rxn
+        mov     wl_rxwas, esi
         add     esi, WL_RX
         apush   wl_c                            ; recv(c, room, its size, 0)
         apushw  wl_sel
@@ -1892,7 +1883,26 @@ st_u0:  mov     ecx, WL_RXMAX
         jz      st_u8                           ; the other side closed
         cmp     eax, 0FFFFh
         je      st_u5
-        add     wl_rxn, eax
+        ; Windows Sockets lets events and this VM's interrupts through while
+        ; it works, and the resident part may have fetched frames meanwhile
+        ; (do_link): what was here moved down, and what recv() brought lies
+        ; where the end was when it was called.  Down with it too - or the
+        ; next frame has a hole, fails its CRC and is never answered (seen as
+        ; soon as frames came without waiting for answers: a stream's pieces).
+        mov     ecx, wl_rxwas
+        cmp     ecx, wl_rxn
+        je      st_u1
+        push    eax
+        mov     esi, wl_lin
+        add     esi, WL_RX
+        mov     edi, esi
+        add     esi, ecx
+        add     edi, wl_rxn
+        mov     ecx, eax
+        cld
+        rep     movsb
+        pop     eax
+st_u1:  add     wl_rxn, eax
         add     wl_in, eax
         mov     byte ptr wl_moved, 1
         VxDcall VMM_Get_System_Time
