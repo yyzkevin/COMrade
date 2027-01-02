@@ -921,6 +921,8 @@ class ConnectionManager:
             raise DosError(ok["status"], "stream refused")
         frame = min(ok["frame"] or 1024, self.write_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX)
         window = 1 if append else max(1, ok["window"])     # (appended pieces must land in order, whatever happens)
+        if os.environ.get("COMRADE_STREAM_WINDOW"):        # (a test's knob)
+            window = max(1, min(window, int(os.environ["COMRADE_STREAM_WINDOW"])))
         flying: collections.deque = collections.deque()    # (offset, piece, flags, rid, future)
         failed = None
         finished = False
