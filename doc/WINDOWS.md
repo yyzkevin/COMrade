@@ -364,7 +364,37 @@ written stream, every time). What `recv()` brings is now moved to where the end 
 Measured (1 MB of random bytes, three runs, the median; KB/s write / read; every file compared byte for
 byte and by the machine's CRC-32):
 
-STREAM_TABLE
+| system and link | chunks, before | chunks, now | stream |
+|---|---|---|---|
+| Windows 95, through Windows (`/win`), 86Box | 287 / 284 | 1021 / 685 | 1125 / 1072 |
+| the same, 10 MB (one run) | | 944 / 692 | 1069 / 1076 |
+| Windows 3.1 + Trumpet, `/win`, QEMU | 75 / 177 | 160 / 466 | 154 / 592 |
+| Windows 3.1, packet driver (the resident part's TCP), QEMU | 97 / 64 | 123 / 191 | 158 / 197 |
+| DOS, packet driver, QEMU | 204 / 157 | 206 / 270 | 200 / 332 |
+| Windows 95, serial 115200 (100 KB) | 10.2 / 10.1 | 10.5 / 10.4 | 10.9 / 11.1 |
+| DOS, serial (100 KB; QEMU, held to 115200 by a relay) | 9.9 / 11.0 | 11.0 / 11.1 | 11.0 / 11.1 |
+| Windows 3.1, serial (the same way) | 10.9 / 10.8 | 5.4 / 11.1 | 5.4 / 11.1 |
+
+("Before" is the build this began from, as measured then. The chunks' gain is the CRC. Windows 3.1's serial
+write under QEMU swings between boots with that emulator's receive side - 3.3, 8.6 and 10.9 were measured
+on one build before - and chunk and stream were the same within a boot.)
+
+The serial line is the wire, before and after: a stream saves the requests, a few percent of a read. A
+written stream there is one piece at a time, which is a chunked write.
+
+With 20 ms put into the link each way (a relay in front of it: `filebench.py ... delay=20`), Windows 95,
+`/win`, 1 MB:
+
+| | chunks | stream |
+|---|---|---|
+| 20 ms each way | 80 / 90 | 394 / 1034 |
+| 50 ms each way | 32 / 36 | 172 / 961 |
+
+That is the case streams are for: with chunks the round trip is the speed (4 KB per 40 ms), a read stream
+does not notice it, and a written one has its window's worth of pieces in flight per round trip: six on
+Windows 95, where the device asks for a 32 KB receive buffer for the connection (with Windows 95's own 8 KB,
+four pieces in flight stalled the link, and two gave 148 KB/s at 20 ms); two on Windows 3.1 and on the
+resident part's own TCP.
 
 ## Not done yet
 

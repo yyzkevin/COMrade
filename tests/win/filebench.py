@@ -3,7 +3,7 @@
 filebench.py - time COMRADE's file transfers, the same way every time.
 
     python3 tests/win/filebench.py WHERE [pace=BAUD] [sizes=100,1024] [dir=C:\\] [chunk=N] [quick]
-                                         [transfer=chunk,stream] [runs=N] [delay=MS] [nospeed]
+                                         [transfer=chunk,stream] [runs=N] [delay=MS] [nospeed] [nodrop]
 
 WHERE is a serial socket path or HOST:PORT, as for probe.py.  For each size
 (in KB) a file of random bytes is written, its CRC-32 asked of the machine,
@@ -19,7 +19,8 @@ machine offers it): each size is timed with each, runs= times (the median and
 the range are printed), and the checks are run once with each - with "stream"
 every read and write goes as a stream, however small - followed by the checks
 only streams have (stopping one half way, other requests during one, a link
-that drops).  delay=MS holds every byte back that long each way, as a link
+that drops - "nodrop" leaves that one out: Trumpet Winsock does not survive a link dropped in the middle
+of a transfer, stream or chunks, this build or the one before).  delay=MS holds every byte back that long each way, as a link
 across the internet does (a relay in front, as pace=).
 """
 
@@ -343,7 +344,7 @@ async def main(argv):
             g, _, _ = await cm.read_file(m, transfer="chunk")
             check("chunks after streams", g == big[:3 * rk] and cm.last_transfer["transfer"] == "chunk")
             # the link drops in the middle of a stream (network links: the machine takes the next connection)
-            if "/" not in argv[0] and "pace" not in opt:
+            if "/" not in argv[0] and "pace" not in opt and "nodrop" not in argv:
                 await cm.write_file(m, big)
                 got = bytearray()
                 task = asyncio.ensure_future(cm._stream_read(m, 0, None, got.extend, 20))

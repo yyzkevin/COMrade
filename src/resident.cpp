@@ -229,12 +229,13 @@ static unsigned file_wmax( void )
 
 /* Written pieces that may be on their way unanswered.  On a network link
    two: one being written (it may wait for DOS in the parse buffer), one
-   coming in behind it, in TCP's window.  More gains nothing there - the
-   machine is what is slow, not the waiting - and on Windows 95 four pieces of
-   3.5 KB filled the connection's receive window and stalled it (measured).
-   On the serial line one: a piece that comes in while the last is being
-   written to the disk overran the UART inside Windows 3.1 (measured), and the
-   line is what is slow there anyway. */
+   coming in behind it, in TCP's window.  On Windows 95's own TCP/IP six: the
+   device asks for a receive buffer of 32 KB there (wnet.inc; with Windows
+   95's own 8 KB, four pieces of 3.5 KB stalled the link), and with a delay on
+   the link the pieces in flight are the speed (measured: 148 KB/s with two,
+   394 with six, at 20 ms each way).  On the serial line one: a piece that
+   comes in while the last is being written to the disk overran the UART
+   inside Windows 3.1 (measured), and the line is what is slow there anyway. */
 #ifndef WS_WIN95
 #define WS_WIN95 6
 #endif
