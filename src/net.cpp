@@ -868,6 +868,12 @@ void net_poll( void )
   }
 }
 
+unsigned net_tx_room( void )
+{
+  if ( t_state != T_ESTAB && t_state != T_CLOSE_WAIT ) return 0;
+  return mem.sndsize - t_rlen;
+}
+
 unsigned net_tx( const uint8_t __far *p, unsigned n )
 {
   unsigned i, k;

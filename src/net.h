@@ -103,6 +103,7 @@ void net_move_rx( uint8_t __far *ring, unsigned size );
 void     net_poll( void );
 int      net_rx_pending( void );        /* a received frame is waiting */
 unsigned net_tx( const uint8_t __far *p, unsigned n );   /* queue reply bytes */
+unsigned net_tx_room( void );
 
 /* For unloading a resident copy from another COMRADE: give its packet driver
    types back through that driver's interrupt. */

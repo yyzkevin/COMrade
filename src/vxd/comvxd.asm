@@ -67,6 +67,8 @@ RQ_RLEN         equ 16              ; word: the answer's length
 RQ_FH           equ 18              ; word: a file the device keeps open (vfile.inc, vc_tell)
 RQ_HOLD         equ 20              ; word, the TSR's: 1 = it can keep this request waiting for an answer later
 RQ_LATER        equ 22              ; word, ours: 1 = the answer comes later (vfile.inc, v0_later); 2, 3: v0_fetch
+RQ_ROOM         equ 24              ; word, ours, with OP_WIN_LINK: what the send buffer has free (wnet.inc)
+RQ_WANT         equ 26              ; word, the TSR's, with OP_WIN_LINK: 1 = call again when there is room (a stream)
 
 VGA_BYTES       equ 20000h          ; A0000-BFFFF
 RLE_BYTES       equ 8192            ; display memory packed in one request, at most

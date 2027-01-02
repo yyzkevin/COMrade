@@ -18,6 +18,7 @@ int      serial_rx_get( void );       /* next byte, or -1 if empty */
 /* Queue bytes for transmission (drained by the TX interrupt).
    Returns bytes accepted (may be < len if the TX ring is full). */
 unsigned serial_tx( const uint8_t *buf, unsigned len );
+unsigned serial_tx_room( void );
 
 /* isr.asm: where COMRADE's Windows device calls when it has an event to send
    (see evt_isr_c in serial.cpp). */

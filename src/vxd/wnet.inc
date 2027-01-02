@@ -193,6 +193,7 @@ wl_moved        db      0
 wl_last         db      0                       ; (for finding faults) the last call made
 wl_gen          db      0
 wl_evq          db      0                       ; the event that calls the resident part is set
+wl_pump         db      0                       ; the resident part has a stream to send: it is called when there is room
 wl_inask        db      0                       ; wl_more is asking
 wl_sync         db      0                       ; and was answered inside the asking
 wl_mark         db      0                       ; (for finding faults) how far the last look got
@@ -492,8 +493,14 @@ wy_0:   cmp     wl_txn, 0                       ; what is to go out
         call    wl_send
 wy_1:   call    wl_step                         ; the sockets: what came in
         cmp     wl_rxn, 0                       ; the resident part is to fetch it and answer: called
-        je      wy_3                            ; from an event (wl_ev), not from here (it takes nested
-        cmp     byte ptr wl_evq, 0              ; execution, which application time does not allow)
+        jne     wy_2                            ; from an event (wl_ev), not from here (it takes nested
+        cmp     byte ptr wl_pump, 0             ; execution, which application time does not allow)
+        je      wy_3                            ; (or a stream of its has more, and there is room for two
+        cmp     byte ptr wl_st, WL_UP           ; pieces)
+        jne     wy_3
+        cmp     wl_txn, WL_TXMAX-2400h
+        ja      wy_3
+wy_2:   cmp     byte ptr wl_evq, 0
         jne     wy_3
         mov     byte ptr wl_evq, 1
         mov     esi, offset wl_ev
@@ -837,6 +844,12 @@ wl_server31 endp
 wl_ev   proc near
         mov     byte ptr wl_evq, 0
         mov     ecx, 4
+        cmp     wl_rxn, 0                       ; nothing came in, but a stream has more to send
+        jne     wv_1
+        cmp     byte ptr wl_pump, 0
+        je      wv_2
+        call    wl_tsr
+        jmp     wv_2
 wv_1:   mov     eax, wl_rxn
         or      eax, eax
         jz      wv_2
@@ -892,6 +905,12 @@ do_link proc near
         cmp     wl_lin, 0
         je      dl_no
         cld
+        push    esi                             ; a stream is being sent: the resident part wants to be
+        mov     esi, vf_blk                     ; called whenever there is room for more of it
+        mov     al, [esi+RQ_WANT]
+        mov     wl_pump, al
+        pop     esi
+        call    dl_room
         or      ecx, ecx
         jz      dl_pull
         cmp     byte ptr wl_st, WL_UP           ; nobody there to send it to
@@ -910,7 +929,21 @@ do_link proc near
         pop     edi
         pop     esi
         mov     wl_txn, eax
+        call    dl_room
         xor     eax, eax
+        ret
+; Tell the resident part what the send buffer has free (its block, RQ_ROOM).
+dl_room: push    eax
+        push    esi
+        mov     eax, WL_TXMAX
+        sub     eax, wl_txn
+        cmp     byte ptr wl_st, WL_UP
+        je      dr_1
+        xor     eax, eax
+dr_1:   mov     esi, vf_blk
+        mov     [esi+RQ_ROOM], ax
+        pop     esi
+        pop     eax
         ret
 dl_lost:
         inc     wl_lost

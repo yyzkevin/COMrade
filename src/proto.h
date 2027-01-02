@@ -43,6 +43,14 @@
 #define OP_KEYS_RAW     0x0D     /* raw make/break scancodes via the 8042 controller */
 #define OP_REBOOT       0x0E     /* warm-boot the box (no reply; used for self-update) */
 #define OP_FILE_HASH    0x10     /* CRC-32 of a whole file (end-to-end transfer verify) */
+#define OP_STREAM       0x11     /* a file sent or taken without a request for each piece (doc/PROTOCOL.md):
+                                    [0][flags: 1 CRC-32][frame:2, 0 = ours][path len:2][path][offset:4][length:4,
+                                       FFFFFFFFh = to the end] read: FILE_DATA frames follow by themselves, under
+                                       this request's number, then one STREAM_END
+                                    [1][flags: 1 CRC-32] a write begins -> STREAM_OK; its pieces are FILE_WRITE
+                                       frames with WF_STREAM, sent without waiting, each answered as ever
+                                    [2] the write is over: the file is closed -> STREAM_END
+                                    [3] stop whatever runs, either way -> STREAM_END, status ST_CANCELLED */
 /* host -> DOS, answered by COMRADE's Windows device (src/vxd/comvxd.asm).  While
    the device is there the resident part passes EVERY request down to it first:
    the device also answers the file and memory requests above (vfile.inc), same
@@ -109,6 +117,8 @@
 #define OP_KEYS_RAW_OK  0x8D
 #define OP_ERROR        0x8F
 #define OP_FILE_HASH_OK 0x90     /* [status:1][length:4][crc32:4] */
+#define OP_STREAM_OK    0x91     /* [status][1][most bytes a piece:2][pieces that may be unanswered:2] */
+#define OP_STREAM_END   0x92     /* [status][bytes:4][crc32:4][1: the CRC was kept] */
 /* the Windows device's answers: the request's opcode | 0x80, payload [status:1]... */
 #define OP_WIN_INFO_OK  0xA0
 #define OP_WIN_KEYS_OK  0xA1
@@ -155,6 +165,8 @@
 #define ST_EOF           3
 #define ST_BAD_ARGS      4
 #define ST_BUSY          5
+#define ST_CANCELLED     6     /* a stream was stopped, or the piece belongs to none */
+#define ST_SHORT         7     /* a stream's write took fewer bytes than given (the disk is full) */
 #define ST_OTHER       0xFF
 
 /* FILE_WRITE flag bits */
@@ -163,5 +175,7 @@
 #define WF_KEEP    0x04     /* more chunks follow: the machine may keep the file open (FILE_READ: a
                                flags byte after the length, RF_KEEP) */
 #define RF_KEEP    0x01
+#define WF_STREAM  0x08     /* a piece of the write begun with OP_STREAM [1]: refused once that one failed or was stopped */
+#define SF_CRC     0x01     /* OP_STREAM's flags: keep a CRC-32 of the bytes (zlib's) for STREAM_END */
 
 #endif
