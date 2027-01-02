@@ -146,6 +146,10 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   After the Windows fields (below: `windows:1 | vmm:2`), agents that know it add `read_max:2 | write_max:2 |
   filecaps:1` (the bridge's `files`): the most bytes a FILE_READ may ask for and a FILE_WRITE may carry on
   this link, and bit 0 of `filecaps`: a file is kept open between chunks when asked ("One file kept open").
+  And after those, agents that have streams: `streamcaps:1 | stream_frame:2 | stream_window:1` - bit 0 a file
+  is sent as a stream, bit 1 taken as one; the most bytes a piece has on this link; how many written pieces
+  may be unanswered at a time ("Streams"). An agent that ends before them has no streams, and the bridge
+  moves files in chunks.
   (Not when `windows` is 3 or 4, Windows NT's agents: the byte there is the kernel driver's.)
   Newer agents add, after `machine`, `flags:1 | ip:4 | peer:4 | port:2` (older
   bridges stop reading at `machine`; an older agent ends there). flags: 1 the

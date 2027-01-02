@@ -424,6 +424,12 @@ resident part's own TCP.
   ten seconds are there so that it gets through when it is sent again. A bridge that keeps both routes to
   one machine PINGs the idle serial one every 15 s, which is eight bytes and holds the network back for a
   second each time.
+- **Trumpet Winsock and a link dropped in the middle of a transfer** (Windows 3.1, `/win`): when the other side
+  closes the connection while file data is moving (the bridge restarted, say), Trumpet's TCPMAN stops with
+  "Runtime error 202" and the link does not come back until Trumpet is started again. Chunks or a stream, this
+  build or the one before it (a 600 KB transfer cut off half a second in: gone after the first to the fourth
+  cut, every time it was tried). A link dropped while nothing moves is taken up again as before. Not looked
+  into further; Windows 95's own TCP/IP and the resident part's TCP take the same cuts without harm.
 - **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 
