@@ -103,13 +103,14 @@ static struct {
   const uint8_t *p;
   uint32_t bytes, crc;
 } g_ws;
-/* A stream on the link through Windows' TCP/IP is held to one piece a timer
-   tick while the serial line is in use (heard from in the last second): the
-   network's work in Windows keeps the serial interrupt waiting, and at full
-   speed a stream made the UART overrun on one incoming request in three
-   (measured, Windows 95; doc/WINDOWS.md). */
-static unsigned g_pace_tick = 0;
-static int      stream_paced( void );
+/* The link through Windows' TCP/IP is held back while the serial line is in
+   use (heard from in the last second): one fetch of what came in, and one
+   piece of a stream, a timer tick.  The network's work in Windows keeps the
+   serial interrupt waiting, and the UART overran on one incoming serial
+   request in ten with chunks on the network, one in three with a stream
+   (measured, Windows 95; doc/WINDOWS.md); held back, on none. */
+static unsigned g_pace_tick[ 2 ] = { 0, 0 };
+static int      win_paced( int what );
 static uint8_t  g_pend_syn = 0;                  /* 1: what waits is the stream's own request (rq), no frame of a link's */
 static unsigned g_win_room = 0;                  /* what the device's send buffer has free (/win), as it last said */
 static void rs_note( void );
@@ -612,8 +613,7 @@ void resident_event( void )
   /* (Only while DOS can be called: a file request that had to wait for DOS's
      idle call would wait long in Windows' own VM, which hardly makes one.
      What came in stays with the device till then; it calls again in a moment.) */
-  if ( NET_WIN( ) && !g_net_on && file_safe_now( ) && !g_pend_op
-       && !( g_ws.on && g_ws.link == LINK_NET && !g_ws.fail && stream_paced( ) ) ) {
+  if ( NET_WIN( ) && !g_net_on && file_safe_now( ) && !g_pend_op && !win_paced( 0 ) ) {
     static uint8_t gen = 0;
     linkbuf *lb = &g_lb[ LINK_NET ];
     /* A link begun by a command has no parse buffer of its own here (this
@@ -944,12 +944,12 @@ static void stream_after( void )
   if ( g_fkeep ) g_fkeep = 2;                     /* its file is closed at the next chance */
 }
 
-static int stream_paced( void )
+static int win_paced( int what )                  /* 0 a fetch, 1 a stream's piece */
 {
   unsigned now = *(volatile unsigned __far *)MK_FP( 0x40, 0x6C );
   if ( !g_serial_on || !NET_WIN( ) || now - lastRxTick > 18u ) return 0;
-  if ( now == g_pace_tick ) return 1;             /* this tick's piece has gone */
-  g_pace_tick = now;
+  if ( now == g_pace_tick[ what ] ) return 1;     /* this tick's has gone */
+  g_pace_tick[ what ] = now;
   return 0;
 }
 
@@ -969,7 +969,7 @@ static void stream_pump( void )
     if ( g_rs.fin ) { g_rs.got = 1; stream_after( ); return; }
     if ( g_rs.left < want ) want = (unsigned)g_rs.left;
     if ( stream_room( ) < want + 19u + 18u ) return;   /* the piece's frame, and the end's */
-    if ( g_rs.link != LINK_SERIAL && stream_paced( ) ) return;
+    if ( g_rs.link != LINK_SERIAL && win_paced( 1 ) ) return;
     g_rs.asked = want;
     wr32( q, g_rs.off ); wr16( q + 4, want ); q[6] = RF_KEEP;
     g_link = g_rs.link;
