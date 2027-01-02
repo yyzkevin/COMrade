@@ -198,6 +198,19 @@ go over the network while it answers, and fall back to the serial line):
 The resident part has no parse buffer for a link it was not loaded for, so the device hands it whole frames only and
 they are parsed in what the serial link's buffer has free at that moment: the resident part is no bigger for this.
 
+## File transfers on a network link: streams
+
+Chunks stop the wire for a round trip at every piece, so on a link with delay - a PC that dials the gateway
+across the internet - the round trip sets the speed, not the machine: 1 KB (our own TCP) or 4 KB (`/win`) per
+round trip. A stream (doc/PROTOCOL.md, "Streams"; the bridge's `transfer="auto"`) sends a file without a
+request for each piece, and takes one with two pieces in flight. What it did on the test machines, and with
+20 ms of delay put in each way, is in doc/WINDOWS.md ("Streams, and where the time went").
+
+Limits that remain on the resident part's own TCP (a packet driver's link): a piece is 1024 bytes, the
+segments 536, and the receive window is what the 3 KB receive ring holds, so a written stream cannot have
+more than about 1.8 KB on its way whatever the delay; a read stream is held by the 5 KB send ring and the
+other side's acknowledgements. More needs bigger rings, which is resident memory.
+
 ## Notes
 - Plain TCP, no TLS (DOS can't): users are told; the pairing code is the only key, and it dies with the session.
 - COMRADE and mTCP programs can't share the packet driver's IP and ARP types at once: unload COMRADE (or use its

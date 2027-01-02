@@ -329,6 +329,43 @@ The serial line is the wire's speed (11.5 KB/s at most) before and after. With t
 the serial one loses incoming bytes while Windows is busy with the other (a 1000-byte request of any kind:
 7 of 60 went unanswered): the UART overruns; that is the link, not the files.
 
+### Streams, and where the time went
+
+A 4 KB FILE_READ on Windows 95's `/win` link took 10.9 ms (86Box Pentium), taken apart by timing requests
+of different sizes:
+
+| | ms |
+|---|---|
+| a request and its answer with nothing in them (PING): the bridge, the wire, Windows' turn for the device, Windows Sockets | 0.65 |
+| the file call (ring 0, at application time) | 0.25 |
+| the frame's CRC-16 on the machine, a bit at a time | about 2.5 |
+| the same CRC in the bridge, a bit at a time in Python | about 2.7 |
+| the 4 KB themselves through the machine: two copies, Windows Sockets, TCP/IP, the NE2000 | about 4.8 |
+
+So the waiting for Windows was never the limit, nor Nagle (TCP_NODELAY is set on both ends): half of every
+chunk was the two CRC loops. They are now a byte at a time on the machine (no table: the shifts of the
+polynomial) and C's in the bridge, which alone took that chunk from 10.9 to 5.7 ms and a 3.5 KB write from
+8.8 to 3.2 ms, on every link and system.
+
+A stream (doc/PROTOCOL.md, "Streams") then takes away the request and the answer for each piece. The
+resident part makes the pieces itself: whenever it is called, DOS can be called and the link has room, it
+runs a FILE_READ of its own making through the same path a chunk takes (the device's, and ring 0 on
+Windows 95), and the answer goes out under the stream's request number. On the `/win` link the device
+calls the resident part for more whenever its send buffer (26 KB) has room for two pieces, and says how
+much room there is with every frame it takes. A written stream is FILE_WRITE frames sent without waiting,
+two in flight on a network link.
+
+Found on the way, in the device: the resident part could fetch frames out of the receive buffer while
+Windows Sockets was inside `recv()` with the place after them as its buffer (it lets events through while
+it works); what `recv()` brought then lay where the end had been, the next frame had a hole, failed its
+CRC and was never answered. It needed frames arriving without a pause to show (the second megabyte of a
+written stream, every time). What `recv()` brings is now moved to where the end is.
+
+Measured (1 MB of random bytes, three runs, the median; KB/s write / read; every file compared byte for
+byte and by the machine's CRC-32):
+
+STREAM_TABLE
+
 ## Not done yet
 
 - **Running it**: see "Where this stands" above. Windows 95 and real hardware come before this is merged.
