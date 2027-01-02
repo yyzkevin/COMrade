@@ -956,7 +956,18 @@ dl_pull:
         ; half frame cannot stay.  A frame: [AAh or ABh][type][id:2][length:2]
         ; [payload][sum: 1 byte after AAh, 2 after ABh].  What is no frame
         ; is dropped.
-        push    esi
+        ; Not in the middle of a look: Windows Sockets may be inside recv() at
+        ; this moment, with the place after what is here now as its buffer (it
+        ; lets events and this VM's interrupts through while it works).  Taking
+        ; frames away under it left a hole in the next one - which then failed
+        ; its CRC and was never answered; seen as soon as frames came without
+        ; waiting for answers (a stream's written pieces).  The look asks for
+        ; the event again when it is through.
+        cmp     byte ptr wl_busy, 0
+        je      dp_0
+        xor     eax, eax
+        ret
+dp_0:   push    esi
         push    ebx
         push    edx
         mov     esi, wl_lin
