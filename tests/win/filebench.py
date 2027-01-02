@@ -134,7 +134,8 @@ async def main(argv):
 
         def med(v):
             v = sorted(v)
-            return "%7.1f (%.0f-%.0f)" % (v[len(v) // 2], v[0], v[-1]) if len(v) > 1 else "%7.1f" % v[0]
+            f = "%.1f" if v[-1] < 100 else "%.0f"
+            return ("%7.1f (" + f + "-" + f + ")") % (v[len(v) // 2], v[0], v[-1]) if len(v) > 1 else "%7.1f" % v[0]
 
         for kb in ([] if "nospeed" in argv else sizes):
             data = os.urandom(kb * 1024)
