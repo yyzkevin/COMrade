@@ -91,14 +91,14 @@ volatile uint8_t g_pend_op = 0;                  /* read by the INT 28h hook (se
    each answered as ever; only the count, the CRC and a failure are kept here. */
 #define RS_PATH  128u
 static struct {
-  uint8_t  link, flags, fin, st, got;
+  uint8_t  link, flags, fin, st, got, pad;
   unsigned req, frame, asked, rqlen;
   uint32_t off, left, sent, crc;
-  uint8_t  rq[ 2 + RS_PATH + 7 ];
+  uint8_t  rq[ 2 + RS_PATH + 8 ];
 } g_rs;
 uint8_t         g_rs_on = 0;                     /* read by the INT 28h hook (serial.cpp) */
 static struct {
-  uint8_t  on, fail, link, flags, cur;
+  uint8_t  on, fail, link, flags, cur, pad;
   unsigned dn, doff;
   const uint8_t *p;
   uint32_t bytes, crc;
