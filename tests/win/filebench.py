@@ -310,6 +310,7 @@ async def main(argv):
             g, _, _ = await cm.read_file(m)
             check("read stopped half way, then read", 0 < len(got) < len(big) and g == big)
             # ... and the write
+            cm._stream_put = 0
             task = asyncio.ensure_future(cm._stream_write(m, big, False, 20))
             while cm._stream_put < 3 * rk and not task.done():
                 await asyncio.sleep(0.001)
@@ -363,6 +364,7 @@ async def main(argv):
                 await cm.write_file(m, big[:5 * rk])       # the file is not held open by the dead stream
                 g, tot, _ = await cm.read_file(m)
                 check("link dropped in a read stream", g == big[:5 * rk])
+                cm._stream_put = 0
                 task = asyncio.ensure_future(cm._stream_write(m, big, False, 20))
                 while cm._stream_put < 3 * rk and not task.done():
                     await asyncio.sleep(0.001)
