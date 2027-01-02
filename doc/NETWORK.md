@@ -114,7 +114,7 @@ TCP starts only as COMRADE goes resident. The state is in the TSR control block 
    needed.
 2. **HELLO says what the copy has** (doc/PROTOCOL.md): `hello["network"]` = `{built_in, on, address, connected,
    peer, port, paired}` and `hello["serial"]`; an agent from before this has no `"network"` key. It's in every HELLO,
-   on either link, so `dos_status` shows it.
+   on either link, so `status` shows it.
 3. **Both links busy at once:** QEMU, three 60 KB reads over TCP while the serial link PINGs every 100 ms: all
    byte-exact, 68 PINGs answered, the slowest 56 ms. The real gateway is still untested (needs a live code).
 
@@ -163,6 +163,53 @@ Not tested yet:
 Found on the PC110: the gateway there (192.168.1.1, MAC 02:12:34:56:78:9A, the Pico card's network bridge) answers
 ARP with the target IP byte-swapped (`64 01 a8 c0` for 192.168.1.100). COMRADE now takes the reply it asked for
 regardless; mTCP never checked that field. Worth fixing in the Pico firmware.
+
+## The network inside Windows, without a packet driver (`/win`)
+
+(Windows 95, and Windows 3.1 with a `WINSOCK.DLL` such as Trumpet Winsock's: doc/WINDOWS.md has how each is reached.)
+
+`COMRADE /connect syslop.ai:2323 /ID K7P2QX /win` (or `/listen PORT /win`): nothing is done in DOS; COMRADE's device
+makes the connection through Windows' own TCP/IP when Windows 95 runs, sends the same pairing line on every
+connection that comes up, and carries the same byte stream. For a PC whose network card Windows drives. Details,
+limits and what was run: doc/WINDOWS.md, "The network left to Windows".
+
+### The same, begun later by a command
+
+A COMRADE loaded without `/win` (serial alone, say) can be told while Windows runs to open that link: request
+WIN_NET (doc/PROTOCOL.md), the bridge's `windows_network` tool, `tests/win/probe.py ... net listen 2001` or
+`net connect HOST:PORT id=CODE`, `net stop`, `net status`. Rules, as Kevin set them: nothing switches by itself; the
+link lasts until it is stopped or Windows ends, and then the command line holds again; the serial line stays up
+beside it; a COMRADE that has the network card itself (a packet driver's link) refuses, since Windows cannot have the
+card as well.
+
+How the bridge picks the new route up. A machine is given both endpoints joined with `+` (comrade/routes.py: requests
+go over the network while it answers, and fall back to the serial line):
+
+- COMRADE told to connect out (`windows_network connect`, host = the bridge's address, port 2001): the machine is
+  `serial:/dev/ttyUSB0@115200+listen:2001`. The listening route is simply not there until the command is given, and
+  the serial line carries everything until then, the command itself included.
+- COMRADE told to listen (`windows_network listen`, port 2001): the answer names the PC's address in Windows once a
+  connection has shown it (ask Windows, or `status`, for it before that); the machine is
+  `serial:/dev/ttyUSB0@115200+tcp:ADDRESS:2001`, added with `machine_add` (or given from the start, if the address
+  is known: the route stays down until the PC listens).
+- Through Syslop's gateway: `windows_network connect` with host `syslop.ai`, port 2323 and the session's pairing
+  code; the gateway hands the connection to the session as it does for `/connect ... /id`.
+
+The resident part has no parse buffer for a link it was not loaded for, so the device hands it whole frames only and
+they are parsed in what the serial link's buffer has free at that moment: the resident part is no bigger for this.
+
+## File transfers on a network link: streams
+
+Chunks stop the wire for a round trip at every piece, so on a link with delay - a PC that dials the gateway
+across the internet - the round trip sets the speed, not the machine: 1 KB (our own TCP) or 4 KB (`/win`) per
+round trip. A stream (doc/PROTOCOL.md, "Streams"; the bridge's `transfer="auto"`) sends a file without a
+request for each piece, and takes one with two pieces in flight. What it did on the test machines, and with
+20 ms of delay put in each way, is in doc/WINDOWS.md ("Streams, and where the time went").
+
+Limits that remain on the resident part's own TCP (a packet driver's link): a piece is 1024 bytes, the
+segments 536, and the receive window is what the 3 KB receive ring holds, so a written stream cannot have
+more than about 1.8 KB on its way whatever the delay; a read stream is held by the 5 KB send ring and the
+other side's acknowledgements. More needs bigger rings, which is resident memory.
 
 ## Notes
 - Plain TCP, no TLS (DOS can't): users are told; the pairing code is the only key, and it dies with the session.

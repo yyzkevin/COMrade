@@ -9,7 +9,13 @@ void fileops_set_psp( unsigned psp );
 /* Read up to maxlen bytes of `path` from `offset` into out.
    Returns bytes read; sets *total to the file size and *status to ST_*. */
 unsigned fileops_read( const char *path, uint32_t offset, unsigned maxlen,
-                       uint8_t *out, uint32_t *total, uint8_t *status );
+                       uint8_t *out, uint32_t *total, uint8_t *status, int keep );
+
+/* The file kept open between chunks (keep / WF_KEEP): is there one, close it,
+   and close a handle the Windows device left in our table. */
+int  fileops_open( void );
+void fileops_release( void );
+void fileops_close_handle( int handle );
 
 /* Write len bytes to `path`.  flags: WF_TRUNC (create/truncate first chunk),
    WF_APPEND (append at end, offset ignored), else seek to offset.
@@ -27,5 +33,7 @@ void fileops_attr( const char *path, int doSet, uint8_t newAttr,
    transfer verification.  Returns 1 on success; sets *status to ST_*. */
 unsigned fileops_crc32( const char *path, uint32_t *out_crc, uint32_t *out_len,
                         uint8_t *status );
+
+uint32_t fileops_crc32_more( uint32_t crc, const uint8_t __far *p, unsigned n );
 
 #endif

@@ -7,9 +7,9 @@ name: Build COMRADE.EXE
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+    paths: ['src/**', 'build.sh', 'build-nt.sh', 'tools/exejoin.py', 'tools/ntsys.py', '.github/workflows/build-exe.yml']
   pull_request:
-    paths: ['src/**', 'build.sh', '.github/workflows/build-exe.yml']
+    paths: ['src/**', 'build.sh', 'build-nt.sh', 'tools/exejoin.py', 'tools/ntsys.py', '.github/workflows/build-exe.yml']
   workflow_dispatch:
 
 permissions:
@@ -46,12 +46,23 @@ jobs:
           name: COMRADE.EXE
           path: dist/COMRADE.EXE
 
+      # The Windows NT agent (doc/NT.md): the service and its kernel driver, with the same Open Watcom.
+      - name: Build the Windows NT agent
+        run: sh ./build-nt.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: COMRADNT
+          path: |
+            dist/COMRADNT.EXE
+            dist/COMRADNT.SYS
+
       - name: Commit the new EXE to main
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
-          git add dist/COMRADE.EXE
+          git add dist/COMRADE.EXE dist/COMRADNT.EXE dist/COMRADNT.SYS
           if git diff --cached --quiet; then echo "EXE unchanged"; exit 0; fi
           git commit -m "Build COMRADE.EXE from ${GITHUB_SHA::8}"
           # Another merge may have landed while this built: rebase onto it (only dist/ changes here) and push.

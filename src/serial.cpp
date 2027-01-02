@@ -34,6 +34,7 @@ static unsigned uartBase = 0x3F8;
 static uint8_t  uartIrq  = 4;
 static unsigned uartVec  = 0x0C;
 static uint8_t  uartSlave = 0;                  /* IRQ 8-15: on the slave PIC (AT) */
+static uint8_t  txBurst = 1;                    /* bytes a transmit interrupt may send: 16 with a 16550's FIFO */
 
 typedef void ( __interrupt __far *INTVEC )( );
 static INTVEC oldUartVec;
@@ -52,7 +53,10 @@ static INTVEC oldUartVec;
 #define IER_TX   0x02
 
 /* Implemented in resident.cpp. */
+extern uint8_t g_fkeep;                          /* nonzero: a file is kept open (resident.cpp) */
 extern volatile uint8_t g_pend_op;               /* nonzero: a file op is waiting */
+volatile uint8_t g_uart_ovr = 0;                 /* the UART lost a byte since this was last cleared */
+extern uint8_t g_rs_on;                          /* nonzero: a file is being sent as a stream */
 extern void keys_pump( void );                   /* drain deferred keystrokes (keys.cpp) */
 
 static INTVEC oldInt28 = 0;
@@ -63,6 +67,7 @@ static unsigned char idle_stack[ 3072 ];         /* private stack for the INT 28
    which crashes the box on heavy command output). */
 extern "C" void __far int28_stub( void );
 extern "C" void idle_set_stack( unsigned ss, unsigned sp );
+extern "C" void evt_set( unsigned ds, unsigned sp, unsigned busy );
 
 
 /* A would-be "chain to the previous INT 28h handler" thunk -- retained but
@@ -83,7 +88,7 @@ extern void call_old28( void );
 extern "C" void idle_isr_c( void )
 {
   keys_pump( );                                  /* drain deferred keystrokes safely */
-  if ( g_pend_op ) {
+  if ( g_pend_op || g_fkeep || g_rs_on ) {
     _disable( );
     if ( !g_core_busy ) {
       g_core_busy = 1;
@@ -132,6 +137,7 @@ static void __interrupt __far uart_isr( void )
     uint8_t lsr = (uint8_t)inp( R_LSR );
     if ( lsr & 0x01 ) {                          /* received data available */
       uint8_t c = (uint8_t)inp( R_RBR );         /* read RBR to clear DR + line errors */
+      if ( lsr & 0x02 ) g_uart_ovr = 1;          /* overrun: we came too late for a byte (resident.cpp holds the network back) */
       if ( !( lsr & 0x1E ) ) {                   /* no Overrun/Parity/Framing/Break -> keep */
         unsigned n = ( rxHead + 1 ) & RX_MASK;
         if ( n != rxTail ) { rxbuf[ rxHead ] = c; rxHead = n; }   /* else drop (full) */
@@ -139,12 +145,23 @@ static void __interrupt __far uart_isr( void )
       continue;
     }
     if ( ( lsr & 0x20 ) && ( txTail != txHead ) ) {  /* THR empty + data queued */
-      outp( R_THR, txbuf[ txTail ] );
-      txTail = ( txTail + 1 ) & TX_MASK;
+      uint8_t n = txBurst;                       /* a FIFO takes 16 at once: a sixteenth of the interrupts, */
+      if ( n > 1 && ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) {   /* which is what a transfer costs inside Windows */
+        outp( R_FCR, 0x01 );                     /* Windows can turn it off as it starts: on again, or only the */
+        if ( ( inp( R_FCR ) & 0xC0 ) != 0xC0 ) n = 1;     /* last of every 16 bytes would go out */
+      }
+      do {
+        outp( R_THR, txbuf[ txTail ] );
+        txTail = ( txTail + 1 ) & TX_MASK;
+      } while ( --n && txTail != txHead );
       continue;
     }
     break;
   }
+  /* All off first, then what is wanted.  The PIC only sees the line RISE.  A byte that comes in after the last look above, while
+     a transmit interrupt is still pending, never lets it fall: no further interrupt, the FIFO fills up, and the link is dead until
+     COMRADE is run again.  With it taken down here, whatever is waiting raises it anew, and comes right after the EOI. */
+  outp( R_IER, 0x00 );
   outp( R_IER, ( txTail != txHead ) ? ( IER_RX | IER_TX ) : IER_RX );
   if ( uartSlave ) outp( 0xA0, 0x20 );           /* EOI to the slave PIC first, */
   outp( 0x20, 0x20 );                            /* then the master (cascade on IRQ2) */
@@ -153,6 +170,17 @@ static void __interrupt __far uart_isr( void )
     g_fn = core_service;                         /* releases the lock itself */
     pump_priv( );                                /* MUST be called directly from an ISR */
   }
+}
+
+/* The Windows device's call, when it has something to say unasked: isr.asm's
+   win_event_stub (a far call in V86 mode, in the system VM, when that VM may
+   be interrupted) takes the core lock if it is free, and comes here on the
+   private stack.  The event is fetched from the device and sent.  If the lock
+   is taken the stub just returns: the device calls again. */
+extern "C" void evt_isr_c( void )
+{
+  resident_event( );
+  core_service( );                               /* + whatever arrived meanwhile; releases the lock */
 }
 
 /* ---------------------------------------------------------- timer (network)
@@ -186,17 +214,62 @@ static void __interrupt __far timer_isr( void )
   }
 }
 
-void timer_ctl_fill( tsr_ctl __far *c )
-{
-  c->isr08 = (TSRVEC)timer_isr;
-  c->old08 = oldInt08;
-}
-
 /* Leaves the interrupt flag as it found it: called with interrupts off too. */
 static unsigned flags_cli( void );
 #pragma aux flags_cli = "pushf" "pop ax" "cli" value [ax];
 static void flags_set( unsigned f );
 #pragma aux flags_set = "push ax" "popf" parm [ax];
+
+/* The network card's own interrupt.  The timer alone would answer a frame at
+   the next tick, up to 55 ms late; behind the packet driver's handler (which
+   takes the frame and sends the EOI) the core runs at once.  Hooked when the
+   vector is known: the driver names it (net_irq_vec) or a frame shows it
+   (net.cpp, nic_find).  A direct write: this runs where DOS can't be called. */
+static INTVEC  oldNic = 0;
+static uint8_t nicVec = 0;
+static tsr_ctl __far *g_tc = 0;
+
+static void __interrupt __far nic_isr( void )
+{
+  call_vec( &oldNic );                           /* the packet driver: frame taken, EOI sent */
+  if ( !g_core_busy ) {
+    g_core_busy = 1;
+    g_fn = core_service;
+    pump_priv( );
+  }
+}
+
+static void nic_ctl_fill( void )
+{
+  if ( !g_tc ) return;
+  g_tc->nicVec = nicVec;
+  g_tc->isrNic = (TSRVEC)nic_isr;
+  g_tc->oldNic = oldNic;
+}
+
+void core_nic_hook( uint8_t vec )
+{
+  INTVEC __far *v = (INTVEC __far *)MK_FP( 0, 4 * vec );
+  unsigned f;
+  if ( nicVec || !vec ) return;
+  f = flags_cli( );
+  oldNic = *v;
+  if ( oldNic ) {                                /* (nothing on that vector: not the card's after all) */
+    nicVec = vec;
+    *v = (INTVEC)nic_isr;
+    nic_ctl_fill( );
+  }
+  flags_set( f );
+}
+
+void timer_ctl_fill( tsr_ctl __far *c )
+{
+  c->isr08 = (TSRVEC)timer_isr;
+  c->old08 = oldInt08;
+  g_tc = c;
+  nic_ctl_fill( );
+}
+
 
 uint32_t core_ticks( void )
 {
@@ -222,6 +295,9 @@ void serial_hook_idle( void )
 {
   idle_set_stack( FP_SEG( (void __far *)idle_stack ),            /* DGROUP (DS floats) */
                   FP_OFF( (void __far *)( idle_stack + sizeof( idle_stack ) - 2 ) ) );
+  evt_set( FP_SEG( (void __far *)priv_stack ),                   /* for win_event_stub: the core's stack and lock */
+           FP_OFF( (void __far *)( priv_stack + sizeof( priv_stack ) - 2 ) ),
+           FP_OFF( (void __far *)&g_core_busy ) );
   oldInt28 = _dos_getvect( 0x28 );
   _dos_setvect( 0x28, (INTVEC)int28_stub );
 }
@@ -240,6 +316,7 @@ void serial_install( unsigned base, uint8_t irq, uint16_t divisor )
   outp( R_DLM, (uint8_t)( divisor >> 8 ) );
   outp( R_LCR, 0x03 );                           /* 8N1, DLAB=0 */
   outp( R_FCR, 0x07 );                           /* enable + clear FIFOs, 1-byte trigger */
+  txBurst = ( ( inp( R_FCR ) & 0xC0 ) == 0xC0 ) ? 16 : 1;   /* IIR says whether there is a working FIFO */
   outp( R_MCR, 0x0B );                           /* DTR+RTS+OUT2 (OUT2 gates IRQ to PIC) */
   (void)inp( R_LSR ); (void)inp( R_RBR );        /* clear any pending state */
   (void)inp( uartBase + 2 ); (void)inp( uartBase + 6 );
@@ -300,6 +377,12 @@ int serial_rx_get( void )
   c = rxbuf[ rxTail ];
   rxTail = ( rxTail + 1 ) & RX_MASK;
   return c;
+}
+
+/* Room in the TX ring (a stream sends its next piece when there is some). */
+unsigned serial_tx_room( void )
+{
+  return ( TX_SZ - 1u ) - ( ( txHead - txTail ) & TX_MASK );
 }
 
 unsigned serial_tx( const uint8_t *buf, unsigned len )

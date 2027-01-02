@@ -21,12 +21,17 @@ class ScreenError(RuntimeError):
     pass
 
 
+class Refused(ScreenError):
+    """The screen is there and understood, and said no: the reason in words."""
+
+
 class Screen:
     usage = "KIND:REST"         # shown when an endpoint can't be read
 
     # Any of: "picture"  grab()          "text"   text()             "keys"  keys()
     #         "hold"     key()           "mouse"  mouse(x=, y=)      "mouse-relative"  mouse(dx=, dy=)
     #         "fast"     fast()
+    #         "fields"   form(), fill(), cursor(), type(), press(): a terminal with a form on it (terminal.py)
     # A driver that only learns this once connected sets it in open().
     can: frozenset = frozenset({"picture", "keys"})
 
@@ -62,6 +67,28 @@ class Screen:
 
     def grab(self) -> bytes:
         """The screen now, as PNG."""
+        raise NotImplementedError
+
+    # -- a terminal with input fields (an IBM 5250) -------------------------------
+    def form(self) -> dict:
+        """The screen as the host made it: {"seq" (another at each change), "rows", "cols", "text": [row...], "cursor": [row, col],
+        "fields": [{"n", "row", "col", "length", "label", "value", "hidden", "numeric"}...], "locked", "error": words or None,
+        "insert", "session"}. All counted from 1. `fields` are the input fields; a hidden one's value is None."""
+        raise NotImplementedError
+
+    def fill(self, fields: list[dict]) -> None:
+        """Clear each field and type its value: [{"field": number, "value": text}]."""
+        raise NotImplementedError
+
+    def cursor(self, row: int, col: int) -> None:
+        raise NotImplementedError
+
+    def type(self, text: str) -> None:
+        """Type at the cursor. Refused, with the terminal's reason, where it takes no such character."""
+        raise NotImplementedError
+
+    def press(self, key: str) -> None:
+        """One key of the terminal (terminal.KEYS)."""
         raise NotImplementedError
 
     # -- the keyboard ----------------------------------------------------------

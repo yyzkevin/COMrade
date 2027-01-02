@@ -19,6 +19,13 @@ def test_parse_endpoint():
         "transport": "serial", "device": "/dev/ttyUSB0", "baud": 9600}
     assert server.parse_endpoint("/dev/ttyS0", 57600)["baud"] == 57600
     assert server.parse_endpoint("COM3")["device"] == "COM3"
+    # A serial line reached over TCP (an emulator's COM1 behind a local port): tcp by itself, the serial one of two routes.
+    assert server.parse_endpoint("line:127.0.0.1:4501") == {"transport": "tcp", "host": "127.0.0.1", "port": 4501, "line": True}
+    two = server.parse_endpoint("tcp:127.0.0.1:5000+line:127.0.0.1:4501")
+    assert two["transport"] == "dual" and [r["port"] for r in two["routes"]] == [5000, 4501]
+    for bad in ("tcp:1.2.3.4:1+tcp:1.2.3.4:2", "line:a:1+line:a:2"):
+        with pytest.raises(ValueError):
+            server.parse_endpoint(bad)
     assert server.parse_endpoint("listen:2001") == {"transport": "listen", "host": "0.0.0.0", "port": 2001}
     assert server.parse_endpoint("listen:127.0.0.1:2001")["host"] == "127.0.0.1"
     with pytest.raises(ValueError):
@@ -46,14 +53,14 @@ async def test_two_machines_routed_by_name():
         try:
             await _wait_connected("a")
             # One machine: `machine` may be left out.
-            assert (await server.dos_status())["dos"]["machine"] == "MOCK DOS A"
+            assert (await server.status())["dos"]["machine"] == "MOCK DOS A"
 
             await server.machine_add(name="b", endpoint=f"tcp:{b.host}:{b.port}")
             await _wait_connected("b")
             # Two machines: it must be named.
             with pytest.raises(ValueError, match="several machines"):
-                await server.dos_status()
-            assert (await server.dos_status(machine="b"))["dos"]["machine"] == "MOCK DOS B"
+                await server.status()
+            assert (await server.status(machine="b"))["dos"]["machine"] == "MOCK DOS B"
 
             await server.file_write(path="C:\\X.TXT", data="on a", machine="a")
             await server.file_write(path="C:\\X.TXT", data="on b", machine="b")
@@ -63,12 +70,12 @@ async def test_two_machines_routed_by_name():
             names = [m["name"] for m in (await server.machines_list())["machines"]]
             assert names == ["a", "b"]
             with pytest.raises(ValueError, match="no machine named"):
-                await server.dos_status(machine="c")
+                await server.status(machine="c")
             with pytest.raises(ValueError, match="already"):
                 await server.machine_add(name="a", endpoint="tcp:127.0.0.1:1")
 
             await server.machine_remove(name="b")
-            assert (await server.dos_status())["dos"]["machine"] == "MOCK DOS A"
+            assert (await server.status())["dos"]["machine"] == "MOCK DOS A"
         finally:
             server.MACHINES.clear()
             await a.close()
@@ -100,7 +107,7 @@ async def test_listen_machine_agent_dials_in_and_parking_frees_the_port():
                 except OSError:
                     await asyncio.sleep(0.05)
             await _wait_connected("lab")
-            assert (await server.dos_status())["dos"]["machine"] == "MOCK DIALER"
+            assert (await server.status())["dos"]["machine"] == "MOCK DIALER"
             listing = (await server.machines_list())["machines"][0]
             assert listing["endpoint"] == f"listen:127.0.0.1:{port}"
 
@@ -122,10 +129,10 @@ async def test_start_with_no_machines_then_add():
         async with server._lifespan(server.mcp):
             assert (await server.machines_list())["machines"] == []
             with pytest.raises((RuntimeError, ValueError), match="no machines"):
-                await server.dos_status()
+                await server.status()
             await server.machine_add(name="a", endpoint=f"tcp:{a.host}:{a.port}")
             await _wait_connected("a")
-            assert (await server.dos_status())["dos"]["machine"] == "MOCK DOS A"
+            assert (await server.status())["dos"]["machine"] == "MOCK DOS A"
     finally:
         server.CONFIG.pop("no_default", None)
         await a.close()
@@ -166,7 +173,7 @@ async def test_one_machine_two_routes_falls_back_to_serial(monkeypatch):
                 if m.cm.serial.connected.is_set():
                     break
                 await asyncio.sleep(0.05)
-            st = await server.dos_status()
+            st = await server.status()
             assert st["route"] == f"tcp:{net.host}:{net.port}" and st["routes"][f"tcp:{ser.host}:{ser.port}"]["connected"]
             await m.cm.ping()
             assert m.cm.failovers == 0

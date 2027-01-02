@@ -20,6 +20,8 @@ All logging goes to stderr -- stdout is the MCP JSON-RPC channel.
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 import logging
 import re
 import socket
@@ -116,12 +118,39 @@ PROMPT_RE = re.compile(PROMPT_PATTERN)
 CONSOLE_BUF_MAX = 16384          # raw bytes kept for console mode (bootstrap reads its echoes from here)
 
 
+EVENTS_KEPT = 64
+STOP_HOLD_S = 600.0             # a Windows NT stop is held this long for whoever is looking (ConnectionManager._keep_stop)
+STOP_KEEP_EVERY_S = 5.0
+
+
+# Health: whether the agent answers on this link and how fast, kept from the requests the tools make and, when the
+# link has been quiet for HEALTH_IDLE seconds with nothing in flight, from one PING of our own (answered from
+# interrupt level: nothing is typed, nothing wakes). A miss is asked again after HEALTH_RETRY; two in a row and
+# the link is taken for dead and dropped, so the reconnect loop takes over (it is what asks a link that doesn't
+# answer, every 15 s at most, and never types into a DOS prompt).
+HEALTH_IDLE = 15.0
+HEALTH_WAIT = 3.0
+HEALTH_RETRY = 5.0
+HEALTH_MISSES = 2
+HEALTH_PING_FRESH = 30.0     # a PING's round trip is the figure shown while it is this recent
+
+
 class ConnectionManager:
     def __init__(self, op_timeout: float = 8.0, chunk_max: int = protocol.DEFAULT_CHUNK_MAX,
                  liveness_timeout: float = 4.0):
         self.op_timeout = op_timeout
         self.liveness_timeout = liveness_timeout   # PING deadline after a request times out
         self.chunk_max = chunk_max
+        self.read_max = None            # FILE_READ / FILE_WRITE sizes, when the machine names them (HELLO)
+        self.write_max = None
+        self.file_keep = False          # it keeps a file open between chunks when asked
+        # Streams (STREAM): what the machine offers on this link, and how the last transfer went.
+        self.stream_read = self.stream_write = False
+        self.stream_frame = 0
+        self.stream_window = 1
+        self.transfer_default = os.environ.get("COMRADE_TRANSFER", "auto")   # auto | stream | chunk
+        self.last_transfer: dict | None = None
+        self._streams: dict[int, asyncio.Queue] = {}   # request number -> what came under it
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
@@ -145,6 +174,25 @@ class ConnectionManager:
         self._raw_base = 0               # stream offset of _raw[0]
         self._raw_event = asyncio.Event()
         self._poked = False              # sent one ESC+CR to make a silent console show its prompt
+        # What the machine said unasked (reqId 0), other than HELLO: (op, payload), oldest first. Only the
+        # last EVENTS_KEPT are kept, so that nobody reading them costs nothing.
+        self.events: asyncio.Queue = asyncio.Queue()
+        self.nt_stop: dict | None = None        # Windows NT's last stop (a blue screen), as its kernel driver told it
+        self._stop_keeper: asyncio.Task | None = None
+        self.stop_hold_s = STOP_HOLD_S          # how long a stop is held for whoever is looking
+        # Health (see HEALTH_IDLE above)
+        self.health_idle, self.health_wait, self.health_retry = HEALTH_IDLE, HEALTH_WAIT, HEALTH_RETRY
+        self._health_task: asyncio.Task | None = None
+        self._last_io = time.monotonic()   # the last request sent or frame heard
+        self._ever = False                 # it has answered on this link at some time
+        self._heard_at = 0.0               # when it last did (time.time())
+        self._ms: float | None = None      # the last request's round trip
+        self._ping_ms: float | None = None  # the last PING's, and when
+        self._ping_at = 0.0
+        self._misses = 0                   # our own PINGs unanswered in a row
+        self._state_since = time.time()
+        self._state_was = "none"
+        self.health_pings = 0              # PINGs sent because the link was idle
 
     # ------------------------------------------------------------- lifecycle
 
@@ -153,11 +201,13 @@ class ConnectionManager:
 
         TOLERANT: if the box/relay isn't reachable yet, this does NOT raise -- it
         logs and keeps retrying in the background, so the MCP server still starts
-        and `dos_status` reports the (dis)connected state.  The link also
+        and `status` reports the (dis)connected state.  The link also
         auto-reconnects if it later drops.
         """
         self._open_stream = open_stream
         self._closing = False
+        if self.health_idle and (self._health_task is None or self._health_task.done()):
+            self._health_task = asyncio.create_task(self._health_loop())
         if not await self._connect_attempt():
             self._schedule_reconnect()
 
@@ -224,7 +274,7 @@ class ConnectionManager:
 
     async def stop(self):
         self._closing = True
-        for task in (self._liveness_task, self._reconnect_task, self._reader_task):
+        for task in (self._health_task, self._liveness_task, self._reconnect_task, self._reader_task, self._stop_keeper):
             if task:
                 task.cancel()
                 try:
@@ -294,10 +344,16 @@ class ConnectionManager:
                     frames = []
                 if self._framer.peer_crc is not None:    # mirror the box's wire format
                     self._tx_crc = self._framer.peer_crc
+                if frames:
+                    self._heard()
                 for op, req_id, payload in frames:
                     log.debug("rx frame op=%#x reqId=%d len=%d", op, req_id, len(payload))
                     if req_id == 0:
                         self._handle_event(op, payload)
+                        continue
+                    sq = self._streams.get(req_id)
+                    if sq is not None:                       # a piece of a stream, or its end
+                        sq.put_nowait((op, payload))
                         continue
                     fut = self._pending.pop(req_id, None)
                     if fut is None or fut.done():
@@ -318,6 +374,8 @@ class ConnectionManager:
                 if not fut.done():
                     fut.set_exception(ConnectionError("serial stream closed"))
             self._pending.clear()
+            for sq in self._streams.values():
+                sq.put_nowait((None, b""))    # (None: the link went)
             self._schedule_reconnect()        # the link dropped -> try to bring it back
 
     # ------------------------------------------------------------- console mode
@@ -395,11 +453,117 @@ class ConnectionManager:
         if op == Op.HELLO:
             self.hellos += 1                      # an agent announcing itself: (re)started on this line
             self.hello = protocol.unpack_hello(payload)
-            if self.hello.get("chunk_max"):
-                self.chunk_max = self.hello["chunk_max"]
+            self._note_hello()
             self.console_mode = False
             self.connected.set()
             log.info("HELLO: %s", self.hello)
+            return
+        if op == Op.WIN_EVENT and payload[:1] == b"\x03":      # Windows NT stopped (a blue screen): kept, for status
+            ev = protocol.unpack_win_event(payload)
+            if ev.get("kind") == "stop":
+                ev["at"] = time.time()
+                self.nt_stop = ev
+                log.warning("the machine stopped: %s", ev.get("text"))
+                # The driver holds Windows in the stop only while a host goes on asking (3 s for the first
+                # word, then its stop_wait after each).  Whoever uses this bridge needs longer than that to
+                # look: keep asking for them.
+                if self._stop_keeper is None or self._stop_keeper.done():
+                    self._stop_keeper = asyncio.create_task(self._keep_stop())
+        while self.events.qsize() >= EVENTS_KEPT:
+            self.events.get_nowait()
+        self.events.put_nowait((op, payload))
+
+    async def _keep_stop(self):
+        """Hold Windows NT in its stop (a blue screen) by asking its kernel driver how it stands every few
+        seconds, for stop_hold_s at most; ends when the driver no longer answers from inside a stop (it was
+        told to let Windows go on, or to restart)."""
+        t0, missed = time.monotonic(), 0
+        while not self._closing and time.monotonic() - t0 < self.stop_hold_s and missed < 3:
+            try:
+                _op, p = await self.request(Op.NT_HOLD, b"\x00", timeout=2.0, _liveness=True)
+                if len(p) < 3 or not p[2]:
+                    return                                  # not stopped any more: a new Windows answers
+                missed = 0
+            except (TimeoutError, asyncio.TimeoutError, DosError, ConnectionError, OSError):
+                missed += 1
+            await asyncio.sleep(STOP_KEEP_EVERY_S)
+
+    async def next_event(self, timeout: float | None = None):
+        """The next thing the machine said unasked: (op, payload). TimeoutError if nothing comes in time."""
+        try:
+            return await asyncio.wait_for(self.events.get(), timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError("no event from the machine") from None
+
+    def drop_events(self) -> int:
+        """Forget the events not read yet (before waiting for a new one). Returns how many there were."""
+        n = 0
+        while not self.events.empty():
+            self.events.get_nowait()
+            n += 1
+        return n
+
+    # ------------------------------------------------------------- health
+
+    def _heard(self, ms: float | None = None, ping: bool = False):
+        """The agent said something on this link (an answer, with its round trip, or anything unasked)."""
+        self._last_io = time.monotonic()
+        self._heard_at = time.time()
+        self._ever = True
+        self._misses = 0
+        if ms is not None:
+            self._ms = ms
+            if ping:
+                self._ping_ms, self._ping_at = ms, self._heard_at
+
+    def _health_state(self) -> str:
+        if self.console_mode:
+            return "console"                       # a DOS prompt has the line
+        if self.connected.is_set():
+            return "ok" if self._misses < HEALTH_MISSES else "lost"
+        return "lost" if self._ever else "none"    # it answered before / it never has
+
+    def health(self) -> dict:
+        """{state: ok | lost | none | console, ms, at, since, misses}: ms is the last round trip (a PING's while
+        one is recent, since a file request's says more about DOS than about the link), at when it last answered
+        and since when the state began (both time.time(); at is None if it never answered)."""
+        state = self._health_state()
+        if state != self._state_was:
+            self._state_was, self._state_since = state, time.time()
+        ms = self._ping_ms if (self._ping_ms is not None and time.time() - self._ping_at <= HEALTH_PING_FRESH) else self._ms
+        return {"state": state, "ms": None if ms is None else round(ms, 1),
+                "at": round(self._heard_at, 1) if self._ever else None,
+                "since": round(self._state_since, 1), "misses": self._misses}
+
+    async def _health_loop(self):
+        """Ask the agent when nobody else has for a while. Only on a link that is up and answering COMRADE's
+        protocol, with no request in flight: never into a DOS prompt, never beside a tool's work."""
+        try:
+            while not self._closing:
+                await asyncio.sleep(min(1.0, max(0.05, self.health_idle / 5)))
+                if (self._closing or not self.connected.is_set() or self.console_mode
+                        or self._writer is None or self._pending or self._streams):
+                    continue
+                wait = self.health_retry if self._misses else self.health_idle
+                if time.monotonic() - self._last_io < wait:
+                    continue
+                self.health_pings += 1
+                try:
+                    await self.request(Op.PING, b"", self.health_wait, _liveness=True)
+                except TimeoutError as exc:
+                    if self._closing or not self.connected.is_set():
+                        continue
+                    self._misses += 1
+                    self._last_io = time.monotonic()
+                    if self._misses >= HEALTH_MISSES:
+                        log.warning("DOS agent not answering on an idle link (%s); dropping it to reconnect", exc)
+                        self.health()                      # (the state is noted as lost from now)
+                        self.drops += 1
+                        self._drop_link()
+                except (ConnectionError, OSError, DosError):
+                    continue                               # the link went, or a console took the line
+        except asyncio.CancelledError:
+            pass
 
     # ------------------------------------------------------------- request core
 
@@ -417,8 +581,15 @@ class ConnectionManager:
         validates the one it understands and drops the other (different SYNC +
         trailer), so a single round-trip auto-detects the format."""
         if self._tx_crc is None:
-            return (protocol.encode_serial(op, rid, payload, crc=False) +
-                    protocol.encode_serial(op, rid, payload, crc=True))
+            old = protocol.encode_serial(op, rid, payload, crc=False)
+            # A box that speaks the CRC format takes its sync byte for a frame's start wherever it sees it: one
+            # inside the other copy (in the request's number, or as its checksum) starts a "frame" that only
+            # completes when more bytes come, and the real frame behind it waits with it (on TCP, where no
+            # silence ends a half frame, until the next request).  So that copy is left out when it holds one;
+            # a box of the old format answers the request after this one instead.
+            if protocol.SYNC_CRC in old[1:]:
+                old = b""
+            return old + protocol.encode_serial(op, rid, payload, crc=True)
         return protocol.encode_serial(op, rid, payload, crc=self._tx_crc)
 
     async def send_oneway(self, op: int, payload: bytes = b""):
@@ -441,10 +612,16 @@ class ConnectionManager:
         rid = self._alloc_req()
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self._pending[rid] = fut
+        t0 = self._last_io = time.monotonic()
         try:
             self._writer.write(self._wire(op, rid, payload))
             await self._writer.drain()
-            return await asyncio.wait_for(fut, timeout=timeout)
+            res = await asyncio.wait_for(fut, timeout=timeout)
+            self._heard((time.monotonic() - t0) * 1000.0, ping=(op == Op.PING))
+            return res
+        except DosError:
+            self._heard((time.monotonic() - t0) * 1000.0)      # an error is an answer too
+            raise
         except asyncio.TimeoutError:
             self._pending.pop(rid, None)
             if not _liveness:
@@ -453,12 +630,25 @@ class ConnectionManager:
         finally:
             self._pending.pop(rid, None)
 
+    def _note_hello(self):
+        """What the machine said it takes: per link and mode, so every HELLO is looked at."""
+        h = self.hello or {}
+        if h.get("chunk_max"):
+            self.chunk_max = h["chunk_max"]
+        f = h.get("files") or {}
+        self.read_max = f.get("read_max") or None          # None: chunk_max
+        self.write_max = f.get("write_max") or None
+        self.file_keep = bool(f.get("keep_open"))
+        self.stream_read = bool(f.get("stream_read"))
+        self.stream_write = bool(f.get("stream_write"))
+        self.stream_frame = f.get("stream_frame") or 0
+        self.stream_window = max(1, f.get("stream_window") or 1)
+
     async def probe(self, timeout: float | None = None) -> dict:
         op, payload = await self.request(Op.PING, b"", timeout)   # agent replies HELLO
         if op == Op.HELLO:
             self.hello = protocol.unpack_hello(payload)
-            if self.hello.get("chunk_max"):
-                self.chunk_max = self.hello["chunk_max"]
+            self._note_hello()
             self.connected.set()
         return self.hello or {}
 
@@ -536,7 +726,7 @@ class ConnectionManager:
                 await asyncio.sleep(0.1)
         raise TimeoutError("DOS stayed busy (no safe window for file I/O)")
 
-    async def _read_chunk(self, path, off, want, timeout, tries=3):
+    async def _read_chunk(self, path, off, want, timeout, tries=3, more=False):
         """Fetch one FILE_READ chunk, retrying a corrupt/dropped reply. A frame
         damaged on a real serial link is rejected by the framer (-> request
         timeout) or by unpack (-> ProtocolError); FILE_READ is idempotent, so we
@@ -546,7 +736,8 @@ class ConnectionManager:
         for attempt in range(tries):
             try:
                 _op, payload = await self._request_retry_busy(
-                    Op.FILE_READ, protocol.pack_file_read(path, off, want), timeout)
+                    Op.FILE_READ, protocol.pack_file_read(
+                        path, off, want, protocol.RF_KEEP if (more and self.file_keep) else 0), timeout)
                 return protocol.unpack_file_data(payload)
             except (TimeoutError, protocol.ProtocolError) as exc:
                 last = exc
@@ -554,19 +745,141 @@ class ConnectionManager:
                             off, attempt + 1, tries, exc)
         raise last
 
+    # --- how a transfer goes: "chunk" (a request and an answer for each piece) or "stream" (STREAM: the
+    # pieces follow each other without one).  "auto" takes the stream when the machine offers it and the
+    # transfer is more than a few pieces long, and goes on in chunks if a stream breaks off.
+
+    def _how(self, transfer: str | None, size: int | None, write: bool = False) -> str:
+        t = (transfer or self.transfer_default or "auto").lower()
+        if t not in ("auto", "stream", "chunk"):
+            raise ValueError("transfer must be auto, stream or chunk")
+        can = self.stream_write if write else self.stream_read
+        if t == "stream" and not can:
+            raise DosError(Status.BAD_ARGS, "this COMRADE has no streams (an older copy): use transfer=chunk or auto")
+        if t == "chunk" or not can:
+            return "chunk"
+        if t == "auto" and size is not None and size <= 2 * (self.stream_frame or self.chunk_max or 1024):
+            return "chunk"
+        return "stream"
+
+    def _note_transfer(self, how: str, n: int, t0: float, **more):
+        dt = max(time.monotonic() - t0, 1e-6)
+        self.last_transfer = {"transfer": how, "bytes": n, "seconds": round(dt, 3),
+                              "kb_per_s": round(n / 1024.0 / dt, 1), **more}
+
+    async def stream_stop(self, timeout: float = 5.0):
+        """Stop whatever stream runs on the machine (either way). Its answer: {status, bytes}."""
+        _op, payload = await self.request(Op.STREAM, protocol.pack_stream_stop(), timeout)
+        return protocol.unpack_stream_end(payload)
+
+    async def _stream_read(self, path, offset, length, sink, timeout, crc=False):
+        """STREAM [0]: the machine sends the file's pieces by itself. sink(bytes) takes them. Returns
+        (bytes received, the file's size, the machine's CRC-32 or None). Raises DosError (the machine's status),
+        TimeoutError (nothing came for `timeout`) or ProtocolError (a piece out of place) - after having told
+        the machine to stop. `self._stream_got` says how far it came."""
+        timeout = self.op_timeout if timeout is None else timeout
+        if self._writer is None:
+            raise ConnectionError("serial stream not open")
+        rid = self._alloc_req()
+        q: asyncio.Queue = asyncio.Queue()
+        self._streams[rid] = q
+        got = total = 0
+        self._stream_got = 0
+        done = False
+        try:
+            self._last_io = time.monotonic()
+            self._writer.write(self._wire(Op.STREAM, rid, protocol.pack_stream_read(
+                path, offset, length, 0, protocol.SF_CRC if crc else 0)))
+            await self._writer.drain()
+            quiet = 0.0
+            while True:
+                try:
+                    op, payload = await asyncio.wait_for(q.get(), 1.5)
+                except asyncio.TimeoutError:
+                    quiet += 1.5
+                    if quiet >= timeout:
+                        raise TimeoutError(f"stream of {path} went quiet for {timeout}s after {got} bytes")
+                    # (A machine that waits for DOS with nothing on the line does not come by: a byte wakes it.)
+                    try:
+                        await self.request(Op.PING, b"", 1.0, _liveness=True)
+                    except (TimeoutError, DosError):
+                        pass
+                    continue
+                quiet = 0.0
+                if op is None:
+                    raise ConnectionError("the link went during a stream")
+                if op == Op.ERROR:
+                    done = True
+                    code, msg = protocol.unpack_error(payload)
+                    raise DosError(code, msg or "stream refused")
+                if op == Op.FILE_DATA:
+                    info = protocol.unpack_file_data(payload)
+                    if info["status"] not in (Status.OK, Status.EOF):
+                        continue                               # its STREAM_END follows, with the same status
+                    if info["offset"] != offset + got:
+                        raise protocol.ProtocolError(
+                            f"stream piece at {info['offset']}, expected {offset + got}")
+                    total = info["total"]
+                    if info["data"]:
+                        sink(info["data"])
+                        got += len(info["data"])
+                        self._stream_got = got
+                    continue
+                if op == Op.STREAM_END:
+                    done = True
+                    end = protocol.unpack_stream_end(payload)
+                    if end["status"] != Status.OK:
+                        raise DosError(end["status"], "file read failed")
+                    if end["bytes"] != got:
+                        raise protocol.ProtocolError(f"stream ended at {end['bytes']} bytes, {got} came")
+                    return got, total, end["crc32"]
+        finally:
+            self._streams.pop(rid, None)
+            if not done and self._writer is not None and self.connected.is_set():
+                try:                                           # (also when whoever waited for it gave up)
+                    await asyncio.shield(self.stream_stop(3.0))
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def read_file(self, path: str, offset: int = 0, length: int | None = None,
-                        timeout: float | None = None):
+                        timeout: float | None = None, transfer: str | None = None):
+        """Read a file (length<0 = to EOF). transfer: auto | stream | chunk (see _how). Returns
+        (data, total_size, eof); self.last_transfer says how it went."""
+        t0 = time.monotonic()
+        want = None if (length is None or length < 0) else length
+        how = self._how(transfer, want)
+        if how == "chunk":
+            data, total, eof = await self._read_file_chunks(path, offset, length, timeout)
+            self._note_transfer("chunk", len(data), t0)
+            return data, total, eof
+        buf = bytearray()
+        try:
+            _n, total, _crc = await self._stream_read(path, offset, length, buf.extend, timeout)
+        except (TimeoutError, protocol.ProtocolError) as exc:
+            if (transfer or self.transfer_default) == "stream":
+                raise
+            log.warning("stream of %s broke off after %d bytes (%s): going on in chunks", path, len(buf), exc)
+            rest = None if want is None else want - len(buf)
+            data, total, eof = await self._read_file_chunks(path, offset + len(buf), rest, timeout)
+            buf += data
+            self._note_transfer("chunk", len(buf), t0, note=f"began as a stream, which broke off: {exc}")
+            return bytes(buf), total, offset + len(buf) >= total
+        self._note_transfer("stream", len(buf), t0)
+        return bytes(buf), total, offset + len(buf) >= total
+
+    async def _read_file_chunks(self, path: str, offset: int = 0, length: int | None = None,
+                                timeout: float | None = None):
         """Read a file (length<0 = to EOF), reassembling chunk_max-sized FILE_READ
         replies. Retries on BUSY (DOS not in a safe window). Returns
         (data, total_size, eof)."""
-        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        chunk = self.read_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
         buf = bytearray()
         off = offset
         remaining = -1 if (length is None or length < 0) else length
         total = 0
         while remaining != 0:
             want = chunk if remaining < 0 else min(chunk, remaining)
-            info = await self._read_chunk(path, off, want, timeout)
+            info = await self._read_chunk(path, off, want, timeout, more=remaining < 0 or remaining > want)
             if info["status"] not in (Status.OK, Status.EOF):
                 raise DosError(info["status"], "file read failed")
             total = info["total"]
@@ -581,20 +894,154 @@ class ConnectionManager:
                 break
         return bytes(buf), total, off >= total
 
+    def _send(self, op: int, payload: bytes):
+        """A request sent and not waited for: (its number, the future its answer fulfils)."""
+        if self._writer is None:
+            raise ConnectionError("serial stream not open")
+        rid = self._alloc_req()
+        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        self._pending[rid] = fut
+        self._last_io = time.monotonic()
+        self._writer.write(self._wire(op, rid, payload))
+        return rid, fut
+
+    async def _stream_write(self, path, data, append, timeout, crc=False):
+        """STREAM [1]: the pieces go as FILE_WRITE frames without waiting for each answer - at most the
+        machine's window unanswered - and STREAM [2] closes the file. Returns bytes written. Raises DosError
+        (the machine's status; SHORT = the disk is full), TimeoutError or ProtocolError; self._stream_put says
+        how many bytes were answered as written, in order."""
+        import collections
+        import zlib
+        timeout = self.op_timeout if timeout is None else timeout
+        self._stream_put = 0
+        _op, payload = await self._request_retry_busy(
+            Op.STREAM, protocol.pack_stream_write(protocol.SF_CRC if crc else 0), timeout)
+        ok = protocol.unpack_stream_ok(payload)
+        if ok["status"] != Status.OK:
+            raise DosError(ok["status"], "stream refused")
+        frame = min(ok["frame"] or 1024, self.write_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX)
+        window = 1 if append else max(1, ok["window"])     # (appended pieces must land in order, whatever happens)
+        if os.environ.get("COMRADE_STREAM_WINDOW"):        # (a test's knob)
+            window = max(1, min(window, int(os.environ["COMRADE_STREAM_WINDOW"])))
+        flying: collections.deque = collections.deque()    # (offset, piece, flags, rid, future)
+        failed = None
+        finished = False
+
+        async def settle():
+            nonlocal failed
+            off, piece, flags, rid, fut = flying.popleft()
+            try:
+                for _ in range(40):
+                    try:
+                        _o, pl = await asyncio.wait_for(fut, timeout)
+                    except asyncio.TimeoutError:
+                        raise TimeoutError(f"stream piece at {off} not answered in {timeout}s")
+                    except DosError as exc:
+                        if exc.code != Status.BUSY:
+                            raise
+                        await asyncio.sleep(0.1)               # DOS was busy: the same piece again
+                        rid, fut = self._send(Op.FILE_WRITE, protocol.pack_file_write(path, flags, off, piece))
+                        await self._writer.drain()
+                        continue
+                    info = protocol.unpack_file_wrok(pl)
+                    self._heard()
+                    if info["status"] != Status.OK:
+                        failed = failed or info["status"]
+                    elif info["written"] < len(piece):
+                        failed = failed or Status.SHORT
+                    if failed is None:
+                        self._stream_put = off + len(piece) if not append else self._stream_put + len(piece)
+                    return
+                raise TimeoutError("DOS stayed busy (no safe window for file I/O)")
+            finally:
+                self._pending.pop(rid, None)
+
+        try:
+            off = 0
+            first = True
+            while (first or off < len(data)) and failed is None:
+                first = False
+                piece = data[off:off + frame]
+                flags = protocol.WF_STREAM | protocol.WF_KEEP | (
+                    protocol.WF_APPEND if append else (protocol.WF_TRUNC if off == 0 else 0))
+                while len(flying) >= window:
+                    await settle()
+                if failed is not None:
+                    break
+                rid, fut = self._send(Op.FILE_WRITE, protocol.pack_file_write(path, flags, off, piece))
+                flying.append((off, piece, flags, rid, fut))
+                await self._writer.drain()
+                off += len(piece)
+            while flying:
+                await settle()
+            _op, payload = await self.request(Op.STREAM, protocol.pack_stream_write_end(), max(timeout, 15.0))
+            finished = True
+            end = protocol.unpack_stream_end(payload)
+            status = end["status"] or failed or Status.OK
+            if status != Status.OK:
+                raise DosError(status, f"file write failed after {end['bytes']} of {len(data)} bytes"
+                               + (" (the disk is full)" if status == Status.SHORT else ""))
+            if end["bytes"] != len(data):
+                raise protocol.ProtocolError(f"stream wrote {end['bytes']} bytes of {len(data)}")
+            if end["crc32"] is not None and end["crc32"] != (zlib.crc32(data) & 0xFFFFFFFF):
+                raise protocol.ProtocolError("stream's CRC-32 does not match what was sent")
+            return end["bytes"]
+        finally:
+            for _off, _piece, _flags, rid, fut in flying:
+                self._pending.pop(rid, None)
+                if not fut.done():
+                    fut.cancel()
+                elif not fut.cancelled():
+                    fut.exception()                            # (seen: nobody else will look at it)
+            if not finished and self._writer is not None and self.connected.is_set():
+                try:                                           # the machine closes the file and forgets the stream
+                    await asyncio.shield(self.stream_stop(3.0))
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def write_file(self, path: str, data: bytes, mode: str = "overwrite",
-                         timeout: float | None = None) -> int:
+                         timeout: float | None = None, transfer: str | None = None) -> int:
+        """Write data to a file. mode: overwrite | append. transfer: auto | stream | chunk (see _how);
+        self.last_transfer says how it went. Returns bytes written."""
+        t0 = time.monotonic()
+        how = self._how(transfer, len(data), write=True)
+        if how == "chunk":
+            n = await self._write_file_chunks(path, data, mode, timeout)
+            self._note_transfer("chunk", n, t0)
+            return n
+        append = (mode == "append")
+        try:
+            n = await self._stream_write(path, data, append, timeout)
+        except (TimeoutError, protocol.ProtocolError) as exc:
+            if (transfer or self.transfer_default) == "stream" or append:
+                raise                                      # (an append cannot be taken up where it stopped)
+            done = self._stream_put
+            log.warning("stream to %s broke off after %d bytes (%s): going on in chunks", path, done, exc)
+            n = done + await self._write_file_chunks(path, data, mode, timeout, start=done)
+            self._note_transfer("chunk", n, t0, note=f"began as a stream, which broke off: {exc}")
+            return n
+        self._note_transfer("stream", n, t0)
+        return n
+
+    async def _write_file_chunks(self, path: str, data: bytes, mode: str = "overwrite",
+                                 timeout: float | None = None, start: int = 0) -> int:
         """Write data in chunk_max-sized FILE_WRITE chunks. mode='overwrite' sets
         WF_TRUNC on the FIRST chunk only (truncate, then plain seeked writes for
-        the rest); mode='append' sets WF_APPEND on every chunk. Retries on BUSY."""
-        chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
+        the rest); mode='append' sets WF_APPEND on every chunk. Retries on BUSY.
+        start: go on from that offset (after a stream that broke off), truncating nothing."""
+        chunk = self.write_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
         append = (mode == "append")
         written = 0
-        off = 0
-        first = True
+        off = start
+        first = start == 0
         while first or off < len(data):
             first = False
             piece = data[off:off + chunk]
             flags = protocol.WF_APPEND if append else (protocol.WF_TRUNC if off == 0 else 0)
+            if start and off >= len(data):
+                break
+            if self.file_keep and off + len(piece) < len(data):
+                flags |= protocol.WF_KEEP          # more follows: the last chunk goes without, and closes the file
             _op, payload = await self._request_retry_busy(
                 Op.FILE_WRITE, protocol.pack_file_write(path, flags, off, piece), timeout)
             info = protocol.unpack_file_wrok(payload)
@@ -614,59 +1061,97 @@ class ConnectionManager:
 
     async def read_file_to(self, path: str, dest_path: str, offset: int = 0,
                            length: int | None = None, timeout: float | None = None,
-                           attempts: int = 3) -> dict:
+                           attempts: int = 3, transfer: str | None = None) -> dict:
         """Stream a DOS file straight to a host file (no model context). For a
         full-file read (offset 0, to EOF) the bytes are verified end-to-end against
-        the agent's CRC-32 and the whole transfer is retried on mismatch."""
+        the agent's CRC-32 and the whole transfer is retried on mismatch. transfer:
+        auto | stream | chunk; a stream brings the machine's CRC-32 with it (of the bytes
+        as it read them), chunks ask for it afterwards (FILE_HASH)."""
         import hashlib
         import zlib
         full = (offset == 0 and (length is None or length < 0))
+        want = None if (length is None or length < 0) else length
+        how = self._how(transfer, want)
         last = None
+        t0 = time.monotonic()
         for attempt in range(1, attempts + 1):
-            crc = 0
+            st = {"crc": 0, "n": 0}
             sha = hashlib.sha256()
-            written = total = 0
-            chunk = self.chunk_max or protocol.DEFAULT_CHUNK_MAX
-            off = offset
-            remaining = -1 if (length is None or length < 0) else length
+            total = 0
+            mcrc = None
+            note = {}
             with open(dest_path, "wb") as fh:
+                def sink(data):
+                    fh.write(data)
+                    st["crc"] = zlib.crc32(data, st["crc"])
+                    sha.update(data)
+                    st["n"] += len(data)
+
+                off = offset
+                remaining = -1 if want is None else want
+                if how == "stream":
+                    try:
+                        _n, total, mcrc = await self._stream_read(path, offset, length, sink, timeout, crc=full)
+                        remaining = 0
+                    except (TimeoutError, protocol.ProtocolError) as exc:
+                        if (transfer or self.transfer_default) == "stream":
+                            raise
+                        log.warning("stream of %s broke off after %d bytes (%s): going on in chunks",
+                                    path, st["n"], exc)
+                        note = {"note": f"began as a stream, which broke off: {exc}"}
+                        how = "chunk"
+                        off = offset + st["n"]
+                        if remaining > 0:
+                            remaining -= st["n"]
+                chunk = self.read_max or self.chunk_max or protocol.DEFAULT_CHUNK_MAX
                 while remaining != 0:
-                    want = chunk if remaining < 0 else min(chunk, remaining)
-                    info = await self._read_chunk(path, off, want, timeout)
+                    ask = chunk if remaining < 0 else min(chunk, remaining)
+                    info = await self._read_chunk(path, off, ask, timeout,
+                                                  more=remaining < 0 or remaining > ask)
                     if info["status"] not in (Status.OK, Status.EOF):
                         raise DosError(info["status"], "file read failed")
                     total = info["total"]
                     data = info["data"]
                     if not data:
                         break
-                    fh.write(data)
-                    crc = zlib.crc32(data, crc)
-                    sha.update(data)
-                    written += len(data)
+                    sink(data)
                     off += len(data)
                     if remaining > 0:
                         remaining -= len(data)
                     if off >= total:
                         break
-            crc &= 0xFFFFFFFF
+            crc = st["crc"] & 0xFFFFFFFF
+            written = st["n"]
+            used = "stream" if (mcrc is not None or (how == "stream" and not note)) else how
             meta = {"dest_path": dest_path, "bytes": written, "total": total,
                     "crc32": crc, "sha256": sha.hexdigest(), "attempts": attempt}
+            self._note_transfer(used, written, t0, **note)
+            meta.update(transfer=used, kb_per_s=self.last_transfer["kb_per_s"], **note)
             if not full:
                 meta["verified"] = None      # can't whole-file-verify a partial read
                 return meta
-            dh = await self.file_hash(path, timeout)
-            if dh["status"] == Status.OK and dh["length"] == written and dh["crc32"] == crc:
-                meta["verified"] = True
-                return meta
-            last = (f"integrity mismatch: host crc={crc:08x} len={written} vs "
-                    f"agent crc={dh.get('crc32'):08x} len={dh.get('length')}")
+            if mcrc is not None:             # the stream's own: the machine's CRC of the file as it read it
+                if mcrc == crc and written == total:
+                    meta["verified"] = True
+                    return meta
+                last = (f"integrity mismatch: host crc={crc:08x} len={written} vs "
+                        f"agent crc={mcrc:08x} len={total}")
+            else:
+                dh = await self.file_hash(path, timeout)
+                if dh["status"] == Status.OK and dh["length"] == written and dh["crc32"] == crc:
+                    meta["verified"] = True
+                    return meta
+                last = (f"integrity mismatch: host crc={crc:08x} len={written} vs "
+                        f"agent crc={dh.get('crc32'):08x} len={dh.get('length')}")
             log.warning("read_file_to %s attempt %d/%d: %s", path, attempt, attempts, last)
         raise IOError(f"read_file_to {path}: {last} (after {attempts} attempts)")
 
     async def write_file_from(self, path: str, src_path: str,
-                              timeout: float | None = None, attempts: int = 3) -> dict:
+                              timeout: float | None = None, attempts: int = 3,
+                              transfer: str | None = None) -> dict:
         """Stream a host file straight to the DOS box (no model context), verified
-        end-to-end against the agent's CRC-32 with retry. Always overwrites."""
+        end-to-end against the agent's CRC-32 (of the file as it lies on the disk) with
+        retry. Always overwrites. transfer: auto | stream | chunk."""
         import hashlib
         import zlib
         with open(src_path, "rb") as fh:
@@ -675,11 +1160,14 @@ class ConnectionManager:
         sha = hashlib.sha256(data).hexdigest()
         last = None
         for attempt in range(1, attempts + 1):
-            written = await self.write_file(path, data, mode="overwrite", timeout=timeout)
+            written = await self.write_file(path, data, mode="overwrite", timeout=timeout, transfer=transfer)
+            lt = dict(self.last_transfer or {})
             dh = await self.file_hash(path, timeout)
             if dh["status"] == Status.OK and dh["length"] == len(data) and dh["crc32"] == crc:
                 return {"src_path": src_path, "bytes": written, "crc32": crc,
-                        "sha256": sha, "verified": True, "attempts": attempt}
+                        "sha256": sha, "verified": True, "attempts": attempt,
+                        "transfer": lt.get("transfer"), "kb_per_s": lt.get("kb_per_s"),
+                        **({"note": lt["note"]} if lt.get("note") else {})}
             last = (f"integrity mismatch: src crc={crc:08x} len={len(data)} vs "
                     f"agent crc={dh.get('crc32'):08x} len={dh.get('length')}")
             log.warning("write_file_from %s attempt %d/%d: %s", path, attempt, attempts, last)
@@ -757,7 +1245,7 @@ class ConnectionManager:
     def status(self) -> dict:
         mode = "comrade" if self.connected.is_set() else ("console" if self.console_mode else "waiting")
         out = {"connected": self.connected.is_set(), "mode": mode, "dos": self.hello,
-               "chunk_max": self.chunk_max, "silent_drops": self.drops}
+               "chunk_max": self.chunk_max, "silent_drops": self.drops, "health": self.health()}
         if self.console_mode:
             out["console_prompt"] = self.console_prompt
             out["hint"] = ("A plain DOS prompt (CTTY) is on this line, not COMRADE: "

@@ -14,6 +14,9 @@ void resident_set_cbuf( uint8_t __far *p );   /* LZSS scratch; 0 = no compressio
 #define LINK_SERIAL  0
 #define LINK_NET     1
 extern uint8_t g_serial_on, g_net_on;
+/* The network left to Windows (/win): the network link's bytes come from and go to COMRADE's
+   device there, which keeps the connection through Windows' TCP/IP (resident_event). */
+extern uint8_t g_net_win;
 
 unsigned link_room( uint8_t link );                         /* free parse-buffer space */
 void     link_feed( uint8_t link, const uint8_t __far *p, unsigned n );  /* append + dispatch */
@@ -28,9 +31,11 @@ void     resident_set_net_inbuf( uint8_t __far *p, unsigned size );
 extern volatile uint8_t g_core_busy;
 void core_service( void );
 void resident_idle( void );            /* a deferred file op (lock held) */
+void resident_event( void );           /* fetch the Windows device's event and send it (lock held) */
 
 /* serial.cpp: BIOS ticks counted by our timer hook (network mode only). */
 uint32_t core_ticks( void );
 void     core_timer_install( void );
+void     core_nic_hook( uint8_t vec );     /* the card's interrupt vector (0: unknown): run the core behind it too */
 
 #endif

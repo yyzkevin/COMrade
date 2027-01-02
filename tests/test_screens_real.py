@@ -34,7 +34,7 @@ async def on(endpoint, do):
     async with server._lifespan(server.mcp):
         try:
             for _ in range(60):
-                st = (await server.dos_status())["screen"]
+                st = (await server.status())["screen"]
                 if st.get("answers"):
                     break
                 await asyncio.sleep(0.5)

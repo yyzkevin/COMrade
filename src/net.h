@@ -54,6 +54,8 @@ typedef struct {
 int  net_open( const net_cfg *cfg, const net_mem *mem );
 void net_close( void );                 /* give the types back (failed install) */
 uint8_t net_pkt_int( void );            /* the interrupt actually used */
+uint8_t net_irq_vec( void );            /* the card's hardware interrupt vector, 0: the driver doesn't say */
+void    net_irq_known( void );          /* ...it did: no need to find the line from a frame */
 void net_handles( uint16_t *ip, uint16_t *arp );
 void net_mac( uint8_t *mac6 );
 
@@ -101,6 +103,7 @@ void net_move_rx( uint8_t __far *ring, unsigned size );
 void     net_poll( void );
 int      net_rx_pending( void );        /* a received frame is waiting */
 unsigned net_tx( const uint8_t __far *p, unsigned n );   /* queue reply bytes */
+unsigned net_tx_room( void );
 
 /* For unloading a resident copy from another COMRADE: give its packet driver
    types back through that driver's interrupt. */

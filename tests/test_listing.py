@@ -32,13 +32,13 @@ async def test_a_machine_started_later_is_simply_there(listed):
         with pytest.raises(RuntimeError, match="no machines"):
             await server.run_command(command="ver")
         listed.write_text(f"one=tcp:{a.host}:{a.port}\n\nbroken line\nbad=nonsense\n")
-        assert (await server.dos_status(machine="one"))["dos"]["machine"] == "A"
+        assert (await server.status(machine="one"))["dos"]["machine"] == "A"
         await server.file_write(path="C:\\X", data="hi")              # the only one: no name needed
         assert [m["name"] for m in (await server.machines_list())["machines"]] == ["one"]
         # It moved to another port (an emulator turned off and on), and a second one came.
         listed.write_text(f"one=tcp:{b.host}:{b.port}\ntwo=tcp:{a.host}:{a.port}\n")
-        assert (await server.dos_status(machine="one"))["dos"]["machine"] == "B"
-        assert (await server.dos_status(machine="two"))["dos"]["machine"] == "A"
+        assert (await server.status(machine="one"))["dos"]["machine"] == "B"
+        assert (await server.status(machine="two"))["dos"]["machine"] == "A"
         # One added by hand stays when the list doesn't have it.
         await server.machine_add(name="mine", endpoint="tcp:127.0.0.1:1")
         listed.write_text("")
@@ -82,7 +82,7 @@ async def test_the_link_is_borrowed(listed, monkeypatch):
             m.gate()
         await other.stop()
         await m.use(1)
-        assert m.active and (await server.dos_status())["connected"]
+        assert m.active and (await server.status())["connected"]
         # link_toggle keeps it.
         assert (await server.link_toggle())["action"] == "acquired" and m.pinned
         assert (await server.link_toggle())["action"] == "released" and not m.active

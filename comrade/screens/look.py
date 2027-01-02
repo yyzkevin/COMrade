@@ -73,6 +73,15 @@ def _flat(s: str) -> str:
     return re.sub(r"\s+", " ", s).lower().strip()
 
 
+def _alike(s: str) -> str:
+    """The letters that reading a picture mixes up, as one: an underlined R (a menu's shortcut letter) comes out as B."""
+    return _flat(s.replace("R", "B"))
+
+
+def _short(w: str) -> bool:
+    return len(re.findall(r"[^\W_]", w)) < 3
+
+
 class Look:
     """One look at the screen: its text lines, or its picture."""
 
@@ -123,10 +132,10 @@ class Look:
             self._words = ocr(self.img)
         return self._words
 
-    def can_tell(self, what: str) -> None:
-        """Refuse a text that couldn't be found for sure on this screen."""
+    def can_tell(self, what: str, every: bool = False) -> None:
+        """Refuse a text that couldn't be found for sure on this screen. (Of several, one that can will do, unless `every`.)"""
         if self.lines is None:
-            if any(len(re.findall(r"[^\W_]", w)) < 3 for w in _either(what)):
+            if (any if every else all)(_short(w) for w in _either(what) or [""]):
                 raise ScreenError(f'"{what}" can\'t be told for sure on this screen, which is a picture: wait for whole words '
                                   "of three letters or more, or for 'settle'")
             _tesseract()
@@ -134,8 +143,12 @@ class Look:
     def has(self, what: str) -> str | None:
         """Which of the texts "a|b" is on the screen."""
         self.can_tell(what)
-        here = _flat(" ".join(self.words()))
-        return next((w for w in _either(what) if _flat(w) in here), None)
+        words = " ".join(self.words())
+        here = _flat(words)
+        if self.lines is not None:
+            return next((w for w in _either(what) if _flat(w) in here), None)
+        alike = _alike(words)
+        return next((w for w in _either(what) if not _short(w) and (_flat(w) in here or _alike(w) in alike)), None)
 
 
 class Source:
@@ -213,7 +226,7 @@ async def wait(source: Source, press=None, until: str = "", gone: str = "", seco
         _pillow()                                       # say so before any key goes out
     for w in (until, gone):
         if w not in ("", "change", "settle"):
-            first.can_tell(w)
+            first.can_tell(w, every=w is gone)
     if did:
         await press()
     start = since = time.monotonic()
@@ -316,6 +329,8 @@ class Channel:
 
     async def need(self, what: str, sentence: str) -> None:
         if what not in await self.can():
+            if "fields" in self.driver.can:
+                raise ScreenError(f"this machine is worked at a 5250 terminal, which can't {sentence}: use the screen tool's text, keys and fill")
             raise ScreenError(f"this screen channel ({self.endpoint}) can't {sentence}")
 
     async def close(self) -> None:
@@ -328,6 +343,15 @@ class Channel:
         try:
             can = await self.can()
             out["can"] = sorted(can)
+            if "fields" in can:
+                from . import terminal
+                t0 = time.monotonic()
+                f = await self.call("form")
+                how = terminal.keyboard(f)
+                out.update(answers=True, ms=round((time.monotonic() - t0) * 1000), session=how != "off", keyboard=terminal.says(f),
+                           showing=f"5250 terminal, {f.get('rows')}x{f.get('cols')}")
+                out.pop("error", None)
+                return out
             lines = await self.call("text") if "text" in can else None
             if lines is not None:
                 out.update(answers=True, showing=f"text, {len(lines)} rows")
@@ -342,3 +366,70 @@ class Channel:
 
     def status(self) -> dict:
         return {"endpoint": self.endpoint, "can": sorted(self.driver.can), **({"error": self.error} if self.error else {})}
+
+
+class Preferred(Channel):
+    """Two channels to the same machine: the one inside it (COMRADE's device in Windows) types and has the mouse while
+    it works, and the one outside it (the emulator's own, an IP KVM) does when it doesn't: Windows not up yet, hung, or a
+    call the first one can't do. Looking is the other way round: the outside one has the picture at once, whatever
+    Windows is doing, and the inside one sends it over the agent's link (a 640x480 picture takes half a minute on a
+    serial line). A call that fails on the first is made again on the second, and the first is then left alone for a
+    while, so that a hung Windows doesn't cost a wait on every look."""
+    REST = 60.0
+    LOOKS = frozenset({"grab", "text"})
+
+    def __init__(self, first: Channel, second: Channel):
+        self.first, self.second = first, second
+        self.driver, self.endpoint = first.driver, f"{first.endpoint}, else {second.endpoint}"
+        self.lock = first.lock
+        self.error = None
+        self.rest_until = 0.0
+        self.last = "first"
+
+    def _resting(self) -> bool:
+        return time.monotonic() < self.rest_until
+
+    async def call(self, method: str, *args, **kw):
+        if method in self.LOOKS and "picture" in await self._outside():
+            return await self.second.call(method, *args, **kw)
+        if not self._resting():
+            try:
+                r = await self.first.call(method, *args, **kw)
+                self.last, self.error = "first", None
+                return r
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- whatever it is, the other channel is tried
+                self.error = f"{self.first.endpoint}: {str(exc) or type(exc).__name__}"
+                if not isinstance(exc, (ScreenError, AttributeError, NotImplementedError)):
+                    self.rest_until = time.monotonic() + self.REST
+        r = await self.second.call(method, *args, **kw)
+        self.last = "second"
+        return r
+
+    async def _outside(self) -> frozenset:
+        try:
+            return await self.second.can()
+        except Exception:  # noqa: BLE001 -- away: the inside one, then
+            return frozenset()
+
+    async def can(self) -> frozenset:
+        second = await self.second.can()
+        if self._resting():
+            return second
+        try:
+            return (await self.first.can()) | second
+        except Exception:  # noqa: BLE001
+            return second
+
+    async def close(self) -> None:
+        pass                                    # each is closed by whoever made it
+
+    def status(self) -> dict:
+        out = self.first.status() if not self._resting() else self.second.status()
+        out.update(endpoint=self.endpoint, using=(self.first if self.last == "first" and not self._resting()
+                                                  else self.second).endpoint)
+        if self.error:
+            out["error"] = self.error
+        return out
+

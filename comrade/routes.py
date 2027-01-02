@@ -61,6 +61,18 @@ class DualLink:
         return self.pick().chunk_max
 
     @property
+    def read_max(self):
+        return self.pick().read_max
+
+    @property
+    def write_max(self):
+        return self.pick().write_max
+
+    @property
+    def file_keep(self):
+        return self.pick().file_keep
+
+    @property
     def hello(self):
         return self.pick().hello
 
@@ -129,8 +141,8 @@ class DualLink:
         cur = self.pick()
         out = cur.status()
         out["route"] = self.names[id(cur)]
-        out["routes"] = {self.names[id(c)]: {"connected": c.connected.is_set(),
-                                             "mode": c.status()["mode"]} for c in (self.net, self.serial)}
+        out["routes"] = {self.names[id(c)]: {"connected": c.connected.is_set(), "mode": c.status()["mode"],
+                                             "health": c.health()} for c in (self.net, self.serial)}
         if time.monotonic() < self.down_until:
             out["routes"][self.names[id(self.net)]]["skipped_for_s"] = round(self.down_until - time.monotonic())
         out["failovers"] = self.failovers

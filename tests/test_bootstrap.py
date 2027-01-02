@@ -163,7 +163,7 @@ async def test_bootstrap_tool_on_a_named_machine(tmp_path, monkeypatch):
             assert ms[0]["name"] == "box" and ms[0]["mode"] == "console"
             res = await server.bootstrap_agent(machine="box", window=8)
             assert res["verified"] is True
-            st = await server.dos_status(machine="box")
+            st = await server.status(machine="box")
             assert st["mode"] == "comrade"
         finally:
             server.MACHINES.clear()

@@ -4,8 +4,10 @@
 #   . ./env.sh        # put OpenWatcom on PATH (or set WATCOM yourself)
 #   ./build.sh
 #
-# Produces dist/COMRADE.EXE (16-bit real-mode, large model).  No mTCP/packet
-# driver -- the agent talks over a COM port.
+# Produces dist/COMRADE.EXE: the DOS program (16-bit real-mode, large model),
+# followed in the same file by COMRADE's Windows device (a VxD, src/vxd), which
+# Windows loads from there in 386 enhanced mode.  DOS only ever loads the first
+# part.
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -64,7 +66,7 @@ wasm -0 -ml "$SRC/netisr.asm" -fo="$BUILD/netisr.obj"
 echo "  wpp  src/net.cpp (NET_TEXT)"
 wpp "$SRC/net.cpp" $OPTS $INC -nt=NET_TEXT -nc=NETCODE -fo="$BUILD/net.obj"
 
-echo "  wlink -> dist/COMRADE.EXE"
+echo "  wlink -> build/COMRADE.EXE (the DOS program)"
 FILES=""
 for o in $APP isr netisr net; do
   if [ -z "$FILES" ]; then FILES="$BUILD/$o.obj"; else FILES="$FILES,$BUILD/$o.obj"; fi
@@ -72,13 +74,37 @@ done
 wlink system dos \
   option map="$BUILD/comrade.map" \
   option eliminate \
-  option stack=2048 \
-  name "$DIST/COMRADE.EXE" \
+  option stack=4480 \
+  name "$BUILD/COMRADE.EXE" \
   file "$FILES" \
   order clname CODE clname FAR_CONST clname FAR_DATA clname BEGDATA \
         clname DATA clname BSS clname STACK \
         clname NETPAD clname NETCODE clname NETEND \
         clname INITCODE clname INITEND
+
+# The Windows device: 32-bit, flat, one locked object.  The DOS program is its
+# "stub", the part of a Windows file that DOS runs; the linker puts it first
+# (moving its relocation table to make room for the pointer to the device).
+echo "  wasm src/vxd/comvxd.asm"
+wasm -3p -mf -zq "$SRC/vxd/comvxd.asm" -i="$SRC/vxd" -fo="$BUILD/comvxd.obj"
+echo "  wlink -> dist/COMRADE.EXE (+ the Windows device)"
+cat > "$BUILD/comvxd.lnk" <<EOF
+system win_vxd
+option quiet
+option map=$BUILD/comvxd.map
+option nocaseexact
+option nodefaultlibs
+option modname=COMRADE
+option description 'COMRADE for Windows'
+option stub=$BUILD/COMRADE.EXE
+segment _LTEXT PRELOAD NONDISCARDABLE
+segment _LDATA PRELOAD NONDISCARDABLE
+export COMRADE_DDB.1
+file $BUILD/comvxd.obj
+name $DIST/COMRADE.EXE
+EOF
+wlink @"$BUILD/comvxd.lnk"
+python3 "$ROOT/tools/exejoin.py" "$BUILD/COMRADE.EXE" "$DIST/COMRADE.EXE"
 
 echo
 echo "Built: $DIST/COMRADE.EXE"

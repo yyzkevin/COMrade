@@ -179,7 +179,7 @@ SYNC/checksum `SerialFramer` + LZSS) is exercised end-to-end over a PTY.
    not chain, so other TSRs can't confound the first link test.
 4. `COMRADE /com1 /baud 38400` (conservative) — confirm resident size ~110 KB.
 5. Bridge at the **same** baud; success = a HELLO probe round-trips.
-6. `dos_status` → `screen_read`, then step baud 38400→57600→115200, re-probing.
+6. `status` → `screen_read`, then step baud 38400→57600→115200, re-probing.
 7. Stress inbound: a multi-KB `file_write` to floppy A: (longest IRQ-masked
    `INT 13h` windows) — the canonical RX-overrun test QEMU never ran.
 8. Only then restore production TSRs; re-test, watching INT 28h-dependent ones.
@@ -200,7 +200,7 @@ characterize on metal, then harden):
 Hardened already (so first-boot is *debuggable*, not a mystery wedge): the MCP
 server starts even when the box/relay is unreachable and **auto-reconnects** in
 the background (an unreachable box no longer hard-fails as "Failed to connect" —
-`dos_status` shows the link state); framer resyncs past a bogus length instead of
+`status` shows the link state); framer resyncs past a bogus length instead of
 stalling on 64 KB; a corrupt compressed frame is dropped, not fatal to the
 reader; a bad serial node gives a clear error.
 
@@ -224,7 +224,7 @@ claude mcp add comrade -- /root/dos2/.venv/bin/python -m comrade --serial /dev/t
 
 ## MCP tools (the host-facing API)
 
-Registered tool ids (underscored): `dos_status`, `screen_read`, `console_read`,
+Registered tool ids (underscored): `status`, `screen_read`, `console_read`,
 `keys_send`, `file_read`, `file_write`, `dir_list`, `file_stat`, `file_setattr`,
 `mem_read`, `mem_write`, `mem_dump`, `io_in`, `io_out`, `key_down`, `key_up`,
 `check_update`, `reboot`, `update_agent`, `run_command` (= `keys_send` a command
