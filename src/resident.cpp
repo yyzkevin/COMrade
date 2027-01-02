@@ -235,9 +235,13 @@ static unsigned file_wmax( void )
    On the serial line one: a piece that comes in while the last is being
    written to the disk overran the UART inside Windows 3.1 (measured), and the
    line is what is slow there anyway. */
+#ifndef WS_WIN95
+#define WS_WIN95 6
+#endif
 static uint8_t ws_window( void )
 {
-  return (uint8_t)( g_link == LINK_SERIAL ? 1 : 2 );
+  if ( g_link == LINK_SERIAL ) return 1;
+  return (uint8_t)( NET_WIN( ) && win_blk.vmm >= 0x0400 ? WS_WIN95 : 2 );   /* (Windows 95: a receive buffer of 32 KB is asked for) */
 }
 
 static void send_hello( unsigned reqId )

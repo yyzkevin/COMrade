@@ -1151,6 +1151,15 @@ wl_isup proc near
         mov     esi, wl_c
         call    wl_nowait
         mov     edi, wl_lin
+        mov     dword ptr [edi+WL_ONE], 32767
+        apush   wl_c                            ; setsockopt(c, SOL_SOCKET, SO_RCVBUF, &32767, 2): room for
+        apush   0FFFFh                          ; the pieces of a written stream that are on their way
+        apush   1002h                           ; (Windows 95's own 8 KB filled up with four of them, and
+        apushw  wl_sel                          ; the link stalled)
+        apush   WL_ONE
+        apush   2
+        ws      WS_setopt
+        mov     edi, wl_lin
         mov     dword ptr [edi+WL_ONE], 1
         apush   wl_c                            ; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &1, 2): an
         apush   6                               ; answer leaves at once
