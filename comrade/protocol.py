@@ -60,6 +60,7 @@ class Op(IntEnum):
     KEYS_RAW = 0x0D
     REBOOT = 0x0E
     FILE_HASH = 0x10
+    STREAM = 0x11              # a file sent or taken without a request for each piece (doc/PROTOCOL.md)
     # host -> COMRADE's Windows device (386 enhanced mode; the resident agent passes them down)
     WIN_INFO = 0x20
     WIN_KEYS = 0x21
@@ -96,6 +97,8 @@ class Op(IntEnum):
     KEYS_RAW_OK = 0x8D
     ERROR = 0x8F
     FILE_HASH_OK = 0x90
+    STREAM_OK = 0x91
+    STREAM_END = 0x92
     WIN_INFO_OK = 0xA0
     WIN_KEYS_OK = 0xA1
     WIN_VGA_OK = 0xA2
@@ -124,12 +127,17 @@ class Status(IntEnum):
     EOF = 3
     BAD_ARGS = 4
     BUSY = 5
+    CANCELLED = 6      # a stream was stopped, or the piece belongs to none
+    SHORT = 7          # a stream's write took fewer bytes than given (the disk is full)
     OTHER = 0xFF
 
 
 # FILE_WRITE flag bits
 WF_TRUNC = 0x01    # create / truncate before writing this (first) chunk
 WF_APPEND = 0x02   # open for append
+WF_STREAM = 0x08   # a piece of the write begun with STREAM [1]
+SF_CRC = 0x01      # STREAM's flags: the machine keeps a CRC-32 of the bytes for STREAM_END
+STREAM_READ, STREAM_WRITE, STREAM_WRITE_END, STREAM_STOP = 0, 1, 2, 3
 WF_KEEP = 0x04     # more chunks of this file follow: the machine may keep it open (HELLO's files.keep_open)
 RF_KEEP = 0x01     # the same for FILE_READ, in its flags byte
 
@@ -391,6 +399,39 @@ def pack_file_read(path: str, offset: int, max_len: int, flags: int = 0) -> byte
     """flags (RF_KEEP) go in a byte after the length, only when set: a machine that does not know it
     never sees it."""
     return _pack_str(path) + struct.pack("<IH", offset, max_len) + (bytes([flags & 0xFF]) if flags else b"")
+
+
+def pack_stream_read(path: str, offset: int = 0, length: int | None = None, frame: int = 0,
+                     flags: int = 0) -> bytes:
+    """STREAM [0]: send the file from offset, length bytes (None or < 0: to its end), in pieces of at most
+    `frame` bytes (0: the machine's own size for the link). The pieces come as FILE_DATA frames under the
+    request's number, then one STREAM_END."""
+    ln = 0xFFFFFFFF if (length is None or length < 0) else length
+    p = enc_cp437(path)
+    return (struct.pack("<BBHH", STREAM_READ, flags & 0xFF, frame & 0xFFFF, len(p)) + p
+            + struct.pack("<II", offset, ln))
+
+
+def pack_stream_write(flags: int = 0) -> bytes:
+    return bytes([STREAM_WRITE, flags & 0xFF])
+
+
+def pack_stream_write_end() -> bytes:
+    return bytes([STREAM_WRITE_END])
+
+
+def pack_stream_stop() -> bytes:
+    return bytes([STREAM_STOP])
+
+
+def unpack_stream_ok(p: bytes) -> dict:
+    status, kind, frame, window = struct.unpack_from("<BBHH", p, 0)
+    return {"status": status, "kind": kind, "frame": frame, "window": window}
+
+
+def unpack_stream_end(p: bytes) -> dict:
+    status, n, crc, has = struct.unpack_from("<BIIB", p, 0)
+    return {"status": status, "bytes": n, "crc32": crc if has else None}
 
 
 def pack_file_hash(path: str) -> bytes:
@@ -1273,6 +1314,12 @@ def unpack_hello(p: bytes):
             # between chunks when asked (RF_KEEP / WF_KEEP).
             rmax, wmax, caps = struct.unpack_from("<HHB", p, off + 14)
             out["files"] = {"read_max": rmax, "write_max": wmax, "keep_open": bool(caps & 1)}
+            if len(p) >= off + 23:
+                # And streams (STREAM): a file is sent as one / taken as one, the most bytes a piece has on this
+                # link, and how many written pieces may be on their way unanswered.
+                scaps, sframe, swin = struct.unpack_from("<BHB", p, off + 19)
+                out["files"].update(stream_read=bool(scaps & 1), stream_write=bool(scaps & 2),
+                                    stream_frame=sframe, stream_window=swin)
     return out
 
 

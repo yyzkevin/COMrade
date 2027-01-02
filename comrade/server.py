@@ -2077,22 +2077,33 @@ def _host_path(p: str, must_exist: bool = False) -> str:
                       "Set dest_path to stream the file straight to a file on the "
                       "BRIDGE HOST instead -- bytes bypass the model context and the "
                       "transfer is verified end-to-end (CRC-32) with retry; the "
-                      "result is metadata only (size, crc32, sha256), no content.")
+                      "result is metadata only (size, crc32, sha256), no content. "
+                      "transfer: 'auto' (default), 'stream' or 'chunk'. A stream asks once and the "
+                      "machine sends the file's pieces one after another (much the faster on a "
+                      "network link, above all one with some delay); chunks ask for each piece and "
+                      "wait for it. auto streams when the machine's COMRADE can and the read is more "
+                      "than a few pieces, and goes on in chunks if a stream breaks off. The result "
+                      "says which it was (transfer) and the speed (kb_per_s).")
 @_box_op()
 async def file_read(path: str, offset: int = 0, length: int = -1,
-                    encoding: str = "text", dest_path: str | None = None, machine: MachineArg = None) -> dict:
+                    encoding: str = "text", dest_path: str | None = None, transfer: str = "auto",
+                    machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    transfer = None if transfer in (None, "", "auto") else transfer    # (auto: the bridge's own default)
     if dest_path is not None:
         meta = await cm.read_file_to(path, _host_path(dest_path),
-                                     offset, None if length < 0 else length)
+                                     offset, None if length < 0 else length, transfer=transfer)
         return {"ok": True, "mode": "direct", "path": path, **meta}
-    data, total, eof = await cm.read_file(path, offset, length)
+    data, total, eof = await cm.read_file(path, offset, length, transfer=transfer)
+    lt = cm.last_transfer or {}
     if encoding == "base64":
         payload = base64.b64encode(data).decode("ascii")
     else:
         payload = data.decode("cp437")
     return {"path": path, "total_size": total, "offset": offset,
             "bytes_returned": len(data), "eof": eof,
+            "transfer": lt.get("transfer"), "kb_per_s": lt.get("kb_per_s"),
+            **({"note": lt["note"]} if lt.get("note") else {}),
             "encoding": encoding, "data": payload}
 
 
@@ -2103,18 +2114,27 @@ async def file_read(path: str, offset: int = 0, length: int = -1,
                       "or base64, byte for byte, when encoding='base64'. Set src_path to stream a "
                       "file from the BRIDGE HOST straight to the box instead "
                       "(overwrites; bytes bypass the model context; verified "
-                      "end-to-end with CRC-32 + retry); data is then ignored.")
+                      "end-to-end with CRC-32 + retry); data is then ignored. "
+                      "transfer: 'auto' (default), 'stream' or 'chunk', as for file_read: a stream "
+                      "sends the pieces without waiting for each answer and the machine says OK once "
+                      "the file is closed on its disk; it can be stopped half way (the file then "
+                      "holds what had arrived). The result says which it was and the speed.")
 @_box_op(critical=True)
 async def file_write(path: str, data: str = "", mode: str = "overwrite",
-                     encoding: str = "text", src_path: str | None = None, machine: MachineArg = None) -> dict:
+                     encoding: str = "text", src_path: str | None = None, transfer: str = "auto",
+                     machine: MachineArg = None) -> dict:
     cm = _cm(machine)
+    transfer = None if transfer in (None, "", "auto") else transfer
     if src_path is not None:
-        meta = await cm.write_file_from(path, _host_path(src_path, must_exist=True))
+        meta = await cm.write_file_from(path, _host_path(src_path, must_exist=True), transfer=transfer)
         return {"ok": True, "mode": "direct", "path": path, **meta}
     # DOS's own line breaks: COMMAND.COM and Windows misread a batch or INI file with bare line feeds.
     raw = base64.b64decode(data) if encoding == "base64" else re.sub("\r?\n", "\r\n", data).encode("cp437")
-    written = await cm.write_file(path, raw, mode)
-    return {"path": path, "bytes_written": written, "ok": True, "mode": mode}
+    written = await cm.write_file(path, raw, mode, transfer=transfer)
+    lt = cm.last_transfer or {}
+    return {"path": path, "bytes_written": written, "ok": True, "mode": mode,
+            "transfer": lt.get("transfer"), "kb_per_s": lt.get("kb_per_s"),
+            **({"note": lt["note"]} if lt.get("note") else {})}
 
 
 @mcp.tool(name="file_hash",
