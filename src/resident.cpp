@@ -766,7 +766,7 @@ static int dispatch( uint8_t op, unsigned reqId, const uint8_t *p, unsigned plen
     if ( g_pend_op ) { send_error( reqId, ST_BUSY ); return 0; }   /* one file request at a time */
   }
   g_can_hold = !g_pend_op && !g_nohold;
-  g_ws.cur = 0;
+  if ( !g_pend_op ) g_ws.cur = 0;                 /* (not while a stream's piece waits for its answer: a request on the other link) */
   if ( handle( op, reqId, p, plen ) == 2 ) {      /* it waits for the Windows device, where it is */
     g_pend_p   = p;
     g_pend_len = plen;
