@@ -104,15 +104,16 @@ static void wr32( uint8_t *p, uint32_t v ) {
    real serial-link errors pass as silently-wrong data.  Bitwise (no table) keeps
    the resident small; ~8*1042 shifts per max frame is nothing next to 115200 baud.
    Must match comrade/protocol.py crc16(). */
+/* Byte at a time, with no table (the shifts are the polynomial 0x1021 worked
+   out for a whole byte): a sixth of the work of the bit loop this replaces,
+   which was most of what a 4 KB frame cost on the network. */
 static uint16_t crc16( const uint8_t *p, unsigned n )
 {
   uint16_t crc = 0xFFFF;
-  unsigned i, b;
-  for ( i = 0; i < n; i++ ) {
-    crc ^= (uint16_t)( (uint16_t)p[i] << 8 );
-    for ( b = 0; b < 8; b++ )
-      crc = ( crc & 0x8000 ) ? (uint16_t)( ( crc << 1 ) ^ 0x1021 )
-                             : (uint16_t)( crc << 1 );
+  while ( n-- ) {
+    uint8_t x = (uint8_t)( (uint8_t)( crc >> 8 ) ^ *p++ );
+    x ^= (uint8_t)( x >> 4 );
+    crc = (uint16_t)( ( crc << 8 ) ^ ( (uint16_t)x << 12 ) ^ ( (uint16_t)x << 5 ) ^ x );
   }
   return crc;
 }

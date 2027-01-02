@@ -25,6 +25,7 @@ codec.
 
 from __future__ import annotations
 
+import binascii
 import struct
 from enum import IntEnum
 
@@ -141,12 +142,7 @@ def crc16(data) -> int:
     """CRC-16-CCITT (poly 0x1021, init 0xFFFF, MSB-first, no reflection / final
     XOR). Must match src/resident.cpp crc16(). Replaces the old 8-bit additive
     checksum, which missed transpositions and ~1/256 of random corruption."""
-    crc = 0xFFFF
-    for byte in data:
-        crc ^= (byte << 8) & 0xFFFF
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
-    return crc
+    return binascii.crc_hqx(bytes(data), 0xFFFF)     # the same CRC, in C: a 4 KB frame costs microseconds, not milliseconds
 
 # Per-frame payload compression. The 115200-baud link is the bottleneck (~11.5
 # KB/s) while the DOS box can capture far faster, so the agent LZSS-compresses a
