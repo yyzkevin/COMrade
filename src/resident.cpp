@@ -227,14 +227,17 @@ static unsigned file_wmax( void )
   return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
 }
 
-/* Written pieces that may be on their way unanswered: two.  One being
-   written (it may wait for DOS in the parse buffer), one coming in behind it
-   (in the serial ring, or in TCP's window).  More gains nothing - the machine
-   is what is slow, not the waiting - and on Windows 95 four pieces of 3.5 KB
-   filled the connection's receive window and stalled it (measured). */
+/* Written pieces that may be on their way unanswered.  On a network link
+   two: one being written (it may wait for DOS in the parse buffer), one
+   coming in behind it, in TCP's window.  More gains nothing there - the
+   machine is what is slow, not the waiting - and on Windows 95 four pieces of
+   3.5 KB filled the connection's receive window and stalled it (measured).
+   On the serial line one: a piece that comes in while the last is being
+   written to the disk overran the UART inside Windows 3.1 (measured), and the
+   line is what is slow there anyway. */
 static uint8_t ws_window( void )
 {
-  return 2;
+  return (uint8_t)( g_link == LINK_SERIAL ? 1 : 2 );
 }
 
 static void send_hello( unsigned reqId )

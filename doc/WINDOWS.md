@@ -347,6 +347,16 @@ the serial one loses incoming bytes while Windows is busy with the other (a 1000
   transfers, 4 of 180 with this one held to 1 KB chunks). Serial by itself loses nothing: its bytes only come
   while COMRADE waits for them. The cure is the device taking the port's interrupt in ring 0 and filling the
   resident part's ring from there; not built. Until then a request lost that way times out at the bridge.
+  The loss grows with what the network carries: with transfers four times as fast it was 17 of 180 under
+  chunks and 67 of 180 under a stream. So the resident part now **holds the link through Windows back while
+  the serial line is in use** (heard from within the last second, or for ten seconds after the UART reported
+  an overrun): one fetch of what came in, and one piece of a stream, a timer tick - about 70 KB/s in place
+  of 1 MB/s. Held back, none of 180 serial requests was lost under chunks; under a stream none while the
+  serial line was in steady use. What stays: a serial request of more than 16 bytes that arrives cold, in
+  the middle of a transfer at full speed, can still be damaged (about one in three under a stream); the
+  ten seconds are there so that it gets through when it is sent again. A bridge that keeps both routes to
+  one machine PINGs the idle serial one every 15 s, which is eight bytes and holds the network back for a
+  second each time.
 - **Triggers under plain DOS**, in the resident part: thought through in doc/TRIGGERS.md, not built.
 - **OS/2**: no.
 

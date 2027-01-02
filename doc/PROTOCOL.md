@@ -218,9 +218,11 @@ Notation: `name:N` = N little-endian bytes; `str` = `u16 len` + CP437 bytes.
   - **STREAM** `1 | flags:1` — *a write begins*; answered **STREAM_OK** `status:1 | 1 | frame:2 | window:2`.
     Its pieces are plain **FILE_WRITE** frames with `WF_STREAM 0x08` and `WF_KEEP` in their flags (and
     `WF_TRUNC` on the first, or `WF_APPEND` on all), each with its own offset, sent **without waiting for the
-    answers** - at most `window` of them unanswered at a time (2: one being written, one waiting behind it
-    in the serial ring or in TCP's window; that is the flow control, and four 3.5 KB pieces in flight filled
-    Windows 95's receive window and stalled the link). Each is answered with FILE_WROK as ever. Once a piece
+    answers** - at most `window` of them unanswered at a time: that is the flow control. On a network link 2
+    (one being written, one waiting behind it in TCP's window; four 3.5 KB pieces in flight filled Windows
+    95's receive window and stalled the link), on the serial line 1 (a piece arriving while the last is
+    written to the disk overran the UART inside Windows 3.1), which makes a written stream there a chunked
+    write under another name: the wire is the limit on that line either way. Each is answered with FILE_WROK as ever. Once a piece
     fails or comes up short, every later piece is answered `CANCELLED` and writes nothing, so what is on the
     disk is a clean prefix of what was sent.
   - **STREAM** `2` — *the write is over*: the file is closed first, then **STREAM_END** `status | bytes |
