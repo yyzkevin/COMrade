@@ -3,6 +3,7 @@
 filebench.py - time COMRADE's file transfers, the same way every time.
 
     python3 tests/win/filebench.py WHERE [pace=BAUD] [sizes=100,1024] [dir=C:\\] [chunk=N] [quick]
+                                         [transfer=chunk,stream] [runs=N] [delay=MS] [nospeed]
 
 WHERE is a serial socket path or HOST:PORT, as for probe.py.  For each size
 (in KB) a file of random bytes is written, its CRC-32 asked of the machine,
@@ -12,6 +13,14 @@ front of the link that lets bytes through no faster than that line speed
 Then the checks that touch files (unless "quick"): an empty file, files of
 one chunk and one chunk + 1, append, a read in the middle, a read-only file,
 a missing one, attributes, the hash, and the directory list.
+
+transfer= names the ways to move the bytes (default: chunk, and stream when the
+machine offers it): each size is timed with each, runs= times (the median and
+the range are printed), and the checks are run once with each - with "stream"
+every read and write goes as a stream, however small - followed by the checks
+only streams have (stopping one half way, other requests during one, a link
+that drops).  delay=MS holds every byte back that long each way, as a link
+across the internet does (a relay in front, as pace=).
 """
 
 import asyncio
@@ -58,6 +67,33 @@ async def paced(where, baud):
     return path
 
 
+async def delayed(where, ms):
+    """A unix socket that relays to `where`, every byte `ms` late each way."""
+    path = os.path.join(tempfile.mkdtemp(), "delayed.sock")
+    loop = asyncio.get_event_loop()
+
+    async def pump(r, w):
+        try:
+            while True:
+                d = await r.read(65536)
+                if not d:
+                    break
+                loop.call_later(ms / 1000.0, w.write, d)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+
+    async def on(r, w):
+        if "/" in where:
+            r2, w2 = await asyncio.open_unix_connection(where)
+        else:
+            host, _, port = where.rpartition(":")
+            r2, w2 = await asyncio.open_connection(host, int(port))
+        await asyncio.gather(pump(r, w2), pump(r2, w))
+
+    await asyncio.start_unix_server(on, path)
+    return path
+
+
 async def main(argv):
     where = argv[0]
     opt = dict(a.split("=", 1) for a in argv[1:] if "=" in a)
@@ -66,6 +102,9 @@ async def main(argv):
     d = opt.get("dir", "C:\\")
     if "pace" in opt:
         where = await paced(where, int(opt["pace"]))
+    if "delay" in opt:
+        where = await delayed(where, float(opt["delay"]))
+    runs = int(opt.get("runs", "1"))
 
     async def open_stream():
         if "/" in where:
@@ -87,27 +126,47 @@ async def main(argv):
                     setattr(cm, k, int(opt["chunk"]))
         print("machine", h.get("machine"), "windows", w,
               "chunk", cm.chunk_max, "read", getattr(cm, "read_max", None), "write", getattr(cm, "write_max", None))
-        for kb in sizes:
+        ways = [t for t in opt.get("transfer", "chunk,stream").split(",") if t]
+        if not (cm.stream_read and cm.stream_write):
+            ways = [t for t in ways if t != "stream"] or ["chunk"]
+        print("streams", "read" if cm.stream_read else "-", "write" if cm.stream_write else "-",
+              "piece", cm.stream_frame, "window", cm.stream_window, "| ways:", ",".join(ways))
+
+        def med(v):
+            v = sorted(v)
+            return "%7.1f (%.0f-%.0f)" % (v[len(v) // 2], v[0], v[-1]) if len(v) > 1 else "%7.1f" % v[0]
+
+        for kb in ([] if "nospeed" in argv else sizes):
             data = os.urandom(kb * 1024)
             crc = zlib.crc32(data)
             name = d + "%s%d.BIN" % (opt.get("name", "FB"), kb)
-            t = time.monotonic()
-            await cm.write_file(name, data)
-            tw = time.monotonic() - t
-            hh = await cm.file_hash(name)
-            t = time.monotonic()
-            got, total, eof = await cm.read_file(name)
-            tr = time.monotonic() - t
-            ok = hh["crc32"] == crc and hh["length"] == len(data) and got == data
-            bad += not ok
-            print("%5d KB  write %7.1f KB/s  read %7.1f KB/s  %s" % (kb, kb / tw, kb / tr, "crc ok" if ok else "CRC BAD"))
+            for way in ways:
+                ws, rs, ok = [], [], True
+                for _ in range(runs):
+                    t = time.monotonic()
+                    await cm.write_file(name, data, transfer=way)
+                    tw = time.monotonic() - t
+                    ok = ok and cm.last_transfer["transfer"] == way
+                    hh = await cm.file_hash(name)
+                    t = time.monotonic()
+                    got, total, eof = await cm.read_file(name, transfer=way)
+                    tr = time.monotonic() - t
+                    ok = ok and cm.last_transfer["transfer"] == way
+                    ok = ok and hh["crc32"] == crc and hh["length"] == len(data) and got == data
+                    ws.append(kb / tw)
+                    rs.append(kb / tr)
+                bad += not ok
+                print("%5d KB %-6s write %s KB/s  read %s KB/s  %s" % (
+                    kb, way, med(ws), med(rs), "crc ok" if ok else "CRC BAD"), flush=True)
             await cm.write_file(name, b"")             # leave no megabyte behind
 
-        if not quick:
+        for way in ([] if quick else ways):
+            cm.transfer_default = way                  # every read and write below goes this way
+            print("checks, transfer=%s" % way)
             def check(what, cond):
                 nonlocal bad
                 bad += not cond
-                print("  %-34s %s" % (what, "ok" if cond else "FAILED"))
+                print("  %-34s %s" % (what, "ok" if cond else "FAILED"), flush=True)
 
             ck = getattr(cm, "write_max", None) or cm.chunk_max
             rk = getattr(cm, "read_max", None) or cm.chunk_max
@@ -207,6 +266,123 @@ async def main(argv):
                 names = [e["name"].upper() for e in ents]
                 check("directory list", "FBT.BIN" in names and (vmm < 0x400
                       or "FAST FILES LONG NAME.TEXT" in names))
+
+            if way != "stream":
+                continue
+            # --- what only streams have
+            rk = cm.stream_frame or rk
+            big = os.urandom(40 * rk + 123)
+            m = d + opt.get("name", "FB") + "S.BIN"
+            await cm.write_file(m, big)
+            check("stream used", cm.last_transfer["transfer"] == "stream")
+            # its own CRC, and a read of a part
+            tmp = os.path.join(tempfile.mkdtemp(), "s.bin")
+            meta = await cm.read_file_to(m, tmp)
+            check("read to a file, the stream's CRC", meta["verified"] is True and meta["transfer"] == "stream"
+                  and open(tmp, "rb").read() == big)
+            g, _, _ = await cm.read_file(m, offset=rk + 5, length=5 * rk + 7)
+            check("a part of the file as a stream", g == big[rk + 5:6 * rk + 12])
+            # other requests while a stream runs
+            got = bytearray()
+            task = asyncio.ensure_future(cm._stream_read(m, 0, None, got.extend, 20))
+            pings = 0
+            for _ in range(5):
+                await asyncio.sleep(0)
+                if task.done():
+                    break
+                try:
+                    await cm.request(protocol.Op.PING, b"", 10)
+                    pings += 1
+                except TimeoutError:
+                    pass
+            await task
+            check("requests answered during a stream", bytes(got) == big and pings >= 1)
+            # stopped half way: the read
+            got = bytearray()
+            task = asyncio.ensure_future(cm._stream_read(m, 0, None, got.extend, 20))
+            while len(got) < 3 * rk and not task.done():
+                await asyncio.sleep(0.001)
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            g, _, _ = await cm.read_file(m)
+            check("read stopped half way, then read", 0 < len(got) < len(big) and g == big)
+            # ... and the write
+            task = asyncio.ensure_future(cm._stream_write(m, big, False, 20))
+            while cm._stream_put < 3 * rk and not task.done():
+                await asyncio.sleep(0.001)
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            hh = await cm.file_hash(m)
+            check("write stopped half way: a prefix", 0 < hh["length"] < len(big)
+                  and hh["crc32"] == zlib.crc32(big[:hh["length"]]))
+            await cm.write_file(m, big[:7 * rk])
+            g, tot, _ = await cm.read_file(m)
+            check("... then written and read at once", g == big[:7 * rk] and tot == 7 * rk)
+            end = await cm.stream_stop()
+            check("stop with nothing running", end["status"] == protocol.Status.CANCELLED)
+            # a piece that belongs to no stream is refused, and writes nothing
+            _op, p = await cm.request(protocol.Op.FILE_WRITE, protocol.pack_file_write(
+                m, protocol.WF_STREAM | protocol.WF_TRUNC, 0, b"stray"))
+            g, tot, _ = await cm.read_file(m)
+            check("a stray piece is refused", protocol.unpack_file_wrok(p)["status"] == protocol.Status.CANCELLED
+                  and tot == 7 * rk)
+            # chunks still work beside it
+            await cm.write_file(m, big[:3 * rk], transfer="chunk")
+            g, _, _ = await cm.read_file(m, transfer="chunk")
+            check("chunks after streams", g == big[:3 * rk] and cm.last_transfer["transfer"] == "chunk")
+            # the link drops in the middle of a stream (network links: the machine takes the next connection)
+            if "/" not in argv[0] and "pace" not in opt:
+                await cm.write_file(m, big)
+                got = bytearray()
+                task = asyncio.ensure_future(cm._stream_read(m, 0, None, got.extend, 20))
+                while len(got) < 2 * rk and not task.done():
+                    await asyncio.sleep(0.001)
+                cm._drop_link()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                for _ in range(40):
+                    await asyncio.sleep(0.5)
+                    if cm.connected.is_set():
+                        break
+                    try:
+                        await cm.probe(3)
+                    except Exception:  # noqa: BLE001
+                        pass
+                await cm.write_file(m, big[:5 * rk])       # the file is not held open by the dead stream
+                g, tot, _ = await cm.read_file(m)
+                check("link dropped in a read stream", g == big[:5 * rk])
+                task = asyncio.ensure_future(cm._stream_write(m, big, False, 20))
+                while cm._stream_put < 3 * rk and not task.done():
+                    await asyncio.sleep(0.001)
+                cm._drop_link()
+                try:
+                    await task
+                    part = False
+                except (asyncio.CancelledError, Exception):
+                    part = True
+                for _ in range(40):
+                    await asyncio.sleep(0.5)
+                    if cm.connected.is_set():
+                        break
+                    try:
+                        await cm.probe(3)
+                    except Exception:  # noqa: BLE001
+                        pass
+                await asyncio.sleep(2.5)
+                hh = await cm.file_hash(m)
+                check("link dropped in a write stream", part and 0 < hh["length"] < len(big)
+                      and hh["crc32"] == zlib.crc32(big[:hh["length"]]))
+                await cm.write_file(m, b"after")
+                g, _, _ = await cm.read_file(m)
+                check("... and files work after", g == b"after")
     finally:
         await cm.stop()
     print("FAILED: %d" % bad if bad else "all ok")

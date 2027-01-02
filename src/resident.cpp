@@ -216,12 +216,14 @@ static unsigned file_wmax( void )
   return lim > FILE_RMAX ? FILE_RMAX : lim < CHUNK_MAX ? CHUNK_MAX : lim;
 }
 
-/* Written pieces that may be on their way unanswered.  On the serial line two:
-   one being written (it may wait for DOS in the parse buffer), one coming in
-   behind it in the ring.  TCP holds the sender back by itself. */
+/* Written pieces that may be on their way unanswered: two.  One being
+   written (it may wait for DOS in the parse buffer), one coming in behind it
+   (in the serial ring, or in TCP's window).  More gains nothing - the machine
+   is what is slow, not the waiting - and on Windows 95 four pieces of 3.5 KB
+   filled the connection's receive window and stalled it (measured). */
 static uint8_t ws_window( void )
 {
-  return (uint8_t)( g_link == LINK_SERIAL ? 2 : 4 );
+  return 2;
 }
 
 static void send_hello( unsigned reqId )
